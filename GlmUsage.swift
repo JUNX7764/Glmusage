@@ -1602,10 +1602,10 @@ enum StackImage {
     }
 
     /// 今日用量迷你单柱（菜单栏文字右侧；数据源与面板周期分配图一致）：
-    /// 一根柱内两种墨迹——实际 = 底部实心柱按实际/预设 上色（≤70% 绿、>70% 橙、>90% 红，
-    /// 超预设继续长过轮廓）；预设 = 整柱虚线轮廓（1.2pt 描边 + 极淡填充）。横向虚线刻度
-    /// 实测在菜单栏尺度下太细太短、两次反馈均看不清，弃用。
-    /// 柱区上下缘与两行文字墨迹块对齐（y 0.5..17.5），不顶满 21pt 画布。
+    /// 1pt 细实线框 = 今日预设量（框高即 100% 预设，上下与两行文字墨迹块齐平、宽与柱同宽）；
+    /// 底部实心柱 = 实际/预设 映射到框高（≤70% 绿、>70% 橙、>90% 红），达预设即满框、
+    /// 超预设柱高不变（满框红即超额信号）。横向虚线刻度与虚线轮廓两版实测后弃用
+    /// （断续线在菜单栏尺度下可见度不足），连续细实线 + 围合满框更易辨识。
     struct TodayBar {
         enum Tier { case normal, warn, critical }
         let ratio: Double       // 实际/预设
@@ -1617,8 +1617,8 @@ enum StackImage {
             case .normal: return GLMPeakTint.accent
             }
         }
-        static let presetHeight: CGFloat = 11.5
-        static let maxActualHeight: CGFloat = 17.5   // 与两行文字墨迹块上缘齐平
+        static let presetHeight: CGFloat = 17.5   // 框高 = 预设 100% = 与文字墨迹块等高（y 2..19.5）
+        static let maxActualHeight: CGFloat = 17.5   // 达预设满框封顶，超预设柱高不变
         static let barWidth: CGFloat = 6
         static let leadingGap: CGFloat = 3
         static var blockWidth: CGFloat { ceil(leadingGap + barWidth) }
@@ -1663,24 +1663,18 @@ enum StackImage {
             if let x = g.badge2X { b2?.draw(at: NSPoint(x: x, y: 0.5)) }
             s1.draw(at: NSPoint(x: g.textX, y: 10.5))
             s2.draw(at: NSPoint(x: g.textX, y: 0.5))
-            // 今日单柱：墨迹块与两行文字对齐——像素实测文字墨迹占 y∈[2,20]（底部坐标，数字
-            // 抗锯齿在基线下基本无墨），柱底从 y=2 起、实心柱最高 19.5（= baseline+17.5），
-            // 不触画布底也不顶满上缘。描边矩形上下各内缩半个线宽，外缘精确落在 baseline
-            // 与预设高度上。预设 = 虚线轮廓柱（1.5pt 全实墨色、dash [2.2,1.4]，内衬 10% 极淡
-            // 填充；像素实测 1.2pt/90% 在 @1x 下被抗锯齿摊成 ~55% 可见度，偏弱），实际 = 底部
-            // 实心柱按 绿/橙/红 上色；轮廓画在实心柱之上——未达预设时轮廓上半段露在菜单栏底色
-            // 上，超预设时整段轮廓叠在色柱上，任何主题下都围合成可辨识的形状
+            // 今日单柱：细实线框 = 今日预设量（框高 100% 预设，与两行文字墨迹块上下齐平
+            // y∈[2,19.5]，不触画布边）。矩形四边内缩半线宽，外缘精确落在柱宽与框高上，
+            // 框与实心柱同宽。实心柱 = 实际/预设映射到框高（绿/橙/红），达预设满框封顶、
+            // 超预设柱高不变（满框红即超额）。框线画在实心柱之上，任何主题下都围合可辨
             if let bar = todayBar, let x = g.barsX {
                 let baseline: CGFloat = 2
-                NSColor.labelColor.withAlphaComponent(0.1).setFill()
-                NSRect(x: x, y: baseline, width: TodayBar.barWidth, height: TodayBar.presetHeight).fill()
                 bar.fill.setFill()
                 NSRect(x: x, y: baseline, width: TodayBar.barWidth, height: bar.actualHeight).fill()
-                let box = NSBezierPath(rect: NSRect(x: x, y: baseline + 0.75,
-                                                    width: TodayBar.barWidth,
-                                                    height: TodayBar.presetHeight - 1.5))
-                box.lineWidth = 1.5
-                box.setLineDash([2.2, 1.4], count: 2, phase: 0)
+                let box = NSBezierPath(rect: NSRect(x: x + 0.5, y: baseline + 0.5,
+                                                    width: TodayBar.barWidth - 1,
+                                                    height: TodayBar.presetHeight - 1))
+                box.lineWidth = 1
                 NSColor.labelColor.setStroke()
                 box.stroke()
             }
@@ -6011,9 +6005,9 @@ enum GLMOfflineRegression {
                        && abs(barGeom.width - plain.width - StackImage.TodayBar.blockWidth) < 0.01,
                        "today bar block did not extend the menubar layout to the right of the text")
             try expect(StackImage.TodayBar(ratio: 0).actualHeight == 2.5
-                       && StackImage.TodayBar(ratio: 0.5).actualHeight == 5.75
-                       && StackImage.TodayBar(ratio: 1).actualHeight == 11.5
-                       && StackImage.TodayBar(ratio: 1.5).actualHeight == 17.25
+                       && StackImage.TodayBar(ratio: 0.5).actualHeight == 8.75
+                       && StackImage.TodayBar(ratio: 1).actualHeight == 17.5
+                       && StackImage.TodayBar(ratio: 1.5).actualHeight == 17.5
                        && StackImage.TodayBar(ratio: 5).actualHeight == 17.5,
                        "today bar height mapping/clamp wrong")
             try expect(StackImage.TodayBar(ratio: 0).tier == .normal
@@ -6025,9 +6019,9 @@ enum GLMOfflineRegression {
             try expect(StackImage.TodayBar(actual: 0, preset: 0) == nil
                        && StackImage.TodayBar(actual: -1, preset: 100) == nil,
                        "invalid today bar input was accepted")
-            // 今日柱像素：ratio 0.3 时实心绿柱只占底部 0.5..3.95，预设虚线轮廓（高 11.5）上半段
-            // 必须在柱区露出可辨识灰墨（1.5pt 横向虚线刻度实测看不清，改为整柱虚线轮廓）；
-            // ratio 5 钳制 17.5——柱区墨迹不得越过 y=18.5，与两行文字墨迹块上缘齐平而非顶满画布
+            // 今日柱像素：ratio 0.3 时实心绿柱只占底部 y 2..7.25，细实线框（高 17.5 = 预设
+            // 100%，与文字墨迹块 y∈[2,19.5] 齐平）上半段必须在柱区露出连续灰墨边线；
+            // ratio 5 满框封顶——柱区墨迹不得越过文字墨迹块上下缘（y<1.5 / y>19.6）
             let barProbe = StackImage.Line(badge: "", label: "5H", value: "99%", remaining: 0.99)
             for name in [NSAppearance.Name.aqua, .darkAqua] {
                 for (ratio, capped) in [(0.3, false), (5.0, true)] {
@@ -6053,18 +6047,18 @@ enum GLMOfflineRegression {
                             let saturation = max(r, g, b) - min(r, g, b)
                             if yPt > 19.6 && c.alphaComponent > 0.3 { inkAboveTextBlock += 1 }
                             if yPt < 1.5 && c.alphaComponent > 0.3 { bottomEdgeInk += 1 }
-                            if yPt > 5.5 && yPt < 14.2 && c.alphaComponent > 0.35 && saturation < 0.25 {
+                            if yPt > 8 && yPt < 18.5 && c.alphaComponent > 0.35 && saturation < 0.25 {
                                 outlineInk += 1
                             }
-                            if yPt < 5 && g > r && g > b && saturation > 0.1 { solidInk += 1 }
+                            if yPt < 7 && g > r && g > b && saturation > 0.1 { solidInk += 1 }
                         }
                     }
                     if capped {
                         try expect(inkAboveTextBlock == 0 && bottomEdgeInk == 0,
                                    "capped today bar ink spans past the text block top/bottom for \(name.rawValue)")
                     } else {
-                        try expect(outlineInk >= 4 && solidInk >= 3 && bottomEdgeInk == 0,
-                                   "preset outline/solid ink missing or touching canvas bottom for \(name.rawValue)")
+                        try expect(outlineInk >= 8 && solidInk >= 3 && bottomEdgeInk == 0,
+                                   "preset frame/solid ink missing or touching canvas bottom for \(name.rawValue)")
                     }
                 }
             }
