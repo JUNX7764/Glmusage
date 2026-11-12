@@ -1672,12 +1672,18 @@ enum StackImage {
                 let baseline: CGFloat = 3
                 bar.fill.setFill()
                 NSRect(x: x, y: baseline, width: TodayBar.barWidth, height: bar.actualHeight).fill()
-                let box = NSBezierPath(rect: NSRect(x: x + 0.4375, y: baseline + 0.4375,
-                                                    width: TodayBar.barWidth - 0.875,
-                                                    height: TodayBar.presetHeight - 0.875))
-                box.lineWidth = 0.875
-                NSColor.labelColor.setStroke()
-                box.stroke()
+                // 环形填充（even-odd 外矩形减内矩形）替代描边：0.875pt 描边在视网膜屏的
+                // 角点对角物理像素只剩 ~14% 强度，实拍左上角成「缺口」（2026-11-12 确认）；
+                // 填充的角点是实心方角，边宽同为 0.875pt，外缘仍精确等于柱宽与框高
+                let ring = NSBezierPath()
+                ring.appendRect(NSRect(x: x, y: baseline,
+                                       width: TodayBar.barWidth, height: TodayBar.presetHeight))
+                ring.appendRect(NSRect(x: x + 0.875, y: baseline + 0.875,
+                                       width: TodayBar.barWidth - 1.75,
+                                       height: TodayBar.presetHeight - 1.75))
+                ring.windingRule = .evenOdd
+                NSColor.labelColor.setFill()
+                ring.fill()
             }
         }
         let img = NSImage(size: NSSize(width: ceil(g.width), height: 21), flipped: false) { _ in
