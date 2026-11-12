@@ -1615,13 +1615,13 @@ enum StackImage {
             case .normal: return GLMPeakTint.accent
             }
         }
-        static let presetHeight: CGFloat = 10
-        static let maxActualHeight: CGFloat = 15
+        static let presetHeight: CGFloat = 13
+        static let maxActualHeight: CGFloat = 20
         static let barWidth: CGFloat = 5
         static let leadingGap: CGFloat = 3
         static var blockWidth: CGFloat { ceil(leadingGap + barWidth) }
         var actualHeight: CGFloat {
-            max(2, min(Self.maxActualHeight, Self.presetHeight * CGFloat(ratio)))
+            max(2.5, min(Self.maxActualHeight, Self.presetHeight * CGFloat(ratio)))
         }
         init?(actual: Double, preset: Double) {
             guard preset > 0, actual >= 0, actual.isFinite else { return nil }
@@ -1661,18 +1661,20 @@ enum StackImage {
             if let x = g.badge2X { b2?.draw(at: NSPoint(x: x, y: 0.5)) }
             s1.draw(at: NSPoint(x: g.textX, y: 10.5))
             s2.draw(at: NSPoint(x: g.textX, y: 0.5))
-            // 今日单柱：底对齐 y=5（预设刻度 15、实心柱最高 20，画布 21 内）；
-            // 实心柱按实际/预设上色（绿/橙/红），预设高度处叠横向虚线刻度（画在柱之上保证可见）
+            // 今日单柱：底贴画布底 y=0.5、最高顶满 y=20.5（与两行文字块上下缘对齐；预设刻度
+            // 在 13pt 高度，1.5 倍余量到顶）；实心柱按实际/预设上色（绿/橙/红），预设高度处叠
+            // 横向虚线刻度——线宽 1.5、近实色、左右各出头 1pt 落在菜单栏底色上，深浅模式均清晰
             if let bar = todayBar, let x = g.barsX {
-                let baseline: CGFloat = 5
+                let baseline: CGFloat = 0.5
                 bar.fill.setFill()
                 NSRect(x: x, y: baseline, width: TodayBar.barWidth, height: bar.actualHeight).fill()
                 let dash = NSBezierPath()
-                dash.move(to: NSPoint(x: x, y: baseline + TodayBar.presetHeight))
-                dash.line(to: NSPoint(x: x + TodayBar.barWidth, y: baseline + TodayBar.presetHeight))
-                dash.lineWidth = 1
-                dash.setLineDash([1.5, 1], count: 2, phase: 0)
-                NSColor.labelColor.withAlphaComponent(0.55).setStroke()
+                let dashY = baseline + TodayBar.presetHeight
+                dash.move(to: NSPoint(x: x - 1, y: dashY))
+                dash.line(to: NSPoint(x: x + TodayBar.barWidth + 1, y: dashY))
+                dash.lineWidth = 1.5
+                dash.setLineDash([1.8, 1.2], count: 2, phase: 0)
+                NSColor.labelColor.withAlphaComponent(0.95).setStroke()
                 dash.stroke()
             }
         }
@@ -6001,11 +6003,11 @@ enum GLMOfflineRegression {
             try expect(barGeom.barsX != nil && barGeom.barsX! > 30
                        && abs(barGeom.width - plain.width - StackImage.TodayBar.blockWidth) < 0.01,
                        "today bar block did not extend the menubar layout to the right of the text")
-            try expect(StackImage.TodayBar(ratio: 0).actualHeight == 2
-                       && StackImage.TodayBar(ratio: 0.5).actualHeight == 5
-                       && StackImage.TodayBar(ratio: 1).actualHeight == 10
-                       && StackImage.TodayBar(ratio: 1.6).actualHeight == 15
-                       && StackImage.TodayBar(ratio: 5).actualHeight == 15,
+            try expect(StackImage.TodayBar(ratio: 0).actualHeight == 2.5
+                       && StackImage.TodayBar(ratio: 0.5).actualHeight == 6.5
+                       && StackImage.TodayBar(ratio: 1).actualHeight == 13
+                       && StackImage.TodayBar(ratio: 1.6).actualHeight == 20
+                       && StackImage.TodayBar(ratio: 5).actualHeight == 20,
                        "today bar height mapping/clamp wrong")
             try expect(StackImage.TodayBar(ratio: 0).tier == .normal
                        && StackImage.TodayBar(ratio: 0.7).tier == .normal
