@@ -1602,8 +1602,10 @@ enum StackImage {
     }
 
     /// 今日用量迷你单柱（菜单栏文字右侧；数据源与面板周期分配图一致）：
-    /// 实心柱 = 实际/预设 按比例，颜色分档 ≤70% 绿、>70% 橙、>90% 红；
-    /// 预设高度处画横向虚线刻度，实际超预设时实心柱继续长过虚线（最高 1.5 倍）。
+    /// 一根柱内两种墨迹——实际 = 底部实心柱按实际/预设 上色（≤70% 绿、>70% 橙、>90% 红，
+    /// 超预设继续长过轮廓）；预设 = 整柱虚线轮廓（1.2pt 描边 + 极淡填充）。横向虚线刻度
+    /// 实测在菜单栏尺度下太细太短、两次反馈均看不清，弃用。
+    /// 柱区上下缘与两行文字墨迹块对齐（y 0.5..17.5），不顶满 21pt 画布。
     struct TodayBar {
         enum Tier { case normal, warn, critical }
         let ratio: Double       // 实际/预设
@@ -1615,9 +1617,9 @@ enum StackImage {
             case .normal: return GLMPeakTint.accent
             }
         }
-        static let presetHeight: CGFloat = 13
-        static let maxActualHeight: CGFloat = 20
-        static let barWidth: CGFloat = 5
+        static let presetHeight: CGFloat = 11.5
+        static let maxActualHeight: CGFloat = 17.5   // 与两行文字墨迹块上缘齐平
+        static let barWidth: CGFloat = 6
         static let leadingGap: CGFloat = 3
         static var blockWidth: CGFloat { ceil(leadingGap + barWidth) }
         var actualHeight: CGFloat {
@@ -1661,21 +1663,26 @@ enum StackImage {
             if let x = g.badge2X { b2?.draw(at: NSPoint(x: x, y: 0.5)) }
             s1.draw(at: NSPoint(x: g.textX, y: 10.5))
             s2.draw(at: NSPoint(x: g.textX, y: 0.5))
-            // 今日单柱：底贴画布底 y=0.5、最高顶满 y=20.5（与两行文字块上下缘对齐；预设刻度
-            // 在 13pt 高度，1.5 倍余量到顶）；实心柱按实际/预设上色（绿/橙/红），预设高度处叠
-            // 横向虚线刻度——线宽 1.5、近实色、左右各出头 1pt 落在菜单栏底色上，深浅模式均清晰
+            // 今日单柱：墨迹块与两行文字对齐——像素实测文字墨迹占 y∈[2,20]（底部坐标，数字
+            // 抗锯齿在基线下基本无墨），柱底从 y=2 起、实心柱最高 19.5（= baseline+17.5），
+            // 不触画布底也不顶满上缘。描边矩形上下各内缩半个线宽，外缘精确落在 baseline
+            // 与预设高度上。预设 = 虚线轮廓柱（1.5pt 全实墨色、dash [2.2,1.4]，内衬 10% 极淡
+            // 填充；像素实测 1.2pt/90% 在 @1x 下被抗锯齿摊成 ~55% 可见度，偏弱），实际 = 底部
+            // 实心柱按 绿/橙/红 上色；轮廓画在实心柱之上——未达预设时轮廓上半段露在菜单栏底色
+            // 上，超预设时整段轮廓叠在色柱上，任何主题下都围合成可辨识的形状
             if let bar = todayBar, let x = g.barsX {
-                let baseline: CGFloat = 0.5
+                let baseline: CGFloat = 2
+                NSColor.labelColor.withAlphaComponent(0.1).setFill()
+                NSRect(x: x, y: baseline, width: TodayBar.barWidth, height: TodayBar.presetHeight).fill()
                 bar.fill.setFill()
                 NSRect(x: x, y: baseline, width: TodayBar.barWidth, height: bar.actualHeight).fill()
-                let dash = NSBezierPath()
-                let dashY = baseline + TodayBar.presetHeight
-                dash.move(to: NSPoint(x: x - 1, y: dashY))
-                dash.line(to: NSPoint(x: x + TodayBar.barWidth + 1, y: dashY))
-                dash.lineWidth = 1.5
-                dash.setLineDash([1.8, 1.2], count: 2, phase: 0)
-                NSColor.labelColor.withAlphaComponent(0.95).setStroke()
-                dash.stroke()
+                let box = NSBezierPath(rect: NSRect(x: x, y: baseline + 0.75,
+                                                    width: TodayBar.barWidth,
+                                                    height: TodayBar.presetHeight - 1.5))
+                box.lineWidth = 1.5
+                box.setLineDash([2.2, 1.4], count: 2, phase: 0)
+                NSColor.labelColor.setStroke()
+                box.stroke()
             }
         }
         let img = NSImage(size: NSSize(width: ceil(g.width), height: 21), flipped: false) { _ in
@@ -6004,10 +6011,10 @@ enum GLMOfflineRegression {
                        && abs(barGeom.width - plain.width - StackImage.TodayBar.blockWidth) < 0.01,
                        "today bar block did not extend the menubar layout to the right of the text")
             try expect(StackImage.TodayBar(ratio: 0).actualHeight == 2.5
-                       && StackImage.TodayBar(ratio: 0.5).actualHeight == 6.5
-                       && StackImage.TodayBar(ratio: 1).actualHeight == 13
-                       && StackImage.TodayBar(ratio: 1.6).actualHeight == 20
-                       && StackImage.TodayBar(ratio: 5).actualHeight == 20,
+                       && StackImage.TodayBar(ratio: 0.5).actualHeight == 5.75
+                       && StackImage.TodayBar(ratio: 1).actualHeight == 11.5
+                       && StackImage.TodayBar(ratio: 1.5).actualHeight == 17.25
+                       && StackImage.TodayBar(ratio: 5).actualHeight == 17.5,
                        "today bar height mapping/clamp wrong")
             try expect(StackImage.TodayBar(ratio: 0).tier == .normal
                        && StackImage.TodayBar(ratio: 0.7).tier == .normal
@@ -6018,6 +6025,49 @@ enum GLMOfflineRegression {
             try expect(StackImage.TodayBar(actual: 0, preset: 0) == nil
                        && StackImage.TodayBar(actual: -1, preset: 100) == nil,
                        "invalid today bar input was accepted")
+            // 今日柱像素：ratio 0.3 时实心绿柱只占底部 0.5..3.95，预设虚线轮廓（高 11.5）上半段
+            // 必须在柱区露出可辨识灰墨（1.5pt 横向虚线刻度实测看不清，改为整柱虚线轮廓）；
+            // ratio 5 钳制 17.5——柱区墨迹不得越过 y=18.5，与两行文字墨迹块上缘齐平而非顶满画布
+            let barProbe = StackImage.Line(badge: "", label: "5H", value: "99%", remaining: 0.99)
+            for name in [NSAppearance.Name.aqua, .darkAqua] {
+                for (ratio, capped) in [(0.3, false), (5.0, true)] {
+                    guard let tiff = StackImage.make(line1: barProbe, line2: barProbe,
+                                                     todayBar: StackImage.TodayBar(ratio: ratio),
+                                                     appearance: NSAppearance(named: name)!).tiffRepresentation,
+                          let rep = NSBitmapImageRep(data: tiff) else {
+                        try expect(false, "today bar pixels did not render for \(name.rawValue)")
+                        continue
+                    }
+                    let scale = Double(rep.pixelsHigh) / 21.0
+                    let bleed = Int(ceil(0.8 * scale))   // 描边线宽一半会溢出柱区左右
+                    let barLeft = max(0, Int((Double(rep.pixelsWide) / scale
+                                        - Double(StackImage.TodayBar.blockWidth) + 2) * scale) - bleed)
+                    let barRight = min(rep.pixelsWide, rep.pixelsWide - Int(scale) + bleed)
+                    var outlineInk = 0, solidInk = 0, inkAboveTextBlock = 0, bottomEdgeInk = 0
+                    for py in 0..<rep.pixelsHigh {
+                        let yPt = Double(rep.pixelsHigh - 1 - py) / scale
+                        for px in barLeft..<barRight {
+                            guard let c = rep.colorAt(x: px, y: py)?.usingColorSpace(.sRGB),
+                                  c.alphaComponent > 0.12 else { continue }
+                            let (r, g, b) = (c.redComponent, c.greenComponent, c.blueComponent)
+                            let saturation = max(r, g, b) - min(r, g, b)
+                            if yPt > 19.6 && c.alphaComponent > 0.3 { inkAboveTextBlock += 1 }
+                            if yPt < 1.5 && c.alphaComponent > 0.3 { bottomEdgeInk += 1 }
+                            if yPt > 5.5 && yPt < 14.2 && c.alphaComponent > 0.35 && saturation < 0.25 {
+                                outlineInk += 1
+                            }
+                            if yPt < 5 && g > r && g > b && saturation > 0.1 { solidInk += 1 }
+                        }
+                    }
+                    if capped {
+                        try expect(inkAboveTextBlock == 0 && bottomEdgeInk == 0,
+                                   "capped today bar ink spans past the text block top/bottom for \(name.rawValue)")
+                    } else {
+                        try expect(outlineInk >= 4 && solidInk >= 3 && bottomEdgeInk == 0,
+                                   "preset outline/solid ink missing or touching canvas bottom for \(name.rawValue)")
+                    }
+                }
+            }
             let previewLine = StackImage.Line(badge: "", label: "5H", value: "99%", remaining: 0.99)
             for name in [NSAppearance.Name.aqua, .darkAqua] {
                 let appearance = NSAppearance(named: name)!
@@ -6616,12 +6666,12 @@ if CommandLine.arguments.contains("--peak-test") {
     exit(failures == 0 ? 0 : 1)
 }
 
-// 离线菜单栏图标预览：按生产画法渲染一张带 🔥 badge 的 PNG（不启动 GUI、不读凭据），
-// 供 badge 几何/垂直位置调整时放大对比。用法：--preview-menubar <path>
+// 离线菜单栏图标预览：按生产画法渲染一张带 🔥 badge + 今日柱（矮绿柱露出完整预设虚线轮廓）
+// 的 PNG（不启动 GUI、不读凭据），供 badge/今日柱几何调整时放大对比。用法：--preview-menubar <path>
 if let i = CommandLine.arguments.firstIndex(of: "--preview-menubar"), CommandLine.arguments.count > i + 1 {
     let line1 = StackImage.Line(badge: "🔥", label: "5H", value: "88%", remaining: 0.88)
     let line2 = StackImage.Line(badge: "", label: "7D", value: "45%", remaining: 0.45)
-    let img = StackImage.make(line1: line1, line2: line2)
+    let img = StackImage.make(line1: line1, line2: line2, todayBar: StackImage.TodayBar(ratio: 0.35))
     if let tiff = img.tiffRepresentation, let rep = NSBitmapImageRep(data: tiff),
        let png = rep.representation(using: .png, properties: [:]) {
         let path = CommandLine.arguments[i + 1]
