@@ -1619,7 +1619,7 @@ enum StackImage {
         }
         static let presetHeight: CGFloat = 17     // 框高 = 预设 100%，外缘 y∈[3,20] 与文字主笔画带 py1..py17 严格同行
         static let maxActualHeight: CGFloat = 17   // 达预设满框封顶，超预设柱高不变
-        static let barWidth: CGFloat = 3.5
+        static let barWidth: CGFloat = 4
         static let leadingGap: CGFloat = 3
         static var blockWidth: CGFloat { ceil(leadingGap + barWidth) }
         var actualHeight: CGFloat {
