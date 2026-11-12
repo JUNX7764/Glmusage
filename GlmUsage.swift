@@ -1584,18 +1584,45 @@ enum StackImage {
         let remaining: Double?
     }
 
-    // 纯几何：badge（峰谷/过期 emoji）挂在文本列左侧向左突出，两行正文从同一 x 起左对齐（5H/7D 对齐）
+    // 纯几何：badge（峰谷/过期 emoji）挂在文本列左侧向左突出，两行正文从同一 x 起左对齐（5H/7D 对齐）；
+    // todayBars=true 时文本列右侧追加今日用量双柱区（灰=预设满高参考 + 彩=实际/预设）
     static func geometry(badge1Width: CGFloat, badge2Width: CGFloat,
-                         text1Width: CGFloat, text2Width: CGFloat)
-            -> (textX: CGFloat, badge1X: CGFloat?, badge2X: CGFloat?, width: CGFloat) {
+                         text1Width: CGFloat, text2Width: CGFloat, todayBars: Bool = false)
+            -> (textX: CGFloat, badge1X: CGFloat?, badge2X: CGFloat?, barsX: CGFloat?, width: CGFloat) {
         let margin: CGFloat = 1
         let gap: CGFloat = 2
         let hasBadge = badge1Width > 0 || badge2Width > 0
         let textX = margin + (hasBadge ? ceil(max(badge1Width, badge2Width)) + gap : 0)
         let badge1X = badge1Width > 0 ? textX - gap - ceil(badge1Width) : nil
         let badge2X = badge2Width > 0 ? textX - gap - ceil(badge2Width) : nil
-        let width = textX + ceil(max(text1Width, text2Width)) + margin
-        return (textX, badge1X, badge2X, width)
+        var width = textX + ceil(max(text1Width, text2Width)) + margin
+        let barsX = todayBars ? width - margin + TodayBars.leadingGap : nil
+        if todayBars { width += TodayBars.blockWidth }
+        return (textX, badge1X, badge2X, barsX, width)
+    }
+
+    /// 今日用量迷你双柱（菜单栏文字右侧；数据源与面板周期分配图一致）：
+    /// 灰柱 = 今日预设（固定满高参考），彩柱 = 实际/预设按比例；未超 = 主题绿、
+    /// 超预设 = 橙且可长过灰柱顶端，一眼看出当日是否已超。
+    struct TodayBars {
+        let ratio: Double       // 实际/预设
+        var overPreset: Bool { ratio > 1 }
+        static let presetHeight: CGFloat = 10
+        static let maxActualHeight: CGFloat = 15
+        static let barWidth: CGFloat = 3
+        static let barGap: CGFloat = 1.5
+        static let leadingGap: CGFloat = 3
+        static var blockWidth: CGFloat { ceil(leadingGap + barWidth + barGap + barWidth) }
+        var actualHeight: CGFloat {
+            max(2, min(Self.maxActualHeight, Self.presetHeight * CGFloat(ratio)))
+        }
+        init?(actual: Double, preset: Double) {
+            guard preset > 0, actual >= 0, actual.isFinite else { return nil }
+            self.init(ratio: actual / preset)
+        }
+        init(ratio: Double) {
+            self.ratio = min(1.6, max(0, ratio))
+        }
     }
 
     private static func attributed(_ line: Line, font: NSFont) -> NSAttributedString {
@@ -1610,7 +1637,7 @@ enum StackImage {
         return result
     }
 
-    static func make(line1: Line, line2: Line, appearance: NSAppearance? = nil) -> NSImage {
+    static func make(line1: Line, line2: Line, todayBars: TodayBars? = nil, appearance: NSAppearance? = nil) -> NSImage {
         let font = NSFont.monospacedDigitSystemFont(ofSize: 10.0, weight: .semibold)
         let s1 = attributed(line1, font: font)
         let s2 = attributed(line2, font: font)
@@ -1618,7 +1645,7 @@ enum StackImage {
         let b1 = line1.badge.isEmpty ? nil : NSAttributedString(string: line1.badge, attributes: badgeAttrs)
         let b2 = line2.badge.isEmpty ? nil : NSAttributedString(string: line2.badge, attributes: badgeAttrs)
         let g = geometry(badge1Width: b1?.size().width ?? 0, badge2Width: b2?.size().width ?? 0,
-                         text1Width: s1.size().width, text2Width: s2.size().width)
+                         text1Width: s1.size().width, text2Width: s2.size().width, todayBars: todayBars != nil)
         let draw = {
             // badge1（峰谷 🔥/过期 ⚠️）挂在两行之间而非钉在 5H 行：emoji 墨迹高 12pt（文字仅 7pt），
             // 原先 y=10.5 会顶着画布上缘（墨迹 11..21）。y=5.5 墨迹带 ≈6..18，中心 12 与两行墨迹块
@@ -1627,6 +1654,15 @@ enum StackImage {
             if let x = g.badge2X { b2?.draw(at: NSPoint(x: x, y: 0.5)) }
             s1.draw(at: NSPoint(x: g.textX, y: 10.5))
             s2.draw(at: NSPoint(x: g.textX, y: 0.5))
+            // 今日双柱：底对齐 y=5（预设柱顶 15、实际柱最高 20，画布 21 内），灰=预设参考、彩=实际
+            if let bars = todayBars, let x = g.barsX {
+                let baseline: CGFloat = 5
+                NSColor.labelColor.withAlphaComponent(0.45).setFill()
+                NSRect(x: x, y: baseline, width: TodayBars.barWidth, height: TodayBars.presetHeight).fill()
+                (bars.overPreset ? NSColor.systemOrange : GLMPeakTint.accent).setFill()
+                NSRect(x: x + TodayBars.barWidth + TodayBars.barGap, y: baseline,
+                       width: TodayBars.barWidth, height: bars.actualHeight).fill()
+            }
         }
         let img = NSImage(size: NSSize(width: ceil(g.width), height: 21), flipped: false) { _ in
             // 正常时不钉死绘制外观，由系统按每条菜单栏各自解析动态颜色，兼容双屏不同底色。
@@ -3796,7 +3832,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
                                     value: Fmt.pct(weekRemaining), remaining: weekRemaining)
         let appearance = statusItem.button?.effectiveAppearance ?? NSApp.effectiveAppearance
         barThemeDark = isDark(appearance)
-        statusItem.button?.image = StackImage.make(line1: line1, line2: line2)
+        // 今日用量迷你双柱（数据源与周期分配图一致；周额度/每日 credits 任一缺失即隐藏）
+        let cycleToday = usage.week.flatMap { week in
+            GLMCycleBudget.build(limit: week.limit, used: week.used, reset: week.reset,
+                                 now: Date(), daily: usage.dailyCredits)
+        }?.days.first { Calendar.current.isDateInToday($0.date) }
+        let todayBars = cycleToday.flatMap { StackImage.TodayBars(actual: $0.actual ?? 0, preset: $0.preset) }
+        statusItem.button?.image = StackImage.make(line1: line1, line2: line2, todayBars: todayBars)
         statusItem.button?.title = ""
         // toolTip 显示最后成功时间而非渲染时间：断网时能直接看出数据有多旧
         statusItem.button?.toolTip = "GLM 余额 · 5H最后成功 \(Fmt.lastOK(fiveHourLastOK))"
@@ -3805,6 +3847,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             + " · 7天Token最后成功 \(Fmt.lastOK(tokens7dLastOK))"
             + " · 30天Token最后成功 \(Fmt.lastOK(tokens30dLastOK))"
             + " · MCP最后成功 \(Fmt.lastOK(toolsLastOK))"
+        if let day = cycleToday, let actual = day.actual {
+            statusItem.button?.toolTip = (statusItem.button?.toolTip ?? "")
+                + " · 今日 \(Fmt.credits(actual)) / 预设 \(Fmt.credits(day.preset)) credits"
+        }
         if UpdateProgressController.shared.isActive {
             statusItem.button?.toolTip = (statusItem.button?.toolTip ?? "")
                 + " · \(UpdateProgressController.shared.statusLine)"
@@ -5938,6 +5984,23 @@ enum GLMOfflineRegression {
             try expect(line2Only.badge1X == nil && line2Only.badge2X != nil
                        && line2Only.badge2X! + ceil(mark2) <= line2Only.textX,
                        "line-2-only badge shifted the shared text column without hanging left")
+            // 今日用量双柱：柱区计入总宽且在文本右侧；实际柱高度按比例换算并封顶
+            let barsGeom = StackImage.geometry(badge1Width: 0, badge2Width: 0, text1Width: 30, text2Width: 30, todayBars: true)
+            try expect(barsGeom.barsX != nil && barsGeom.barsX! > 30
+                       && abs(barsGeom.width - plain.width - StackImage.TodayBars.blockWidth) < 0.01,
+                       "today bars block did not extend the menubar layout to the right of the text")
+            try expect(StackImage.TodayBars(ratio: 0).actualHeight == 2
+                       && StackImage.TodayBars(ratio: 0.5).actualHeight == 5
+                       && StackImage.TodayBars(ratio: 1).actualHeight == 10
+                       && StackImage.TodayBars(ratio: 1.6).actualHeight == 15
+                       && StackImage.TodayBars(ratio: 5).actualHeight == 15,
+                       "today bar height mapping/clamp wrong")
+            try expect(!StackImage.TodayBars(ratio: 0.5).overPreset
+                       && StackImage.TodayBars(ratio: 1.2).overPreset,
+                       "over-preset classification wrong")
+            try expect(StackImage.TodayBars(actual: 0, preset: 0) == nil
+                       && StackImage.TodayBars(actual: -1, preset: 100) == nil,
+                       "invalid today bars input was accepted")
             let previewLine = StackImage.Line(badge: "", label: "5H", value: "99%", remaining: 0.99)
             for name in [NSAppearance.Name.aqua, .darkAqua] {
                 let appearance = NSAppearance(named: name)!
