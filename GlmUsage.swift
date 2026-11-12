@@ -824,9 +824,10 @@ struct UsageData {
 // - series 按自然日给出 totalCredits（字符串小数）与 date（"yyyy-MM-dd"），请求范围内
 //   无缺口，未发生/未用日明确为 0；timezone 字段固定 Asia/Shanghai（日界口径）；
 // - 每日 credits 是自然日口径，而重置点可在日内任意时刻：跨结算点的自然日混入上一
-//   周期用量。本图把周期 7 天对齐到「重置日往前 7 个自然日」，首日组的实际值用减法
-//   精确推导（周期已用 − 其余各日之和），其余各日完整落在周期内直接可用——总量与
-//   官方周已用严格配平，单日仅首日组可能含结算点前的少量迁移；
+//   周期用量。本图把周期 7 天对齐到「重置日往前 7 个自然日」（周期刚开始时改以今天
+//   为 D1，保证今天始终在组内），首日组的实际值用减法精确推导（周期已用 − 其余各日
+//   之和），其余各日完整落在周期内直接可用——总量与官方周已用严格配平，单日仅首日
+//   组可能含结算点前的少量迁移；
 // - 赠送用量（Start Plan）不消耗周额度，经对账确认 series 与周已用口径一致。
 // 权重：工作日 18% × 5 + 周末（周六/周日）5% × 2 = 100%（任意连续 7 个自然日恰含
 // 每个星期几各一次，故权重和恒为 1，与重置锚点无关）。
@@ -857,8 +858,13 @@ struct GLMCycleBudget {
         guard limit > 0, used >= 0, let reset = reset, reset > now,
               reset.timeIntervalSince(now) <= 7 * 86400 else { return nil }
         let today = calendar.startOfDay(for: now)
-        guard let last = calendar.date(byAdding: .day, value: 0, to: calendar.startOfDay(for: reset)),
-              let first = calendar.date(byAdding: .day, value: -6, to: last) else { return nil }
+        guard reset.timeIntervalSince(now) <= 7 * 86400 else { return nil }
+        // 分组锚点：默认 D1 = 重置日−6（以重置日收尾）；周期刚开始（今天的自然日早于该 D1，
+        // 见下方钳制说明）时改以今天为 D1——否则今天不在组内、已过日为空，动态会全部不可知。
+        // D1 下限钳制在周期起点的自然日：再往前会把上一周期的整天用量错记到 D1 头上。
+        let cycleFirstDay = calendar.startOfDay(for: reset.addingTimeInterval(-7 * 86400))
+        let endAnchored = calendar.date(byAdding: .day, value: -6, to: calendar.startOfDay(for: reset)) ?? cycleFirstDay
+        let first = max(cycleFirstDay, min(endAnchored, today))
 
         // series 日期键与本地自然日对齐（目标场景本地时区 = Asia/Shanghai）
         let keyFormatter = DateFormatter()
@@ -6303,6 +6309,20 @@ enum GLMOfflineRegression {
                                   reset: shDate(2026, 11, 12, 9)) == nil, "past reset accepted")
             try expect(buildCycle(limit: 10_000, used: 3_000, daily: cycleDaily,
                                   reset: shDate(2026, 11, 25, 9)) == nil, "reset beyond one cycle accepted")
+            // 周期刚开始（重置卡/刚过重置点，今天的自然日早于重置日−6）：分组改锚定今天为
+            // D1，首日推导 = 全部周期已用，未来动态正常（此前末日锚定把今天排除在组外 → 全未知）
+            let fresh = buildCycle(limit: 10_000, used: 2_224, daily: [:],
+                                   reset: shDate(2026, 11, 19, 14), now: shDate(2026, 11, 12, 15))
+            try expect(fresh?.days.first?.date == shDate(2026, 11, 12)
+                       && fresh?.days.last?.date == shDate(2026, 11, 18),
+                       "fresh cycle must anchor D1 on today instead of excluding it")
+            try expect(fresh!.days[0].actual == 2_224,
+                       "fresh-cycle first day must derive the whole cycle usage")
+            try expect(fresh!.days[1].dynamic != nil && fresh!.days[6].dynamic != nil,
+                       "fresh-cycle future dynamics must not be unknown")
+            try expect(abs(fresh!.days[1].dynamic! - 7_776 * 0.18) < 0.01
+                       && abs(fresh!.days[2].dynamic! - 7_776 * 0.05) < 0.01,
+                       "fresh-cycle snapshot must spread remaining by preset ratio")
 
             // 日粒度口径下无小时网格/DST 敏感逻辑（原 23/25 小时日用例随网格推断一并移除；
             // 标签→日期换算由 parseTimeline 的 round-trip 校验与 timeZone 参数保证）
