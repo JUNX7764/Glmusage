@@ -903,9 +903,9 @@ struct GLMCycleBudget {
         // 动态预设分两段：
         // - 已过天（含今天）= 递推历史值——当天开始时把「当时剩余」按当日之后的剩余权重
         //   归一化，即「那天早上看到的预算」，用于与当天实际对比；
-        // - 未来天 = 快照值——以「当前剩余 ÷ 今天起的剩余权重」一次性按预设比例分给每个
-        //   未过日：同星期几等高，不随天数递减逐日攀升，也不让重置日独吞剩余。
-        //   随当天用量增长，未来柱实时整体下调；周期预算耗尽后为 0（合法值非缺口）。
+        // - 未来天 = 快照值——当前剩余按「严格未来日的权重」一次性按预设比例分给每个未
+        //   过日：同星期几等高、不逐日攀升、重置日不独吞剩余；今天未用完的份额回流未来，
+        //   故省 → 高于预设、超 → 低于预设、踩线 → 等于预设，未来柱之和恒等于当前剩余。
         // 已过日缺实际值 → 其后及未来的动态均不可信（nil），不造数。
         var dates: [Date] = []
         dates.reserveCapacity(7)
@@ -931,7 +931,10 @@ struct GLMCycleBudget {
             }
         }
         if todayIndex >= 0, !subsequentBroken {
-            let snapshotWeight = remainingWeight(todayIndex)
+            // 快照分母只含严格未来日：今天没用完的份额自动回流给未来几天——
+            // 已用 <（含今天的）预设总量 → 未来柱高于预设（省→上调）；超过 → 低于预设（超→下调）；
+            // 恰好踩线 → 等于预设。未来柱之和恒等于当前剩余，总量与官方对账不破。
+            let snapshotWeight = remainingWeight(todayIndex + 1)
             for k in (todayIndex + 1)..<7 {
                 dynamics[k] = remaining * weight(dates[k]) / snapshotWeight
             }
@@ -6273,14 +6276,19 @@ enum GLMOfflineRegression {
             try expect(cycle!.days[0].dynamic == 1_800, "first-day dynamic must equal full-budget share")
             try expect(abs(cycle!.days[2].dynamic! - 8_200 * 0.18 / 0.64) < 0.01,
                        "today dynamic must show its start-of-day walk budget")
-            try expect(abs(cycle!.days[3].dynamic! - 7_000 * 0.05 / 0.64) < 0.01
-                       && abs(cycle!.days[6].dynamic! - 7_000 * 0.18 / 0.64) < 0.01,
+            try expect(abs(cycle!.days[3].dynamic! - 7_000 * 0.05 / 0.46) < 0.01
+                       && abs(cycle!.days[6].dynamic! - 7_000 * 0.18 / 0.46) < 0.01,
                        "future dynamic must snapshot current remaining by preset ratio")
             try expect(cycle!.days[3].dynamic == cycle!.days[4].dynamic
                        && cycle!.days[5].dynamic == cycle!.days[6].dynamic,
                        "future same-weekday bars must be flat (no escalation toward the reset day)")
             try expect(cycle!.days[6].dynamic! < 7_000,
                        "reset day must not absorb the whole remaining budget")
+            try expect(cycle!.days[5].dynamic! > cycle!.days[5].preset,
+                       "underspent cycle must show future dynamics above preset")
+            let futureSum = (3...6).reduce(0.0) { sum, k in sum + cycle!.days[k].dynamic! }
+            try expect(abs(futureSum - 7_000) < 0.01,
+                       "future dynamic bars must sum exactly to current remaining")
             try expect(cycle!.days[3].dynamic != nil, "future day must still carry a dynamic bar")
             // 未超支 → 后续上调（未来日动态 > 静态预设）；超支 → 下调/归零
             let underBudget = buildCycle(limit: 10_000, used: 500, daily: ["2026-11-12": 100, "2026-11-13": 100])
@@ -6320,9 +6328,11 @@ enum GLMOfflineRegression {
                        "fresh-cycle first day must derive the whole cycle usage")
             try expect(fresh!.days[1].dynamic != nil && fresh!.days[6].dynamic != nil,
                        "fresh-cycle future dynamics must not be unknown")
-            try expect(abs(fresh!.days[1].dynamic! - 7_776 * 0.18) < 0.01
-                       && abs(fresh!.days[2].dynamic! - 7_776 * 0.05) < 0.01,
-                       "fresh-cycle snapshot must spread remaining by preset ratio")
+            try expect(abs(fresh!.days[1].dynamic! - 7_776 * 0.18 / 0.82) < 0.01
+                       && abs(fresh!.days[2].dynamic! - 7_776 * 0.05 / 0.82) < 0.01,
+                       "fresh-cycle snapshot must spread remaining over strictly-future weights")
+            try expect(fresh!.days[1].dynamic! < 1_800,
+                       "fresh-cycle overspend (used 2224 > day-one preset 1800) must push dynamics below preset")
 
             // 日粒度口径下无小时网格/DST 敏感逻辑（原 23/25 小时日用例随网格推断一并移除；
             // 标签→日期换算由 parseTimeline 的 round-trip 校验与 timeZone 参数保证）
