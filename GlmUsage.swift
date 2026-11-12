@@ -793,6 +793,8 @@ struct UsageData {
     var tokens7d: ModelUsage?
     var tokens30d: ModelUsage?
     var dailyTokens: [GLMDayBucket]?   // 每日用量：近 30 自然日桶含今日部分累计（缺失日=nil≠0；Gate 已于 2026-11-06 验收开启）
+    var dailyCredits: [String: Double]? // 每日 credits（本周期额度分配图；键 "yyyy-MM-dd"，Asia/Shanghai 自然日）
+    var dailyCreditsError: String?
     var dailyTokensError: String?      // 仅用于 freshness 保留旧值，界面不显示技术错误
     var accountEmail: String?          // 头部可选邮箱（仅现有凭据内可靠可得；绝不写 status.json/日志）
     var accountEmailIsZCode = false     // 手动套餐连接时只表示 ZCode 身份，不代表套餐 Key 的身份
@@ -814,6 +816,112 @@ struct UsageData {
     var fiveHourCardsError: String?
     var weekCardsError: String?
     var subscriptionError: String?
+}
+
+// MARK: - 本周期额度分配（周重置周期 × 每日 credits：实际/静态预设/动态预设 三柱）
+//
+// 数据口径（2026-11-12 只读验收，本机凭据 GET credit-usage/activity?type=1）：
+// - series 按自然日给出 totalCredits（字符串小数）与 date（"yyyy-MM-dd"），请求范围内
+//   无缺口，未发生/未用日明确为 0；timezone 字段固定 Asia/Shanghai（日界口径）；
+// - 每日 credits 是自然日口径，而重置点可在日内任意时刻：跨结算点的自然日混入上一
+//   周期用量。本图把周期 7 天对齐到「重置日往前 7 个自然日」，首日组的实际值用减法
+//   精确推导（周期已用 − 其余各日之和），其余各日完整落在周期内直接可用——总量与
+//   官方周已用严格配平，单日仅首日组可能含结算点前的少量迁移；
+// - 赠送用量（Start Plan）不消耗周额度，经对账确认 series 与周已用口径一致。
+// 权重：工作日 18% × 5 + 周末（周六/周日）5% × 2 = 100%（任意连续 7 个自然日恰含
+// 每个星期几各一次，故权重和恒为 1，与重置锚点无关）。
+
+/// 单日三柱：实际（credits）、静态预设（总额度 × 当日权重）、动态预设（剩余额度按剩余天数权重递推）
+struct GLMCycleDay {
+    let date: Date
+    let isWeekend: Bool
+    let weight: Double
+    let preset: Double
+    let actual: Double?    // nil = 未来日（尚未发生）或数据缺口（后续动态一并不可信）
+    let dynamic: Double?   // nil = 前置实际缺口导致无法递推；周期预算耗尽后为 0（合法值非缺口）
+}
+
+struct GLMCycleBudget {
+    let days: [GLMCycleDay]   // 恰 7 天，旧→新；最后一天 = 重置日
+    let limit: Double
+    let used: Double          // 周期已用（quota 接口权威值）
+    let reset: Date
+
+    static let weekdayWeight = 0.18
+    static let weekendWeight = 0.05
+
+    /// 纯函数：任一异常返回 nil，调用处按「暂无数据」降级，不造数
+    static func build(limit: Double, used: Double, reset: Date?, now: Date,
+                      daily: [String: Double]?, calendar: Calendar = .current) -> GLMCycleBudget? {
+        guard limit > 0, used >= 0, let reset = reset, reset > now,
+              reset.timeIntervalSince(now) <= 7 * 86400 else { return nil }
+        let today = calendar.startOfDay(for: now)
+        guard let last = calendar.date(byAdding: .day, value: 0, to: calendar.startOfDay(for: reset)),
+              let first = calendar.date(byAdding: .day, value: -6, to: last) else { return nil }
+
+        // series 日期键与本地自然日对齐（目标场景本地时区 = Asia/Shanghai）
+        let keyFormatter = DateFormatter()
+        keyFormatter.locale = Locale(identifier: "en_US_POSIX")
+        keyFormatter.dateFormat = "yyyy-MM-dd"
+        keyFormatter.timeZone = calendar.timeZone
+
+        func weekday(_ date: Date) -> Int { calendar.component(.weekday, from: date) }
+        func isWeekend(_ date: Date) -> Bool { weekday(date) == 1 || weekday(date) == 7 }
+        func weight(_ date: Date) -> Double { isWeekend(date) ? weekendWeight : weekdayWeight }
+        // 剩余天数（第 k..<7 天）的权重和；权重恒正
+        func remainingWeight(_ k: Int) -> Double {
+            (k..<7).reduce(0) { sum, j in
+                guard let d = calendar.date(byAdding: .day, value: j, to: first) else { return sum }
+                return sum + weight(d)
+            }
+        }
+
+        // 每日实际：首日组用减法推导；其余各组完整落在周期内，直接取接口自然日值。
+        // 中间任一日缺失 = 数据缺口 → 首日无法精确推导，宁可缺口不造数。
+        var actuals = [Double?](repeating: nil, count: 7)
+        var sumAfterFirst = 0.0
+        var othersValid = true
+        for k in 1..<7 {
+            guard let day = calendar.date(byAdding: .day, value: k, to: first) else { return nil }
+            guard day <= today else { continue }   // 未来日：无实际值
+            guard let value = daily?[keyFormatter.string(from: day)] else { othersValid = false; continue }
+            actuals[k] = value
+            sumAfterFirst += value
+        }
+        if othersValid {
+            let derived = used - sumAfterFirst
+            actuals[0] = derived >= 0 ? derived : nil   // 负值 = 口径漂移，按缺口处理
+        }
+
+        // 动态预设递推：每天开始时把「当时剩余额度」按剩余天数权重重新分配；
+        // 已过期日缺实际值 → 其后动态不可信（nil），已耗尽 → 其后动态为 0（合法）
+        var days: [GLMCycleDay] = []
+        days.reserveCapacity(7)
+        var remaining = limit
+        var subsequentBroken = false
+        for k in 0..<7 {
+            guard let day = calendar.date(byAdding: .day, value: k, to: first) else { return nil }
+            let dayWeight = weight(day)
+            let dynamic: Double? = subsequentBroken ? nil : remaining * dayWeight / remainingWeight(k)
+            let actual = actuals[k]
+            if let actual = actual {
+                remaining = max(0, remaining - actual)
+            } else if day <= today {
+                subsequentBroken = true
+            }
+            days.append(GLMCycleDay(date: day, isWeekend: isWeekend(day), weight: dayWeight,
+                                    preset: limit * dayWeight, actual: actual, dynamic: dynamic))
+        }
+        return GLMCycleBudget(days: days, limit: limit, used: used, reset: reset)
+    }
+
+    /// 周期剩余额度（quota 权威口径）
+    var remaining: Double { max(0, limit - used) }
+    /// 今天之后的剩余天数（不含今天；今天之后无剩余日时为 0）
+    func futureDayCount(now: Date, calendar: Calendar = .current) -> Int {
+        let today = calendar.startOfDay(for: now)
+        return days.filter { $0.date > today }.count
+    }
 }
 
 enum GLMNumber {
@@ -952,6 +1060,7 @@ enum GLMPlanConnection {
 // 另有两个扩展接口：
 //   GET https://zcode.z.ai/api/v1/coding-plan/reset/status  重置卡（额度重置卡），
 //       需 Authorization/X-Bigmodel-Authorization/Bigmodel-Target-Type 三个自定义头，成功码 code==0
+//   GET {base}/api/monitor/credit-usage/activity?type=1      每日 credits（本周期额度分配图）
 //   GET {base}/api/biz/subscription/list                    套餐订阅（code==200，data 为数组）
 
 enum Fetcher {
@@ -974,11 +1083,11 @@ enum Fetcher {
 
     /// 通用 GET（code==200 判成功），回调 data 字段原始 JSON（dict / array 均可）
     private static func fetchRaw(apiKey: String, path: String, from: Date? = nil, to: Date? = nil, rawKey: Bool = false,
-                                 completion: @escaping (Any?, String?) -> Void) {
+                                 extraQuery: [URLQueryItem] = [], completion: @escaping (Any?, String?) -> Void) {
         let req: URLRequest?
         if let from = from, let to = to {
             var comp = URLComponents(string: base + path)
-            comp?.queryItems = winParams(from: from, to: to)
+            comp?.queryItems = winParams(from: from, to: to) + extraQuery
             req = comp?.url.map { authRequest($0.absoluteString, apiKey: apiKey, rawKey: rawKey)! }
         } else {
             req = authRequest(base + path, apiKey: apiKey, rawKey: rawKey)
@@ -1001,10 +1110,10 @@ enum Fetcher {
         }.resume()
     }
 
-    /// data 为 dict 的接口走这里（额度窗口 / token 统计 / MCP 工具）
+    /// data 为 dict 的接口走这里（额度窗口 / token 统计 / MCP 工具 / 每日 credits）
     static func fetch(apiKey: String, path: String, from: Date? = nil, to: Date? = nil, rawKey: Bool = false,
-                      completion: @escaping ([String: Any]?, String?) -> Void) {
-        fetchRaw(apiKey: apiKey, path: path, from: from, to: to, rawKey: rawKey) { data, err in
+                      extraQuery: [URLQueryItem] = [], completion: @escaping ([String: Any]?, String?) -> Void) {
+        fetchRaw(apiKey: apiKey, path: path, from: from, to: to, rawKey: rawKey, extraQuery: extraQuery) { data, err in
             completion(data as? [String: Any], err)
         }
     }
@@ -1182,6 +1291,43 @@ enum Fetcher {
             }
         }
         return ModelUsage(totalTokens: Double(tokens), totalCalls: Double(calls), byModel: byModel)
+    }
+
+    /// 每日 credits（本周期额度分配图数据源）：GET /api/monitor/credit-usage/activity?type=1
+    /// 验收口径（2026-11-12，本机 ZCode 凭证 Bearer）：code==200，data.timezone 固定
+    /// "Asia/Shanghai"，data.series 按自然日给出 totalCredits（字符串小数）+ date，
+    /// 请求范围内无缺口、未发生日明确为 0。与既有监控接口同域名同认证，无新增请求头。
+    static func fetchDailyCredits(apiKey: String, from: Date, to: Date, rawKey: Bool = false,
+                                  completion: @escaping ([String: Double]?, String?) -> Void) {
+        fetch(apiKey: apiKey, path: "/api/monitor/credit-usage/activity", from: from, to: to, rawKey: rawKey,
+              extraQuery: [URLQueryItem(name: "type", value: "1")]) { data, err in
+            guard let data = data, err == nil else { completion(nil, err ?? "no data"); return }
+            guard let series = parseDailyCredits(data) else {
+                completion(nil, "missing or invalid daily credits fields"); return
+            }
+            completion(series, nil)
+        }
+    }
+
+    /// credit-usage/activity data → ["yyyy-MM-dd": credits]。任一异常整体拒绝：
+    /// timezone 缺失或不符、series 缺失/为空、date 非规定格式（round-trip 校验）、
+    /// totalCredits 缺失/非法/负值、日期重复——未知日不得当 0，由上层按缺口降级。
+    static func parseDailyCredits(_ data: [String: Any]) -> [String: Double]? {
+        // 日界口径固定 Asia/Shanghai（与本地自然日一致的目标场景）；漂移说明口径变了，整体拒绝
+        guard let timezone = data["timezone"] as? String, timezone == "Asia/Shanghai" else { return nil }
+        guard let rows = data["series"] as? [[String: Any]], !rows.isEmpty else { return nil }
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.dateFormat = "yyyy-MM-dd"
+        var result: [String: Double] = [:]
+        for row in rows {
+            guard let text = row["date"] as? String,
+                  let date = formatter.date(from: text), formatter.string(from: date) == text else { return nil }
+            guard let credits = GLMNumber.finite(row["totalCredits"]), credits >= 0, credits.isFinite else { return nil }
+            guard result[text] == nil else { return nil }   // 日期重复 = 协议异常（可能双计）
+            result[text] = credits
+        }
+        return result
     }
 
     /// tool-usage：MCP 工具次数（网络搜索 / 网页读取）
@@ -2656,6 +2802,387 @@ final class GLMDailyUsageSectionView: NSView {
     }
 }
 
+// MARK: - 本周期额度分配柱状图（7 天 × 实际/预设/动态 三柱，credits 口径）
+final class GLMCycleBudgetCanvas: NSView {
+    private var budget: GLMCycleBudget?
+    private(set) var selectedIndex = 0
+    /// 选中变化回调（含键盘/鼠标）；上层仅记录状态用于面板重建，不触发刷新
+    var onSelect: ((Int) -> Void)?
+    private var trackingArea: NSTrackingArea?
+
+    override var acceptsFirstResponder: Bool { true }
+    override var focusRingMaskBounds: NSRect { bounds }
+    override func drawFocusRingMask() { NSBezierPath(roundedRect: bounds, xRadius: 3, yRadius: 3).fill() }
+    override func becomeFirstResponder() -> Bool {
+        let accepted = super.becomeFirstResponder()
+        if accepted { noteFocusRingMaskChanged() }
+        return accepted
+    }
+    override func resignFirstResponder() -> Bool {
+        let accepted = super.resignFirstResponder()
+        if accepted { noteFocusRingMaskChanged() }
+        return accepted
+    }
+
+    var cycleDays: [GLMCycleDay] { budget?.days ?? [] }
+
+    func configure(budget: GLMCycleBudget?, initialIndex: Int) {
+        self.budget = budget
+        let count = budget?.days.count ?? 1
+        selectedIndex = min(max(0, initialIndex), max(0, count - 1))
+        needsDisplay = true
+        updateAccessibilityValue()
+    }
+
+    private var columnWidth: CGFloat { bounds.width / CGFloat(max(1, budget?.days.count ?? 1)) }
+    private func clamped(_ index: Int) -> Int {
+        guard let days = budget?.days, !days.isEmpty else { return 0 }
+        return max(0, min(days.count - 1, index))
+    }
+    private func dayIndex(atX x: CGFloat) -> Int {
+        clamped(Int(x / max(1, columnWidth)))
+    }
+    private func select(_ index: Int) {
+        let next = clamped(index)
+        guard next != selectedIndex else { return }
+        selectedIndex = next
+        needsDisplay = true
+        updateAccessibilityValue()
+        onSelect?(next)
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        NSColor.labelColor.withAlphaComponent(0.15).setFill()
+        NSRect(x: 0, y: 0, width: bounds.width, height: 1).fill()
+        guard let days = budget?.days, !days.isEmpty else { return }
+        let chartHeight = bounds.height - 3
+        let groupWidth = columnWidth
+        let barWidth = min(9, max(4, (groupWidth - 6) / 3))
+        let barGap: CGFloat = 1
+        let groupSpan = barWidth * 3 + barGap * 2
+        let inset = (groupWidth - groupSpan) / 2
+        let today = Calendar.current.startOfDay(for: Date())
+        var maxValue = 0.0
+        for day in days {
+            maxValue = max(maxValue, day.preset)
+            if let value = day.dynamic { maxValue = max(maxValue, value) }
+            if let value = day.actual { maxValue = max(maxValue, value) }
+        }
+        func barHeight(_ value: Double) -> CGFloat {
+            guard maxValue > 0 else { return 3 }
+            return min(chartHeight, max(3, chartHeight * CGFloat(value / maxValue)))
+        }
+        for (index, day) in days.enumerated() {
+            let selected = index == selectedIndex
+            let future = day.date > today
+            // 未来日整体降透明：预设/动态仍有参考价值，实际柱本就不存在
+            let dim = future ? 0.45 : 1.0
+            if selected {
+                NSColor.labelColor.withAlphaComponent(0.06).setFill()
+                NSRect(x: CGFloat(index) * groupWidth, y: 1, width: groupWidth, height: bounds.height - 1).fill()
+            }
+            let originX = CGFloat(index) * groupWidth + inset
+            func drawBar(_ value: Double?, _ color: NSColor, slot: Int) {
+                guard let value = value else { return }
+                let x = originX + CGFloat(slot) * (barWidth + barGap)
+                color.withAlphaComponent(selected ? dim : 0.75 * dim).setFill()
+                if value <= 0 {
+                    NSRect(x: x, y: 1, width: barWidth, height: 2).fill()   // 零值 = 基线短柱
+                } else {
+                    NSRect(x: x, y: 1, width: barWidth, height: barHeight(value)).fill()
+                }
+            }
+            drawBar(day.preset, .secondaryLabelColor, slot: 0)   // 静态预设：灰
+            drawBar(day.dynamic, .systemOrange, slot: 1)         // 动态预设：橙
+            drawBar(day.actual, GLMPeakTint.accent, slot: 2)     // 实际：主色
+        }
+    }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        installTrackingArea()
+    }
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        installTrackingArea()
+    }
+    override func layout() {
+        super.layout()
+        installTrackingArea()
+    }
+    private func installTrackingArea() {
+        if let old = trackingArea { removeTrackingArea(old); trackingArea = nil }
+        guard window != nil else { return }
+        let area = NSTrackingArea(rect: bounds, options: [.mouseMoved, .mouseEnteredAndExited, .activeAlways, .inVisibleRect], owner: self, userInfo: nil)
+        addTrackingArea(area)
+        trackingArea = area
+    }
+    override func mouseMoved(with event: NSEvent) {
+        select(dayIndex(atX: convert(event.locationInWindow, from: nil).x))
+    }
+    override func mouseDown(with event: NSEvent) {
+        select(dayIndex(atX: convert(event.locationInWindow, from: nil).x))
+        window?.makeFirstResponder(self)   // 点击后即可用方向键继续切换
+    }
+    override func mouseExited(with event: NSEvent) {}   // 离开图表：保留最后选中值
+    override func keyDown(with event: NSEvent) {
+        switch event.keyCode {
+        case 123: select(selectedIndex - 1)   // ←
+        case 124: select(selectedIndex + 1)   // →
+        default: super.keyDown(with: event)
+        }
+    }
+
+    private func updateAccessibilityValue() {
+        guard let days = budget?.days, days.indices.contains(selectedIndex) else {
+            setAccessibilityValue(""); return
+        }
+        let day = days[selectedIndex]
+        let actual = day.actual.map { "实际 \(Fmt.credits($0))" } ?? "未来日"
+        let dynamic = day.dynamic.map { "动态 \(Fmt.credits($0))" } ?? "动态未知"
+        setAccessibilityValue("\(Fmt.monthDay(day.date)) 预设 \(Fmt.credits(day.preset)) \(actual) \(dynamic)")
+    }
+}
+
+// 「本周期额度分配」整块：标题行 + 选中行 + 三柱图 + 逐日刻度 + 图例 + 汇总行。
+// 与「每日用量」同构（可折叠、悬停/键盘选日），数据为 credits 口径的周期 7 天。
+final class GLMCycleBudgetSectionView: NSView {
+    private let dateLabel = NSTextField(wrappingLabelWithString: "")
+    private let valueLabel = NSTextField(wrappingLabelWithString: "")
+    private let canvas = GLMCycleBudgetCanvas()
+
+    /// 柱图（供面板把周期图接进 key view loop，Tab/FKA 可达）
+    var chartCanvas: GLMCycleBudgetCanvas { canvas }
+
+    /// 汇总行文案：周期剩余 + 未来天数 + 未来日均值（按未过自然日简单平均，逐日权重差异看动态柱）
+    static func summaryText(for budget: GLMCycleBudget?, now: Date = Date()) -> String {
+        guard let budget = budget else { return "" }
+        let future = budget.futureDayCount(now: now)
+        if future > 0 {
+            let average = budget.remaining / Double(future)
+            return "周期剩余 \(Fmt.credits(budget.remaining)) credits · 剩 \(future) 天 · 日均约 \(Fmt.credits(average))"
+        }
+        return "周期剩余 \(Fmt.credits(budget.remaining)) credits · 今日重置"
+    }
+
+    init(budget: GLMCycleBudget?, hasData: Bool, pendingNote: Bool, selectedIndex: Int?, expanded: Bool,
+         toggleTarget: AnyObject?, toggleAction: Selector, onSelect: @escaping (Int) -> Void) {
+        super.init(frame: .zero)
+        translatesAutoresizingMaskIntoConstraints = false
+        let stack = GLMPanelStack()
+        stack.orientation = .vertical
+        stack.alignment = .leading
+        stack.spacing = 4
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(stack)
+        NSLayoutConstraint.activate([stack.topAnchor.constraint(equalTo: topAnchor), stack.bottomAnchor.constraint(equalTo: bottomAnchor),
+                                     stack.leadingAnchor.constraint(equalTo: leadingAnchor), stack.trailingAnchor.constraint(equalTo: trailingAnchor)])
+
+        // 标题行：与「每日用量」同款（chevron + 整行可点折叠）
+        let header = NSStackView()
+        header.orientation = .horizontal
+        header.alignment = .centerY
+        header.spacing = 6
+        header.translatesAutoresizingMaskIntoConstraints = false
+        let icon = NSImageView(image: NSImage(systemSymbolName: "chart.bar.fill", accessibilityDescription: nil) ?? NSImage())
+        icon.contentTintColor = GLMPeakTint.accent
+        icon.symbolConfiguration = NSImage.SymbolConfiguration(pointSize: 14, weight: .regular)
+        icon.setContentHuggingPriority(.required, for: .horizontal)
+        let title = NSTextField(wrappingLabelWithString: "本周期额度分配")
+        title.font = .systemFont(ofSize: 12, weight: .semibold)
+        title.textColor = .labelColor
+        title.lineBreakMode = .byTruncatingTail
+        title.maximumNumberOfLines = 1
+        title.setContentCompressionResistancePriority(.required, for: .horizontal)
+        let spacer = NSView()
+        spacer.setContentHuggingPriority(.init(1), for: .horizontal)
+        spacer.setContentCompressionResistancePriority(.init(1), for: .horizontal)
+        let chevron = NSImageView(image: NSImage(systemSymbolName: expanded ? "chevron.up" : "chevron.down", accessibilityDescription: nil) ?? NSImage())
+        chevron.contentTintColor = .secondaryLabelColor
+        chevron.symbolConfiguration = NSImage.SymbolConfiguration(pointSize: 10, weight: .regular)
+        chevron.widthAnchor.constraint(equalToConstant: 24).isActive = true
+        chevron.heightAnchor.constraint(equalToConstant: 22).isActive = true
+        if pendingNote {
+            let pending = NSTextField(wrappingLabelWithString: "待更新")
+            pending.font = .systemFont(ofSize: 10)
+            pending.textColor = .secondaryLabelColor
+            pending.lineBreakMode = .byTruncatingTail
+            pending.maximumNumberOfLines = 1
+            header.addArrangedSubview(pending)
+        }
+        header.addArrangedSubview(icon)
+        header.addArrangedSubview(title)
+        header.addArrangedSubview(spacer)
+        header.addArrangedSubview(chevron)
+        header.translatesAutoresizingMaskIntoConstraints = false
+        let toggle = GLMPanelAction(title: "", target: toggleTarget, action: toggleAction)
+        toggle.isBordered = false
+        toggle.wantsLayer = true
+        toggle.layer?.cornerRadius = 6
+        let actionTitle = (expanded ? "收起" : "展开") + "本周期额度分配"
+        toggle.setAccessibilityLabel(actionTitle)
+        toggle.toolTip = actionTitle
+        toggle.addSubview(header)
+        NSLayoutConstraint.activate([header.leadingAnchor.constraint(equalTo: toggle.leadingAnchor),
+                                     header.trailingAnchor.constraint(equalTo: toggle.trailingAnchor),
+                                     header.centerYAnchor.constraint(equalTo: toggle.centerYAnchor)])
+        toggle.heightAnchor.constraint(equalToConstant: 26).isActive = true
+        stack.addArrangedSubview(toggle)
+        toggle.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
+
+        guard expanded else { return }
+
+        // 选中行：日期 + 三柱数值（实际/预设/动态 + 超出量）；缺数据时显示「暂不可用」
+        dateLabel.font = .systemFont(ofSize: 11)
+        dateLabel.textColor = .secondaryLabelColor
+        dateLabel.lineBreakMode = .byTruncatingTail
+        dateLabel.maximumNumberOfLines = 1
+        valueLabel.font = .systemFont(ofSize: 11, weight: .semibold)
+        valueLabel.textColor = .labelColor
+        valueLabel.lineBreakMode = .byTruncatingTail
+        valueLabel.maximumNumberOfLines = 1
+        valueLabel.setContentCompressionResistancePriority(.required, for: .horizontal)
+        let selectionRow = NSStackView()
+        selectionRow.orientation = .horizontal
+        selectionRow.alignment = .centerY
+        selectionRow.spacing = 6
+        selectionRow.translatesAutoresizingMaskIntoConstraints = false
+        selectionRow.addArrangedSubview(dateLabel)
+        let midSpacer = NSView()
+        midSpacer.setContentHuggingPriority(.init(1), for: .horizontal)
+        midSpacer.setContentCompressionResistancePriority(.init(1), for: .horizontal)
+        selectionRow.addArrangedSubview(midSpacer)
+        selectionRow.addArrangedSubview(valueLabel)
+        stack.addArrangedSubview(selectionRow)
+        selectionRow.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
+
+        guard let budget = budget, !budget.days.isEmpty else {
+            dateLabel.stringValue = hasData ? "暂无周期数据" : "暂不可用"
+            valueLabel.stringValue = ""
+            canvas.isHidden = true
+            return
+        }
+
+        // 默认选中最新已过日（今日），面板打开期间重建保留选择
+        let today = Calendar.current.startOfDay(for: Date())
+        let elapsedIndex = max(0, budget.days.lastIndex(where: { $0.date <= today }) ?? 0)
+        canvas.configure(budget: budget, initialIndex: selectedIndex ?? elapsedIndex)
+        canvas.focusRingType = .default
+        canvas.onSelect = { [weak self] index in
+            self?.syncSelection(index)
+            onSelect(index)
+        }
+        canvas.translatesAutoresizingMaskIntoConstraints = false
+        canvas.setAccessibilityLabel("本周期 7 天额度分配柱状图，实际/预设/动态三柱，可用左右方向键选择日期")
+        canvas.heightAnchor.constraint(equalToConstant: 62).isActive = true
+        stack.addArrangedSubview(canvas)
+        canvas.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
+
+        // 逐日刻度：星期几 + 日期；今天主色、周末橙（区分工作日/周末权重口径）
+        let ticks = NSStackView()
+        ticks.orientation = .horizontal
+        ticks.distribution = .fillEqually
+        ticks.spacing = 0
+        ticks.translatesAutoresizingMaskIntoConstraints = false
+        let weekdayNames = [2: "一", 3: "二", 4: "三", 5: "四", 6: "五", 7: "六", 1: "日"]
+        for day in budget.days {
+            let weekday = Calendar.current.component(.weekday, from: day.date)
+            let tick = NSTextField(wrappingLabelWithString: "\(weekdayNames[weekday] ?? "?") \(Fmt.dayTick(day.date))")
+            tick.font = .systemFont(ofSize: 9)
+            tick.alignment = .center
+            tick.lineBreakMode = .byTruncatingTail
+            tick.maximumNumberOfLines = 1
+            if day.date == today {
+                tick.textColor = GLMPeakTint.accent
+                tick.font = .systemFont(ofSize: 9, weight: .semibold)
+            } else if day.isWeekend {
+                tick.textColor = .systemOrange
+            } else {
+                tick.textColor = .secondaryLabelColor
+            }
+            ticks.addArrangedSubview(tick)
+        }
+        stack.addArrangedSubview(ticks)
+        ticks.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
+
+        // 图例：三柱含义（颜色与画布一致）
+        let legend = NSStackView()
+        legend.orientation = .horizontal
+        legend.alignment = .centerY
+        legend.spacing = 4
+        legend.translatesAutoresizingMaskIntoConstraints = false
+        func legendItem(_ color: NSColor, _ text: String) {
+            let swatch = NSView()
+            swatch.wantsLayer = true
+            swatch.layer?.backgroundColor = color.cgColor
+            swatch.layer?.cornerRadius = 2
+            swatch.translatesAutoresizingMaskIntoConstraints = false
+            swatch.widthAnchor.constraint(equalToConstant: 8).isActive = true
+            swatch.heightAnchor.constraint(equalToConstant: 8).isActive = true
+            let label = NSTextField(wrappingLabelWithString: text)
+            label.font = .systemFont(ofSize: 10)
+            label.textColor = .secondaryLabelColor
+            label.lineBreakMode = .byTruncatingTail
+            label.maximumNumberOfLines = 1
+            legend.addArrangedSubview(swatch)
+            legend.addArrangedSubview(label)
+        }
+        legendItem(GLMPeakTint.accent, "实际")
+        legendItem(.secondaryLabelColor, "预设")
+        legendItem(.systemOrange, "动态")
+        let legendSpacer = NSView()
+        legendSpacer.setContentHuggingPriority(.init(1), for: .horizontal)
+        legendSpacer.setContentCompressionResistancePriority(.init(1), for: .horizontal)
+        legend.addArrangedSubview(legendSpacer)
+        stack.addArrangedSubview(legend)
+        legend.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
+
+        // 汇总行：周期剩余 + 未来天数 + 日均
+        let summary = NSTextField(wrappingLabelWithString: Self.summaryText(for: budget))
+        summary.font = .systemFont(ofSize: 10)
+        summary.textColor = .secondaryLabelColor
+        summary.lineBreakMode = .byTruncatingTail
+        summary.maximumNumberOfLines = 1
+        stack.addArrangedSubview(summary)
+        summary.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
+        stack.setCustomSpacing(4, after: ticks)
+
+        syncSelection(canvas.selectedIndex)
+    }
+
+    required init?(coder: NSCoder) { fatalError() }
+
+    private func syncSelection(_ index: Int) {
+        // 由 canvas 在选中变化时调用；直接改本块标签，不重建面板、不发请求
+        let days = canvas.cycleDays
+        guard days.indices.contains(index) else { return }
+        let day = days[index]
+        let now = Date()
+        dateLabel.stringValue = day.date == Calendar.current.startOfDay(for: now)
+            ? Fmt.monthDay(day.date) + "（今日未结束）"
+            : Fmt.monthDay(day.date)
+        var parts: [String] = []
+        parts.append("实际 " + (day.actual.map { Fmt.credits($0) } ?? "—"))
+        parts.append("预设 \(Fmt.credits(day.preset))")
+        if let dynamic = day.dynamic {
+            parts.append("动态 \(Fmt.credits(dynamic))")
+            if let actual = day.actual, actual > day.preset {
+                parts.append("超 \(Fmt.credits(actual - day.preset))")
+            } else if let actual = day.actual, day.date <= now {
+                parts.append("省 \(Fmt.credits(day.preset - actual))")
+            }
+        } else {
+            parts.append("动态未知")
+        }
+        valueLabel.stringValue = parts.joined(separator: " · ")
+        if let actual = day.actual, actual > day.preset, day.date <= now {
+            valueLabel.textColor = .systemOrange
+        } else {
+            valueLabel.textColor = .labelColor
+        }
+    }
+}
+
 final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     private var statusItem: NSStatusItem!
     // 状态栏底色随全屏进出/深浅模式翻转时，KVO 触发按新外观重画（否则浅色栏上残留白色余量文字）；
@@ -2695,6 +3222,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     private var expandedModelWindows: Set<Int> = []
     private var mcpExpanded = true
     private var dailyExpanded = true
+    private var cycleExpanded = true        // 本周期额度分配卡（credits 三柱图）折叠态
+    private var cycleSelectedIndex: Int?    // 周期图选中日；面板重开时归位到最新已过日
     private var updateMessage: String?
     private var updateMessageDismissal: DispatchWorkItem?
     private var updateProgressObserver: NSObjectProtocol?
@@ -2740,6 +3269,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         return SHA256.hash(data: Data(key.utf8)) == planCredential
     }
     private var dailyLastOK: Date?
+    private var cycleCreditsLastOK: Date?
     // 每日图选中日（面板每 10s 重建后沿用；nil = 用默认最新有记录日，通常为今日）
     private var dailySelectedIndex: Int?
 
@@ -2947,6 +3477,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
                 failed.tokens7dError = error
                 failed.tokens30dError = error
                 failed.dailyTokensError = error
+                failed.dailyCreditsError = error
                 failed.toolsError = error
                 failed.fiveHourCardsError = error
                 failed.weekCardsError = error
@@ -3052,6 +3583,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
                 }
                 wg.leave()
             }
+            // 每日 credits（本周期额度分配图）：窗口 = 周期首日 0 点 → 重置日 23:59:59，
+            // 周期锚点取当前周额度窗口的 nextResetTime（quota 已有数据才拉，无则板块显示暂无数据）
+            if let weekReset = usage.week?.reset {
+                let cal = Calendar.current
+                let from = cal.date(byAdding: .day, value: -6, to: cal.startOfDay(for: weekReset)) ?? weekReset
+                let to = cal.startOfDay(for: weekReset).addingTimeInterval(86_399)
+                wg.enter()
+                Fetcher.fetchDailyCredits(apiKey: key, from: from, to: to, rawKey: savedConnection) { r, err in
+                    accumulator.update { current in
+                        current.dailyCredits = r
+                        current.dailyCreditsError = r == nil ? (err ?? "no data") : nil
+                    }
+                    wg.leave()
+                }
+            }
             group.enter()
             wg.notify(queue: .global()) { group.leave() }
         }
@@ -3088,6 +3634,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             let daily = GLMFreshness.apply(fresh: fresh.dailyTokens, failure: fresh.dailyTokensError,
                 old: usage.dailyTokens, oldLastOK: dailyLastOK, oldError: usage.dailyTokensError, now: now)
             usage.dailyTokens = daily.value; dailyLastOK = daily.lastOK; usage.dailyTokensError = daily.error
+            // 每日 credits：失败保留旧值（周期图标注「待更新」）
+            let cycleCredits = GLMFreshness.apply(fresh: fresh.dailyCredits, failure: fresh.dailyCreditsError,
+                old: usage.dailyCredits, oldLastOK: cycleCreditsLastOK, oldError: usage.dailyCreditsError, now: now)
+            usage.dailyCredits = cycleCredits.value; cycleCreditsLastOK = cycleCredits.lastOK; usage.dailyCreditsError = cycleCredits.error
             // 头部可选邮箱（本地凭据读取结果，无网络语义；nil → 隐藏整行）
             usage.accountEmail = fresh.accountEmail
             usage.accountEmailIsZCode = fresh.accountEmailIsZCode
@@ -3147,6 +3697,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     // 每日桶：与慢项同节奏刷新；超过 30 分钟未成功视为过期（仅用于简短「待更新」提示）
     private var dailyStale: Bool {
         isStale(dailyLastOK, hasData: usage.dailyTokens != nil, after: tokensStaleAfter)
+    }
+    // 每日 credits：与每日桶同口径
+    private var cycleCreditsStale: Bool {
+        isStale(cycleCreditsLastOK, hasData: usage.dailyCredits != nil, after: tokensStaleAfter)
     }
 
     private func attachBarAppearanceObserver() {
@@ -3306,6 +3860,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     @objc private func togglePanel() {
         if popover.isShown { popover.performClose(nil); return }
         dailySelectedIndex = nil
+        cycleSelectedIndex = nil
         if !preview { refresh(tokens: false); checkForUpdate() }
         rebuildPanel()
         if let button = statusItem.button {
@@ -3461,6 +4016,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     }
     @objc private func toggleMCP() { mcpExpanded.toggle(); rebuildPanel() }
     @objc private func toggleDaily() { dailyExpanded.toggle(); rebuildPanel() }
+    @objc private func toggleCycle() { cycleExpanded.toggle(); rebuildPanel() }
     // 版本点击等临时状态行；dismissAfter 到点后自动清除（与 CodexUsage 一致）
     private func setUpdateMessage(_ message: String?, dismissAfter: TimeInterval? = nil) {
         updateMessageDismissal?.cancel()
@@ -3498,6 +4054,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         usage.resetCards = ResetCards(fiveHour: [now.addingTimeInterval(864000)], week: [now.addingTimeInterval(1728000)])
         fiveHourLastOK = now; weekLastOK = now; tokensTodayLastOK = now; tokens7dLastOK = now; tokens30dLastOK = now; toolsLastOK = now; fiveHourCardsLastOK = now; weekCardsLastOK = now
         dailyLastOK = now   // 预览每日桶视为新鲜，避免误显「待更新」
+        cycleCreditsLastOK = now   // 预览每日 credits 同上
         subscriptionLastOK = now
         if CommandLine.arguments.contains("--preview-quota-alignment") {
             // usedRatio 0 → 剩余 100% + 时间未知，即百分比列最宽展示值（曾因列宽 40pt 把 "100%" 折成两行）
@@ -3547,12 +4104,35 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         // 预览仅展示目标体验；生产数据来自真实接口（Gate 已于 2026-11-06 验收）。
         usage.dailyTokens = (newZCode && empty) || CommandLine.arguments.contains("--preview-daily-unavailable")
             ? nil : previewDailyBuckets()
+        // 本周期额度分配预览：与预览周窗口（limit 10000 / used 2700 / 3 天后重置）对齐的
+        // 每日 credits；已过日（idx1..3）合计 2200 → 首日由减法推导出 500，总量严格配平
+        usage.dailyCredits = empty ? nil : previewDailyCredits()
         // 头部邮箱预览（假数据；生产邮箱只来自现有凭据库且不可得即隐藏）
         if CommandLine.arguments.contains("--preview-email") {
             usage.accountEmailIsZCode = CommandLine.arguments.contains("--preview-email-zcode")
             usage.accountEmail = CommandLine.arguments.contains("--preview-email-long")
                 ? "long-username.glm.account@example-mail.cn" : "preview@example.com"
         }
+    }
+
+    /// 合成本周期每日 credits（仅预览）：与预览周窗口对齐（重置日往前 7 个自然日）。
+    /// 已过日 idx1..3 = 600/900/700（合计 2200），首日由 GLMCycleBudget 减法推导出
+    /// 2700 − 2200 = 500；idx0 本身不入字典（生产口径同样由减法得出）
+    private func previewDailyCredits() -> [String: Double] {
+        let cal = Calendar.current
+        let resetDay = cal.startOfDay(for: Date().addingTimeInterval(259_200))
+        let first = cal.date(byAdding: .day, value: -6, to: resetDay) ?? resetDay
+        let fmt = DateFormatter()
+        fmt.locale = Locale(identifier: "en_US_POSIX")
+        fmt.dateFormat = "yyyy-MM-dd"
+        let byIndex: [Int: Double] = [1: 600, 2: 900, 3: 700]
+        var result: [String: Double] = [:]
+        for (k, value) in byIndex {
+            if let day = cal.date(byAdding: .day, value: k, to: first) {
+                result[fmt.string(from: day)] = value
+            }
+        }
+        return result
     }
 
     /// 合成每日桶（仅预览/离线测试）：确定性伪随机高度 + 固定零日/缺日位点，
@@ -3919,6 +4499,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         addContent(dailySection, to: dailyCard)
         add(dailyCard)
 
+        // 本周期额度分配（credits）：重置周期 7 天 × 实际/预设/动态三柱；
+        // 需要周额度窗口（limit/used/reset）与每日 credits 两个数据源齐备才有图
+        let cycleBudget = usage.week.flatMap { week in
+            GLMCycleBudget.build(limit: week.limit, used: week.used, reset: week.reset,
+                                 now: Date(), daily: usage.dailyCredits)
+        }
+        let cyclePending = usage.dailyCredits != nil && (usage.dailyCreditsError != nil || cycleCreditsStale)
+        let cycleCard = GLMPanelCard()
+        cycleCard.content.spacing = 4
+        let cycleSection = GLMCycleBudgetSectionView(budget: cycleBudget, hasData: usage.dailyCredits != nil,
+                                                     pendingNote: cyclePending, selectedIndex: cycleSelectedIndex,
+                                                     expanded: cycleExpanded, toggleTarget: self,
+                                                     toggleAction: #selector(toggleCycle)) { [weak self] index in
+            self?.cycleSelectedIndex = index
+        }
+        addContent(cycleSection, to: cycleCard)
+        add(cycleCard)
+
         let mcpCard = GLMPanelCard()
         mcpCard.content.spacing = 4
         let mcpSection = section("MCP 工具（近 30 天）", icon: "square.stack.3d.up", expanded: mcpExpanded, action: #selector(toggleMCP))
@@ -3926,9 +4524,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         // 键盘可达（PRD §6.2 支持键盘切换日期）：把柱图接进 key view loop——
         // 「用量情况」标题 → 柱图 → 「MCP 工具」标题为显式顺序，其余环节按几何自动；
         // Full Keyboard Access 下 Tab 即可到达柱图，左右方向键切换日期
-        if dailyExpanded {
+        if dailyExpanded && cycleExpanded {
+            usageSection.nextKeyView = dailySection.chartCanvas
+            dailySection.chartCanvas.nextKeyView = cycleSection.chartCanvas
+            cycleSection.chartCanvas.nextKeyView = mcpSection
+        } else if dailyExpanded {
             usageSection.nextKeyView = dailySection.chartCanvas
             dailySection.chartCanvas.nextKeyView = mcpSection
+        } else if cycleExpanded {
+            usageSection.nextKeyView = cycleSection.chartCanvas
+            cycleSection.chartCanvas.nextKeyView = mcpSection
         } else {
             usageSection.nextKeyView = mcpSection   // 折叠时柱图不在视图层级，直接桥接相邻板块
         }
@@ -5558,6 +6163,114 @@ enum GLMOfflineRegression {
                 calendar: shanghaiCal, now: frameNow)
             try expect(badFrame == nil, "non-finite day total accepted")
 
+            // 本周期额度分配：每日 credits 解析（字符串小数/零日），异常整体拒绝
+            let okCredits = Fetcher.parseDailyCredits([
+                "timezone": "Asia/Shanghai",
+                "series": [["date": "2026-11-10", "totalCredits": "11258.9632"],
+                           ["date": "2026-11-11", "totalCredits": "0"],
+                           ["date": "2026-11-12", "totalCredits": 42.5]]
+            ])
+            try expect(okCredits?["2026-11-10"] == 11_258.9632 && okCredits?["2026-11-11"] == 0
+                       && okCredits?["2026-11-12"] == 42.5, "daily credits parse wrong")
+            func creditsRejected(_ mutate: (inout [String: Any]) -> Void) -> Bool {
+                var payload: [String: Any] = [
+                    "timezone": "Asia/Shanghai",
+                    "series": [["date": "2026-11-10", "totalCredits": "1"],
+                               ["date": "2026-11-11", "totalCredits": "2"]]
+                ]
+                mutate(&payload)
+                return Fetcher.parseDailyCredits(payload) == nil
+            }
+            try expect(creditsRejected { $0.removeValue(forKey: "timezone") }, "missing timezone accepted")
+            try expect(creditsRejected { $0["timezone"] = "UTC" }, "foreign timezone accepted")
+            try expect(creditsRejected { $0.removeValue(forKey: "series") }, "missing series accepted")
+            try expect(creditsRejected { $0["series"] = [] }, "empty series accepted")
+            try expect(creditsRejected {
+                var rows = $0["series"] as? [[String: Any]] ?? []
+                rows[1]["date"] = "2026/11/11"
+                $0["series"] = rows
+            }, "separator-loose credit date accepted")
+            try expect(creditsRejected {
+                var rows = $0["series"] as? [[String: Any]] ?? []
+                rows[1]["date"] = "2026-11-10"
+                $0["series"] = rows
+            }, "duplicate credit date accepted")
+            try expect(creditsRejected {
+                var rows = $0["series"] as? [[String: Any]] ?? []
+                rows[1]["totalCredits"] = "-3"
+                $0["series"] = rows
+            }, "negative credits accepted")
+            try expect(creditsRejected {
+                var rows = $0["series"] as? [[String: Any]] ?? []
+                rows[1].removeValue(forKey: "totalCredits")
+                $0["series"] = rows
+            }, "missing credits accepted")
+            try expect(creditsRejected {
+                var rows = $0["series"] as? [[String: Any]] ?? []
+                rows[1]["totalCredits"] = "NaN"
+                $0["series"] = rows
+            }, "non-finite credits accepted")
+
+            // 权重分摊与动态递推（2026-11：11-11 周三 … 11-17 周二，恒 5 工作日 + 2 周末日）。
+            // limit 10000，重置 11-17 14:00，now = 11-13 10:00（已过 3 个自然日，今日未结束）。
+            // 周期已用 3000，接口日值 11-12=800、11-13=1200 → 首日(11-11)推导 = 3000−2000 = 1000。
+            let cycleReset = shDate(2026, 11, 17, 14)
+            let cycleNow = shDate(2026, 11, 13, 10)
+            let cycleDaily = ["2026-11-12": 800.0, "2026-11-13": 1200.0]
+            func buildCycle(limit: Double, used: Double, daily: [String: Double]?,
+                            reset: Date? = cycleReset, now: Date = cycleNow) -> GLMCycleBudget? {
+                GLMCycleBudget.build(limit: limit, used: used, reset: reset, now: now,
+                                     daily: daily, calendar: shanghaiCal)
+            }
+            let cycle = buildCycle(limit: 10_000, used: 3_000, daily: cycleDaily)
+            try expect(cycle?.days.count == 7, "cycle must have exactly 7 day groups")
+            try expect(cycle?.days.first?.date == shDate(2026, 11, 11)
+                       && cycle?.days.last?.date == shDate(2026, 11, 17),
+                       "cycle day span wrong (must end on reset day)")
+            try expect(abs(cycle!.days.reduce(0) { $0 + $1.weight } - 1.0) < 1e-9,
+                       "cycle weights must sum to exactly 1")
+            try expect(cycle!.days[0].preset == 1_800 && !cycle!.days[0].isWeekend,
+                       "weekday preset must be 18% of limit")
+            try expect(cycle!.days[3].preset == 500 && cycle!.days[3].isWeekend
+                       && cycle!.days[4].preset == 500 && cycle!.days[4].isWeekend,
+                       "weekend (Sat/Sun) preset must be 5% of limit")
+            try expect(cycle!.days[0].actual == 1_000 && cycle!.days[1].actual == 800
+                       && cycle!.days[2].actual == 1_200,
+                       "first-day derivation or series lookup wrong")
+            try expect(cycle!.days[3].actual == nil && cycle!.days[6].actual == nil,
+                       "future days must have no actual bar")
+            try expect(cycle!.days[0].dynamic == 1_800, "first-day dynamic must equal full-budget share")
+            try expect(abs(cycle!.days[2].dynamic! - 8_200 * 0.18 / 0.64) < 0.01,
+                       "today dynamic must redistribute remaining over remaining weights")
+            try expect(abs(cycle!.days[6].dynamic! - 7_000) < 0.01,
+                       "last day dynamic must absorb all remaining budget")
+            try expect(cycle!.days[3].dynamic != nil, "future day must still carry a dynamic bar")
+            // 未超支 → 后续上调（未来日动态 > 静态预设）；超支 → 下调/归零
+            let underBudget = buildCycle(limit: 10_000, used: 500, daily: ["2026-11-12": 100, "2026-11-13": 100])
+            try expect(underBudget!.days[0].actual == 300, "under-budget first-day derivation wrong")
+            try expect(underBudget!.days[3].dynamic! > underBudget!.days[3].preset,
+                       "underspent cycle must raise later dynamic budgets")
+            // 超额耗尽（used > limit 的合法窗口态）：中间步超支 → 后续动态钳零
+            let overBudget = buildCycle(limit: 10_000, used: 10_100, daily: ["2026-11-12": 2_000, "2026-11-13": 2_600])
+            try expect(overBudget!.days[0].actual == 5_500, "over-budget first-day derivation wrong")
+            try expect(overBudget!.days[3].dynamic == 0 && overBudget!.days[6].dynamic == 0,
+                       "exhausted cycle must clamp later dynamic budgets to zero")
+            // 中间日缺失 → 首日无法精确推导（不造数），其后动态不可信
+            let gapped = buildCycle(limit: 10_000, used: 3_000, daily: ["2026-11-13": 1_200])
+            try expect(gapped!.days[0].actual == nil && gapped!.days[1].actual == nil,
+                       "missing series day must not be fabricated")
+            try expect(gapped!.days[0].dynamic == 1_800 && gapped!.days[1].dynamic == nil,
+                       "gap must only invalidate subsequent dynamics, not earlier ones")
+            try expect(gapped!.days[2].actual == 1_200, "existing series value must survive a gap elsewhere")
+            // 非法输入：无额度/无重置/重置已过/重置超 7 天 → 整体降级
+            try expect(buildCycle(limit: 0, used: 0, daily: cycleDaily) == nil, "zero limit accepted")
+            try expect(buildCycle(limit: 10_000, used: 3_000, daily: cycleDaily, reset: nil) == nil,
+                       "nil reset accepted")
+            try expect(buildCycle(limit: 10_000, used: 3_000, daily: cycleDaily,
+                                  reset: shDate(2026, 11, 12, 9)) == nil, "past reset accepted")
+            try expect(buildCycle(limit: 10_000, used: 3_000, daily: cycleDaily,
+                                  reset: shDate(2026, 11, 25, 9)) == nil, "reset beyond one cycle accepted")
+
             // 日粒度口径下无小时网格/DST 敏感逻辑（原 23/25 小时日用例随网格推断一并移除；
             // 标签→日期换算由 parseTimeline 的 round-trip 校验与 timeZone 参数保证）
 
@@ -5711,7 +6424,7 @@ enum GLMOfflineRegression {
             try expect(!CredStore.isValidEmail(String(repeating: "a", count: 250) + "@example.com"),
                        "over-length email accepted")
 
-            print("GlmUsage --self-test: PASS (strict quota/remote parsing, Start Plan SQLite/window/model/daily merge, partial windows, independent freshness, card expiry/retention, refresh gate/schedule, serialized callback merge, menubar alignment, update check release version compare/assets, daily timeline/frame/comparison fixtures, reset-card idempotency outcome/persistence)")
+            print("GlmUsage --self-test: PASS (strict quota/remote parsing, Start Plan SQLite/window/model/daily merge, partial windows, independent freshness, card expiry/retention, refresh gate/schedule, serialized callback merge, menubar alignment, update check release version compare/assets, daily timeline/frame/comparison fixtures, reset-card idempotency outcome/persistence, cycle credit budget parse/weights/dynamic walk)")
             return 0
         } catch {
             fputs("GlmUsage --self-test: FAIL: \(error)\n", stderr)
