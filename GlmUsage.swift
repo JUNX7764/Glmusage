@@ -1617,8 +1617,8 @@ enum StackImage {
             case .normal: return GLMPeakTint.accent
             }
         }
-        static let presetHeight: CGFloat = 17.5   // 框高 = 预设 100% = 与文字墨迹块等高（y 2..19.5）
-        static let maxActualHeight: CGFloat = 17.5   // 达预设满框封顶，超预设柱高不变
+        static let presetHeight: CGFloat = 17     // 框高 = 预设 100%，外缘 y∈[3,20] 与文字主笔画带 py1..py17 严格同行
+        static let maxActualHeight: CGFloat = 17   // 达预设满框封顶，超预设柱高不变
         static let barWidth: CGFloat = 6
         static let leadingGap: CGFloat = 3
         static var blockWidth: CGFloat { ceil(leadingGap + barWidth) }
@@ -1663,12 +1663,13 @@ enum StackImage {
             if let x = g.badge2X { b2?.draw(at: NSPoint(x: x, y: 0.5)) }
             s1.draw(at: NSPoint(x: g.textX, y: 10.5))
             s2.draw(at: NSPoint(x: g.textX, y: 0.5))
-            // 今日单柱：细实线框 = 今日预设量（框高 100% 预设，与两行文字墨迹块上下齐平
-            // y∈[2,19.5]，不触画布边）。矩形四边内缩半线宽，外缘精确落在柱宽与框高上，
-            // 框与实心柱同宽。实心柱 = 实际/预设映射到框高（绿/橙/红），达预设满框封顶、
+            // 今日单柱：细实线框 = 今日预设量（框高 100% 预设）。逐像素实测文字主笔画带为
+            // py1..py17（顶部坐标；底部坐标 y∈[3,20]），框线中心落在整像素行上——顶线满强
+            // 度 py1、底线满强度 py17，与两行文字严格同起止行；矩形四边内缩半线宽，外缘
+            // 精确等于柱宽与框高。实心柱 = 实际/预设映射到框高（绿/橙/红），达预设满框封顶、
             // 超预设柱高不变（满框红即超额）。框线画在实心柱之上，任何主题下都围合可辨
             if let bar = todayBar, let x = g.barsX {
-                let baseline: CGFloat = 2
+                let baseline: CGFloat = 3
                 bar.fill.setFill()
                 NSRect(x: x, y: baseline, width: TodayBar.barWidth, height: bar.actualHeight).fill()
                 let box = NSBezierPath(rect: NSRect(x: x + 0.5, y: baseline + 0.5,
@@ -6005,10 +6006,10 @@ enum GLMOfflineRegression {
                        && abs(barGeom.width - plain.width - StackImage.TodayBar.blockWidth) < 0.01,
                        "today bar block did not extend the menubar layout to the right of the text")
             try expect(StackImage.TodayBar(ratio: 0).actualHeight == 2.5
-                       && StackImage.TodayBar(ratio: 0.5).actualHeight == 8.75
-                       && StackImage.TodayBar(ratio: 1).actualHeight == 17.5
-                       && StackImage.TodayBar(ratio: 1.5).actualHeight == 17.5
-                       && StackImage.TodayBar(ratio: 5).actualHeight == 17.5,
+                       && StackImage.TodayBar(ratio: 0.5).actualHeight == 8.5
+                       && StackImage.TodayBar(ratio: 1).actualHeight == 17
+                       && StackImage.TodayBar(ratio: 1.5).actualHeight == 17
+                       && StackImage.TodayBar(ratio: 5).actualHeight == 17,
                        "today bar height mapping/clamp wrong")
             try expect(StackImage.TodayBar(ratio: 0).tier == .normal
                        && StackImage.TodayBar(ratio: 0.7).tier == .normal
