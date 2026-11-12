@@ -1602,7 +1602,7 @@ enum StackImage {
     }
 
     /// 今日用量迷你单柱（菜单栏文字右侧；数据源与面板周期分配图一致）：
-    /// 1pt 细实线框 = 今日预设量（框高即 100% 预设，上下与两行文字墨迹块齐平、宽与柱同宽）；
+    /// 0.75pt 细实线框 = 今日预设量（框高即 100% 预设，上下与两行文字墨迹块齐平、宽与柱同宽）；
     /// 底部实心柱 = 实际/预设 映射到框高（≤70% 绿、>70% 橙、>90% 红），达预设即满框、
     /// 超预设柱高不变（满框红即超额信号）。横向虚线刻度与虚线轮廓两版实测后弃用
     /// （断续线在菜单栏尺度下可见度不足），连续细实线 + 围合满框更易辨识。
@@ -1619,7 +1619,7 @@ enum StackImage {
         }
         static let presetHeight: CGFloat = 17     // 框高 = 预设 100%，外缘 y∈[3,20] 与文字主笔画带 py1..py17 严格同行
         static let maxActualHeight: CGFloat = 17   // 达预设满框封顶，超预设柱高不变
-        static let barWidth: CGFloat = 6
+        static let barWidth: CGFloat = 5
         static let leadingGap: CGFloat = 3
         static var blockWidth: CGFloat { ceil(leadingGap + barWidth) }
         var actualHeight: CGFloat {
@@ -1664,18 +1664,18 @@ enum StackImage {
             s1.draw(at: NSPoint(x: g.textX, y: 10.5))
             s2.draw(at: NSPoint(x: g.textX, y: 0.5))
             // 今日单柱：细实线框 = 今日预设量（框高 100% 预设）。逐像素实测文字主笔画带为
-            // py1..py17（顶部坐标；底部坐标 y∈[3,20]），框线中心落在整像素行上——顶线满强
-            // 度 py1、底线满强度 py17，与两行文字严格同起止行；矩形四边内缩半线宽，外缘
-            // 精确等于柱宽与框高。实心柱 = 实际/预设映射到框高（绿/橙/红），达预设满框封顶、
-            // 超预设柱高不变（满框红即超额）。框线画在实心柱之上，任何主题下都围合可辨
+            // py1..py17（顶部坐标；底部坐标 y∈[3,20]），框线中心落在整像素行上——0.75pt 线
+            // 在 @1x 为单行 75% 强度、@2x 为 1.5px，顶/底边仍与文字同起止行；矩形四边内缩
+            // 半线宽，外缘精确等于柱宽与框高。实心柱 = 实际/预设映射到框高（绿/橙/红），
+            // 达预设满框封顶、超预设柱高不变（满框红即超额）。框线画在实心柱之上
             if let bar = todayBar, let x = g.barsX {
                 let baseline: CGFloat = 3
                 bar.fill.setFill()
                 NSRect(x: x, y: baseline, width: TodayBar.barWidth, height: bar.actualHeight).fill()
-                let box = NSBezierPath(rect: NSRect(x: x + 0.5, y: baseline + 0.5,
-                                                    width: TodayBar.barWidth - 1,
-                                                    height: TodayBar.presetHeight - 1))
-                box.lineWidth = 1
+                let box = NSBezierPath(rect: NSRect(x: x + 0.375, y: baseline + 0.375,
+                                                    width: TodayBar.barWidth - 0.75,
+                                                    height: TodayBar.presetHeight - 0.75))
+                box.lineWidth = 0.75
                 NSColor.labelColor.setStroke()
                 box.stroke()
             }
