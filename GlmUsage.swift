@@ -4931,7 +4931,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             register(mcpCard, as: .mcp)
 
             // 按用户布局的可见顺序安装卡片；全部隐藏时给出可恢复空态，不留无法解释的空白。
-            // 本周期额度分配与额度周期回顾为固定卡片：默认布局插在 MCP 之前，MCP 隐藏或全部隐藏时排在可见内容末尾
+            // 本周期额度分配与额度周期回顾为固定卡片：默认布局插在 MCP 之前，MCP 隐藏或全部隐藏时排在可见内容末尾。
+            // 可见性判定须用 panelLayout.isVisible（cardViews[.mcp] 无条件注册、恒非 nil，
+            // 以它做条件会在 MCP 被隐藏时错走不到兜底，两张固定卡永不安装——2026-11-13 实测）
             let visibleCards = panelLayout.visibleOrder.compactMap { cardViews[$0] }
             if visibleCards.isEmpty {
                 let emptyCard = GLMPanelCard()
@@ -4942,7 +4944,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
                 add(emptyCard)
                 add(cycleCard)
                 add(historyCard)
-            } else if let mcpView = cardViews[.mcp] {
+            } else if panelLayout.isVisible(.mcp), let mcpView = cardViews[.mcp] {
                 for card in visibleCards {
                     if card === mcpView { add(cycleCard); add(historyCard) }
                     add(card)
