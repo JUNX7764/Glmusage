@@ -823,11 +823,14 @@ struct UsageData {
 // 数据口径（2026-11-12 只读验收，本机凭据 GET credit-usage/activity?type=1）：
 // - series 按自然日给出 totalCredits（字符串小数）与 date（"yyyy-MM-dd"），请求范围内
 //   无缺口，未发生/未用日明确为 0；timezone 字段固定 Asia/Shanghai（日界口径）；
-// - 每日 credits 是自然日口径，而重置点可在日内任意时刻：跨结算点的自然日混入上一
-//   周期用量。本图把周期 7 天对齐到「重置日往前 7 个自然日」（周期刚开始时改以今天
-//   为 D1，保证今天始终在组内），首日组的实际值用减法精确推导（周期已用 − 其余各日
-//   之和），其余各日完整落在周期内直接可用——总量与官方周已用严格配平，单日仅首日
-//   组可能含结算点前的少量迁移；
+// - 每日 credits 是自然日口径，而重置点在日内某时刻（如 14:20）：周期 [reset−7d, reset)
+//   横跨 8 个自然日——首（周期起点日下午）尾（重置日上午）各一个部分天 + 中间 6 个整天，
+//   且首尾两天相差整 7 天、必为同星期几。本图把 8 个自然日投影成 7 根柱：D1 = 重置日−7
+//   的自然日 .. D7 = 重置日−1 的自然日（固定分组，完全由重置日决定、不随今天滑动），
+//   D1 = 周期起点日下午 + 重置日上午（同星期几拼接；后者仅在重置日 14:20 前的半天窗口
+//   存在，14:20 后即换新周期）——减法推导（周期已用 − D2..D7 之和）自动完成拼接，总量
+//   与官方周已用严格配平；重置日当天不单独立柱（14:20 后它的 series 值混入下一周期，
+//   不可用），D2..D7 完整落在周期内直接可用；
 // - 赠送用量（Start Plan）不消耗周额度，经对账确认 series 与周已用口径一致。
 // 权重：工作日 18% × 5 + 周末（周六/周日）5% × 2 = 100%（任意连续 7 个自然日恰含
 // 每个星期几各一次，故权重和恒为 1，与重置锚点无关）。
@@ -844,7 +847,7 @@ struct GLMCycleDay {
 }
 
 struct GLMCycleBudget {
-    let days: [GLMCycleDay]   // 恰 7 天，旧→新；最后一天 = 重置日
+    let days: [GLMCycleDay]   // 恰 7 天，旧→新；D1 = 重置日−7（同星期几拼接柱）、D7 = 重置日−1
     let limit: Double
     let used: Double          // 周期已用（quota 接口权威值）
     let reset: Date
@@ -852,19 +855,32 @@ struct GLMCycleBudget {
     static let weekdayWeight = 0.18
     static let weekendWeight = 0.05
 
+    /// 当日权重（工作日 18% / 周末 5%）；重置日上午的今日柱 fallback 与 build 共用口径
+    static func dayWeight(_ date: Date, calendar: Calendar = .current) -> Double {
+        let w = calendar.component(.weekday, from: date)
+        return (w == 1 || w == 7) ? weekendWeight : weekdayWeight
+    }
+
+    /// series 字典的日期键（yyyy-MM-dd，本地时区）；与 build 内部 keyFormatter 同一格式
+    static func seriesKey(for date: Date, calendar: Calendar = .current) -> String {
+        let df = DateFormatter()
+        df.locale = Locale(identifier: "en_US_POSIX")
+        df.dateFormat = "yyyy-MM-dd"
+        df.timeZone = calendar.timeZone
+        return df.string(from: date)
+    }
+
     /// 纯函数：任一异常返回 nil，调用处按「暂无数据」降级，不造数
     static func build(limit: Double, used: Double, reset: Date?, now: Date,
                       daily: [String: Double]?, calendar: Calendar = .current) -> GLMCycleBudget? {
         guard limit > 0, used >= 0, let reset = reset, reset > now,
               reset.timeIntervalSince(now) <= 7 * 86400 else { return nil }
         let today = calendar.startOfDay(for: now)
-        guard reset.timeIntervalSince(now) <= 7 * 86400 else { return nil }
-        // 分组锚点：默认 D1 = 重置日−6（以重置日收尾）；周期刚开始（今天的自然日早于该 D1，
-        // 见下方钳制说明）时改以今天为 D1——否则今天不在组内、已过日为空，动态会全部不可知。
-        // D1 下限钳制在周期起点的自然日：再往前会把上一周期的整天用量错记到 D1 头上。
-        let cycleFirstDay = calendar.startOfDay(for: reset.addingTimeInterval(-7 * 86400))
-        let endAnchored = calendar.date(byAdding: .day, value: -6, to: calendar.startOfDay(for: reset)) ?? cycleFirstDay
-        let first = max(cycleFirstDay, min(endAnchored, today))
+        // 分组锚点：固定 D1 = 重置日−7 的自然日、D7 = 重置日−1（7 柱投影 8 自然日周期，
+        // 见上方口径注释）。分组完全由重置日决定、不随今天滑动——周期刚开始时 guard 已
+        // 保证 today ≥ D1（reset−now ≤ 7 天 ⇒ now 落在周期内），今天必然在组内或组已收尾；
+        // 重置日上午（today = 重置日）今天不在组内，D1 由减法推导自动并入当天上午的量。
+        let first = calendar.startOfDay(for: reset.addingTimeInterval(-7 * 86400))
 
         // series 日期键与本地自然日对齐（目标场景本地时区 = Asia/Shanghai）
         let keyFormatter = DateFormatter()
@@ -904,7 +920,7 @@ struct GLMCycleBudget {
         // - 已过天（含今天）= 递推历史值——当天开始时把「当时剩余」按当日之后的剩余权重
         //   归一化，即「那天早上看到的预算」，用于与当天实际对比；
         // - 未来天 = 快照值——当前剩余按「严格未来日的权重」一次性按预设比例分给每个未
-        //   过日：同星期几等高、不逐日攀升、重置日不独吞剩余；今天未用完的份额回流未来，
+        //   过日：同星期几等高、不逐日攀升、末柱不独吞剩余；今天未用完的份额回流未来，
         //   故省 → 高于预设、超 → 低于预设、踩线 → 等于预设，未来柱之和恒等于当前剩余。
         // 已过日缺实际值 → 其后及未来的动态均不可信（nil），不造数。
         var dates: [Date] = []
@@ -3046,7 +3062,8 @@ final class GLMCycleBudgetSectionView: NSView {
     /// 柱图（供面板把周期图接进 key view loop，Tab/FKA 可达）
     var chartCanvas: GLMCycleBudgetCanvas { canvas }
 
-    /// 汇总行文案：周期剩余 + 未来天数 + 未来日均值（按未过自然日简单平均，逐日权重差异看动态柱）
+    /// 汇总行文案：周期剩余 + 未来天数 + 未来日均值（按未过自然日简单平均，逐日权重差异看动态柱）。
+    /// 分组 D7 = 重置日−1，future 耗尽后到重置点还可能隔着「重置日上午」半天，按重置时刻措辞。
     static func summaryText(for budget: GLMCycleBudget?, now: Date = Date()) -> String {
         guard let budget = budget else { return "" }
         let future = budget.futureDayCount(now: now)
@@ -3054,7 +3071,8 @@ final class GLMCycleBudgetSectionView: NSView {
             let average = budget.remaining / Double(future)
             return "周期剩余 \(Fmt.credits(budget.remaining)) credits · 剩 \(future) 天 · 日均约 \(Fmt.credits(average))"
         }
-        return "周期剩余 \(Fmt.credits(budget.remaining)) credits · 今日重置"
+        let resetsToday = Calendar.current.isDate(budget.reset, inSameDayAs: now)
+        return "周期剩余 \(Fmt.credits(budget.remaining)) credits · \(resetsToday ? "今日重置" : "明日重置")"
     }
 
     init(budget: GLMCycleBudget?, hasData: Bool, pendingNote: Bool, selectedIndex: Int?, expanded: Bool,
@@ -3675,11 +3693,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
                 }
                 wg.leave()
             }
-            // 每日 credits（本周期额度分配图）：窗口 = 周期首日 0 点 → 重置日 23:59:59，
-            // 周期锚点取当前周额度窗口的 nextResetTime（quota 已有数据才拉，无则板块显示暂无数据）
+            // 每日 credits（本周期额度分配图）：窗口 = D1（重置日−7）0 点 → 重置日 23:59:59。
+            // 终点含重置日当天：重置日上午（14:20 前）菜单栏今日柱要直读当日 series（此时
+            // 新周期未开始、值纯净）；分组本身只用 D1..D7。周期锚点取当前周额度窗口的
+            // nextResetTime（quota 已有数据才拉，无则板块显示暂无数据）
             if let weekReset = usage.week?.reset {
                 let cal = Calendar.current
-                let from = cal.date(byAdding: .day, value: -6, to: cal.startOfDay(for: weekReset)) ?? weekReset
+                let from = cal.date(byAdding: .day, value: -7, to: cal.startOfDay(for: weekReset)) ?? weekReset
                 let to = cal.startOfDay(for: weekReset).addingTimeInterval(86_399)
                 wg.enter()
                 Fetcher.fetchDailyCredits(apiKey: key, from: from, to: to, rawKey: savedConnection) { r, err in
@@ -3855,11 +3875,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         let appearance = statusItem.button?.effectiveAppearance ?? NSApp.effectiveAppearance
         barThemeDark = isDark(appearance)
         // 今日用量迷你双柱（数据源与周期分配图一致；周额度/每日 credits 任一缺失即隐藏）
-        let cycleToday = usage.week.flatMap { week in
-            GLMCycleBudget.build(limit: week.limit, used: week.used, reset: week.reset,
-                                 now: Date(), daily: usage.dailyCredits)
-        }?.days.first { Calendar.current.isDateInToday($0.date) }
-        let todayBar = cycleToday.flatMap { StackImage.TodayBar(actual: $0.actual ?? 0, preset: $0.preset) }
+        // 今日单柱：优先取周期分组内今天（actual/preset）；重置日上午（今天 = 重置日，
+        // 不在分组 D1..D7 内）直读 series 当日值——新周期 14:20 才开始、此时值纯净，
+        // 预设按当日权重，今日柱不因分组边界消失半天
+        let cycleToday: (actual: Double, preset: Double)? = usage.week.flatMap { week in
+            guard let budget = GLMCycleBudget.build(limit: week.limit, used: week.used,
+                                                    reset: week.reset, now: Date(),
+                                                    daily: usage.dailyCredits) else { return nil }
+            if let day = budget.days.first(where: { Calendar.current.isDateInToday($0.date) }),
+               let actual = day.actual {
+                return (actual, day.preset)
+            }
+            guard let resetDate = week.reset, Calendar.current.isDateInToday(resetDate),
+                  let actual = usage.dailyCredits?[GLMCycleBudget.seriesKey(for: resetDate)] else { return nil }
+            return (actual, week.limit * GLMCycleBudget.dayWeight(resetDate))
+        }
+        let todayBar = cycleToday.flatMap { StackImage.TodayBar(actual: $0.actual, preset: $0.preset) }
         statusItem.button?.image = StackImage.make(line1: line1, line2: line2, todayBar: todayBar)
         statusItem.button?.title = ""
         // toolTip 显示最后成功时间而非渲染时间：断网时能直接看出数据有多旧
@@ -3869,9 +3900,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             + " · 7天Token最后成功 \(Fmt.lastOK(tokens7dLastOK))"
             + " · 30天Token最后成功 \(Fmt.lastOK(tokens30dLastOK))"
             + " · MCP最后成功 \(Fmt.lastOK(toolsLastOK))"
-        if let day = cycleToday, let actual = day.actual {
+        if let today = cycleToday {
             statusItem.button?.toolTip = (statusItem.button?.toolTip ?? "")
-                + " · 今日 \(Fmt.credits(actual)) / 预设 \(Fmt.credits(day.preset)) credits"
+                + " · 今日 \(Fmt.credits(today.actual)) / 预设 \(Fmt.credits(today.preset)) credits"
         }
         if UpdateProgressController.shared.isActive {
             statusItem.button?.toolTip = (statusItem.button?.toolTip ?? "")
@@ -4217,13 +4248,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         }
     }
 
-    /// 合成本周期每日 credits（仅预览）：与预览周窗口对齐（重置日往前 7 个自然日）。
+    /// 合成本周期每日 credits（仅预览）：与预览周窗口对齐（分组 D1 = 重置日−7 … D7 = 重置日−1）。
     /// 已过日 idx1..3 = 600/900/700（合计 2200），首日由 GLMCycleBudget 减法推导出
     /// 2700 − 2200 = 500；idx0 本身不入字典（生产口径同样由减法得出）
     private func previewDailyCredits() -> [String: Double] {
         let cal = Calendar.current
         let resetDay = cal.startOfDay(for: Date().addingTimeInterval(259_200))
-        let first = cal.date(byAdding: .day, value: -6, to: resetDay) ?? resetDay
+        let first = cal.date(byAdding: .day, value: -7, to: resetDay) ?? resetDay
         let fmt = DateFormatter()
         fmt.locale = Locale(identifier: "en_US_POSIX")
         fmt.dateFormat = "yyyy-MM-dd"
@@ -6376,12 +6407,13 @@ enum GLMOfflineRegression {
                 $0["series"] = rows
             }, "non-finite credits accepted")
 
-            // 权重分摊与动态递推（2026-11：11-11 周三 … 11-17 周二，恒 5 工作日 + 2 周末日）。
-            // limit 10000，重置 11-17 14:00，now = 11-13 10:00（已过 3 个自然日，今日未结束）。
-            // 周期已用 3000，接口日值 11-12=800、11-13=1200 → 首日(11-11)推导 = 3000−2000 = 1000。
+            // 权重分摊与动态递推（2026-11：11-10 周二 … 11-16 周一，恒 5 工作日 + 2 周末日）。
+            // limit 10000，重置 11-17 14:00 → 固定分组 D1 = 11-10（reset−7）… D7 = 11-16（reset−1），
+            // now = 11-13 10:00（今天 = D4，今日未结束）。周期已用 3000，接口日值
+            // 11-11=0、11-12=800、11-13=1200 → 首日(11-10)推导 = 3000−2000 = 1000。
             let cycleReset = shDate(2026, 11, 17, 14)
             let cycleNow = shDate(2026, 11, 13, 10)
-            let cycleDaily = ["2026-11-12": 800.0, "2026-11-13": 1200.0]
+            let cycleDaily = ["2026-11-11": 0.0, "2026-11-12": 800.0, "2026-11-13": 1200.0]
             func buildCycle(limit: Double, used: Double, daily: [String: Double]?,
                             reset: Date? = cycleReset, now: Date = cycleNow) -> GLMCycleBudget? {
                 GLMCycleBudget.build(limit: limit, used: used, reset: reset, now: now,
@@ -6389,47 +6421,48 @@ enum GLMOfflineRegression {
             }
             let cycle = buildCycle(limit: 10_000, used: 3_000, daily: cycleDaily)
             try expect(cycle?.days.count == 7, "cycle must have exactly 7 day groups")
-            try expect(cycle?.days.first?.date == shDate(2026, 11, 11)
-                       && cycle?.days.last?.date == shDate(2026, 11, 17),
-                       "cycle day span wrong (must end on reset day)")
+            try expect(cycle?.days.first?.date == shDate(2026, 11, 10)
+                       && cycle?.days.last?.date == shDate(2026, 11, 16),
+                       "cycle day span wrong (must be reset−7…reset−1, fixed by reset)")
             try expect(abs(cycle!.days.reduce(0) { $0 + $1.weight } - 1.0) < 1e-9,
                        "cycle weights must sum to exactly 1")
             try expect(cycle!.days[0].preset == 1_800 && !cycle!.days[0].isWeekend,
                        "weekday preset must be 18% of limit")
-            try expect(cycle!.days[3].preset == 500 && cycle!.days[3].isWeekend
-                       && cycle!.days[4].preset == 500 && cycle!.days[4].isWeekend,
+            try expect(cycle!.days[4].preset == 500 && cycle!.days[4].isWeekend
+                       && cycle!.days[5].preset == 500 && cycle!.days[5].isWeekend,
                        "weekend (Sat/Sun) preset must be 5% of limit")
-            try expect(cycle!.days[0].actual == 1_000 && cycle!.days[1].actual == 800
-                       && cycle!.days[2].actual == 1_200,
+            try expect(cycle!.days[0].actual == 1_000 && cycle!.days[1].actual == 0
+                       && cycle!.days[2].actual == 800 && cycle!.days[3].actual == 1_200,
                        "first-day derivation or series lookup wrong")
-            try expect(cycle!.days[3].actual == nil && cycle!.days[6].actual == nil,
+            try expect(cycle!.days[4].actual == nil && cycle!.days[6].actual == nil,
                        "future days must have no actual bar")
             try expect(cycle!.days[0].dynamic == 1_800, "first-day dynamic must equal full-budget share")
-            try expect(abs(cycle!.days[2].dynamic! - 8_200 * 0.18 / 0.64) < 0.01,
+            try expect(abs(cycle!.days[3].dynamic! - 8_200 * 0.18 / 0.46) < 0.01,
                        "today dynamic must show its start-of-day walk budget")
-            try expect(abs(cycle!.days[3].dynamic! - 7_000 * 0.05 / 0.46) < 0.01
-                       && abs(cycle!.days[6].dynamic! - 7_000 * 0.18 / 0.46) < 0.01,
+            try expect(abs(cycle!.days[4].dynamic! - 7_000 * 0.05 / 0.28) < 0.01
+                       && abs(cycle!.days[6].dynamic! - 7_000 * 0.18 / 0.28) < 0.01,
                        "future dynamic must snapshot current remaining by preset ratio")
-            try expect(cycle!.days[3].dynamic == cycle!.days[4].dynamic
-                       && cycle!.days[5].dynamic == cycle!.days[6].dynamic,
-                       "future same-weekday bars must be flat (no escalation toward the reset day)")
+            try expect(cycle!.days[4].dynamic == cycle!.days[5].dynamic,
+                       "future same-weight weekend bars must be flat")
             try expect(cycle!.days[6].dynamic! < 7_000,
-                       "reset day must not absorb the whole remaining budget")
+                       "last day must not absorb the whole remaining budget")
             try expect(cycle!.days[5].dynamic! > cycle!.days[5].preset,
                        "underspent cycle must show future dynamics above preset")
-            let futureSum = (3...6).reduce(0.0) { sum, k in sum + cycle!.days[k].dynamic! }
+            let futureSum = (4...6).reduce(0.0) { sum, k in sum + cycle!.days[k].dynamic! }
             try expect(abs(futureSum - 7_000) < 0.01,
                        "future dynamic bars must sum exactly to current remaining")
-            try expect(cycle!.days[3].dynamic != nil, "future day must still carry a dynamic bar")
+            try expect(cycle!.days[4].dynamic != nil, "future day must still carry a dynamic bar")
             // 未超支 → 后续上调（未来日动态 > 静态预设）；超支 → 下调/归零
-            let underBudget = buildCycle(limit: 10_000, used: 500, daily: ["2026-11-12": 100, "2026-11-13": 100])
+            let underBudget = buildCycle(limit: 10_000, used: 500,
+                                         daily: ["2026-11-11": 0, "2026-11-12": 100, "2026-11-13": 100])
             try expect(underBudget!.days[0].actual == 300, "under-budget first-day derivation wrong")
-            try expect(underBudget!.days[3].dynamic! > underBudget!.days[3].preset,
+            try expect(underBudget!.days[4].dynamic! > underBudget!.days[4].preset,
                        "underspent cycle must raise later dynamic budgets")
             // 超额耗尽（used > limit 的合法窗口态）：中间步超支 → 后续动态钳零
-            let overBudget = buildCycle(limit: 10_000, used: 10_100, daily: ["2026-11-12": 2_000, "2026-11-13": 2_600])
+            let overBudget = buildCycle(limit: 10_000, used: 10_100,
+                                        daily: ["2026-11-11": 0, "2026-11-12": 2_000, "2026-11-13": 2_600])
             try expect(overBudget!.days[0].actual == 5_500, "over-budget first-day derivation wrong")
-            try expect(overBudget!.days[3].dynamic == 0 && overBudget!.days[6].dynamic == 0,
+            try expect(overBudget!.days[4].dynamic == 0 && overBudget!.days[6].dynamic == 0,
                        "exhausted cycle must clamp later dynamic budgets to zero")
             // 中间日缺失 → 首日无法精确推导（不造数），其后动态不可信
             let gapped = buildCycle(limit: 10_000, used: 3_000, daily: ["2026-11-13": 1_200])
@@ -6437,7 +6470,7 @@ enum GLMOfflineRegression {
                        "missing series day must not be fabricated")
             try expect(gapped!.days[0].dynamic == 1_800 && gapped!.days[1].dynamic == nil,
                        "gap must only invalidate subsequent dynamics, not earlier ones")
-            try expect(gapped!.days[2].actual == 1_200, "existing series value must survive a gap elsewhere")
+            try expect(gapped!.days[3].actual == 1_200, "existing series value must survive a gap elsewhere")
             try expect(gapped!.days[6].dynamic == nil,
                        "gap must invalidate future snapshots too (current remaining unknowable)")
             // 非法输入：无额度/无重置/重置已过/重置超 7 天 → 整体降级
@@ -6448,13 +6481,13 @@ enum GLMOfflineRegression {
                                   reset: shDate(2026, 11, 12, 9)) == nil, "past reset accepted")
             try expect(buildCycle(limit: 10_000, used: 3_000, daily: cycleDaily,
                                   reset: shDate(2026, 11, 25, 9)) == nil, "reset beyond one cycle accepted")
-            // 周期刚开始（重置卡/刚过重置点，今天的自然日早于重置日−6）：分组改锚定今天为
-            // D1，首日推导 = 全部周期已用，未来动态正常（此前末日锚定把今天排除在组外 → 全未知）
+            // 周期刚开始（重置卡/刚过重置点）：固定分组 D1 = reset−7 = 今天（11-12），首日
+            // 推导 = 全部周期已用，未来动态正常（旧的末日锚定曾把今天排除在组外 → 全未知）
             let fresh = buildCycle(limit: 10_000, used: 2_224, daily: [:],
                                    reset: shDate(2026, 11, 19, 14), now: shDate(2026, 11, 12, 15))
             try expect(fresh?.days.first?.date == shDate(2026, 11, 12)
                        && fresh?.days.last?.date == shDate(2026, 11, 18),
-                       "fresh cycle must anchor D1 on today instead of excluding it")
+                       "fresh cycle must include today as D1 (reset−7)")
             try expect(fresh!.days[0].actual == 2_224,
                        "fresh-cycle first day must derive the whole cycle usage")
             try expect(fresh!.days[1].dynamic != nil && fresh!.days[6].dynamic != nil,
@@ -6464,6 +6497,26 @@ enum GLMOfflineRegression {
                        "fresh-cycle snapshot must spread remaining over strictly-future weights")
             try expect(fresh!.days[1].dynamic! < 1_800,
                        "fresh-cycle overspend (used 2224 > day-one preset 1800) must push dynamics below preset")
+            // 分组固定不滑动：重置日 11-19 的周期，今天 11-13 时分组仍 11-12..11-18——
+            // 旧「以重置日收尾」锚点会滑到 11-13..11-19，把周期起点日的量错并给 D1
+            let fixed = buildCycle(limit: 10_000, used: 3_000, daily: ["2026-11-13": 1_200],
+                                   reset: shDate(2026, 11, 19, 14), now: shDate(2026, 11, 13, 12))
+            try expect(fixed?.days.first?.date == shDate(2026, 11, 12)
+                       && fixed?.days.last?.date == shDate(2026, 11, 18),
+                       "cycle groups must stay fixed by reset, not slide with today")
+            // 重置日上午（now = 11-19 09:00 < 14:20 重置点）：今天不在组内（8 自然日投影成 7 柱，
+            // 重置日本身永不进组），全部 7 天已过、futureDayCount = 0，D1 = 减法 =
+            // 周期起点日下午 + 重置日上午（同星期几拼接），总量与官方配平
+            let lastMorning = buildCycle(limit: 10_000, used: 4_000,
+                                         daily: ["2026-11-13": 500, "2026-11-14": 500, "2026-11-15": 500,
+                                                 "2026-11-16": 500, "2026-11-17": 500, "2026-11-18": 500],
+                                         reset: shDate(2026, 11, 19, 14), now: shDate(2026, 11, 19, 9))
+            try expect(lastMorning?.days.first?.date == shDate(2026, 11, 12)
+                       && lastMorning?.days.last?.date == shDate(2026, 11, 18),
+                       "reset-morning groups must stay D1..D7 (reset day itself never enters the group)")
+            try expect(lastMorning!.days[0].actual == 1_000
+                       && lastMorning!.futureDayCount(now: shDate(2026, 11, 19, 9), calendar: shanghaiCal) == 0,
+                       "reset-morning D1 must fold both partial days (start-afternoon + reset-morning)")
 
             // 日粒度口径下无小时网格/DST 敏感逻辑（原 23/25 小时日用例随网格推断一并移除；
             // 标签→日期换算由 parseTimeline 的 round-trip 校验与 timeZone 参数保证）
