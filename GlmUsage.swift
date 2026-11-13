@@ -126,7 +126,7 @@ enum CredStore {
     static let envKey = "GLM_API_KEY"
     static let newCredentialMessage = "ZCode 新版登录暂不支持"
     // enc:v2:os: 凭据存在但系统密钥未授权（用户拒绝/未弹框）——可恢复，引导解锁。
-    static let v2LockedMessage = "ZCode 凭据待授权，点击「连接套餐」解锁"
+    static let v2LockedMessage = "ZCode 凭据待授权，请点击「修复连接」"
     static let missingPlanMessage = "未找到或无法读取 ZCode 凭证"
 
     // v2 凭据解密失败的错误分类（仅读进程内缓存，不触 keychain，self-test 可覆盖）：
@@ -164,14 +164,35 @@ enum CredStore {
         loadPlanCredential().key
     }
 
-    static func loadPlanCredential() -> (key: String?, error: String) {
-        let envValue = ProcessInfo.processInfo.environment[envKey]
-        if let value = envValue, !value.trimmingCharacters(in: .whitespaces).isEmpty { return (value, "") }
-        switch savedKey {
-        case .key(let key): return (key, "")
-        case .unavailable: return (nil, keychainUnavailableMessage)
-        case .missing: return resolvePlanCredential(record: credentialRecord() ?? [:])
+    struct TypedPlanCredential {
+        let key: String?
+        let error: String
+        let mode: GLMQuotaHistoryContext.Mode?
+        var context: GLMQuotaHistoryContext? {
+            guard let key, let mode else { return nil }
+            return mode == .apiKey ? .apiKey(key) : .oauth
         }
+    }
+    static func loadPlanCredential() -> (key: String?, error: String) {
+        let result = loadPlanCredentialTyped()
+        return (result.key, result.error)
+    }
+    static func loadPlanCredentialTyped() -> TypedPlanCredential {
+        let envValue = ProcessInfo.processInfo.environment[envKey]
+        if let value = envValue, !value.trimmingCharacters(in: .whitespaces).isEmpty {
+            return .init(key: value, error: "", mode: .apiKey)
+        }
+        switch savedKey {
+        case .key(let key): return .init(key: key, error: "", mode: .apiKey)
+        case .unavailable: return .init(key: nil, error: keychainUnavailableMessage, mode: nil)
+        case .missing: return resolvePlanCredentialTyped(record: credentialRecord() ?? [:])
+        }
+    }
+    static func resolvePlanCredentialTyped(envValue: String? = nil, record: [String: String], secret: String? = nil, systemKey: Data? = nil) -> TypedPlanCredential {
+        let result = resolvePlanCredential(envValue: envValue, record: record, secret: secret, systemKey: systemKey)
+        guard result.key != nil else { return .init(key: nil, error: result.error, mode: nil) }
+        let mode: GLMQuotaHistoryContext.Mode = (envValue?.trimmingCharacters(in: .whitespaces).isEmpty == false || preferredApiKey(record: record) != nil) ? .apiKey : .oauth
+        return .init(key: result.key, error: result.error, mode: mode)
     }
 
     private static func credentialRecord() -> [String: String]? {
@@ -1088,6 +1109,17 @@ final class RefreshGate {
         if queuedManual { queuedManual = false; return true }
         active = false
         return false
+    }
+}
+
+enum GLMConnectionRecovery {
+    enum Action { case none, unlock, settings }
+    static func action(quotaError: String?, resetError: String?) -> Action {
+        if quotaError == CredStore.keychainUnavailableMessage || quotaError == CredStore.v2LockedMessage
+            || resetError == CredStore.v2LockedMessage { return .unlock }
+        if let error = quotaError, [CredStore.newCredentialMessage, CredStore.missingPlanMessage,
+                                  "HTTP 401", "HTTP 403"].contains(error) { return .settings }
+        return .none
     }
 }
 
@@ -3305,6 +3337,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     // 重置卡使用：进行中防重入；结果未知（网络/5xx）时按类型保留同一幂等 key，重试不重复扣卡
     private var resetUseInFlight = false
     private var pendingResetKeys: [String: GLMPendingResetStore.Entry] = [:]
+    private var historyResetAttempts: [String: (token: GLMQuotaCaptureToken, baseline: UUID?, attributable: Bool)] = [:]
     // 自诊断与幂等 key 持久化目录（与 status.json 同目录；key 文件不含任何凭据）
     private static let supportDir = NSHomeDirectory() + "/Library/Application Support/GlmUsage"
 
@@ -3338,8 +3371,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     private var updateMessageDismissal: DispatchWorkItem?
     private var updateProgressObserver: NSObjectProtocol?
     private var updateProgressWasActive = false
-    private let preview = CommandLine.arguments.contains("--preview") || CommandLine.arguments.contains("--preview-popover") || CommandLine.arguments.contains("--preview-popover-test") || CommandLine.arguments.contains("--preview-daily-test") || Bundle.main.bundleIdentifier == "com.local.glm-usage.preview" || (Bundle.main.object(forInfoDictionaryKey: "GLMPreviewPopover") as? Bool == true)
-    private let previewPopover = CommandLine.arguments.contains("--preview-popover") || CommandLine.arguments.contains("--preview-popover-test") || CommandLine.arguments.contains("--preview-daily-test") || (Bundle.main.object(forInfoDictionaryKey: "GLMPreviewPopover") as? Bool == true)
+    private let preview = CommandLine.arguments.contains("--preview") || CommandLine.arguments.contains("--preview-popover") || CommandLine.arguments.contains("--preview-popover-test") || CommandLine.arguments.contains("--preview-daily-test") || CommandLine.arguments.contains("--preview-quota-history-test") || CommandLine.arguments.contains("--preview-connection-test") || Bundle.main.bundleIdentifier == "com.local.glm-usage.preview" || (Bundle.main.object(forInfoDictionaryKey: "GLMPreviewPopover") as? Bool == true)
+    private let previewPopover = CommandLine.arguments.contains("--preview-popover") || CommandLine.arguments.contains("--preview-popover-test") || CommandLine.arguments.contains("--preview-daily-test") || CommandLine.arguments.contains("--preview-quota-history-test") || (Bundle.main.object(forInfoDictionaryKey: "GLMPreviewPopover") as? Bool == true)
     private var timer: Timer?
     private var updateTimer: Timer?
     private var usage = UsageData()
@@ -3365,11 +3398,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     private var weekCardsLastOK: Date?
     private var subscriptionLastOK: Date?
     private var planLevelLastOK: Date?
+    private var historyCoordinator: GLMQuotaCycleCoordinator?
+    private var historyContext: GLMQuotaHistoryContext?
+    private var historySnapshot: GLMQuotaCycleSnapshot?
+    private var historyBrowser = GLMQuotaHistoryBrowser()
+    private var historyExpanded = true
+    private weak var historyCanvasForFocus: GLMQuotaHistoryCanvas?
+    private func bindHistoryContext(_ context: GLMQuotaHistoryContext?) {
+        guard historyContext != context else { return }
+        historyContext = context
+        if let context, historyCoordinator != nil {
+            historySnapshot = GLMQuotaCycleSnapshot(state: GLMQuotaCycleState(), isVolatile: context.partition == nil,
+                                                    isProtected: false, isUnsaved: false, isLoading: true)
+        } else { historySnapshot = nil }
+        historyBrowser = GLMQuotaHistoryBrowser()
+        historyCoordinator?.activate(context)
+    }
     private var planCredential: SHA256.Digest?
     private func bindPlanCredential(_ key: String?) {
         let identity = key.map { SHA256.hash(data: Data($0.utf8)) }
         guard identity != planCredential else { return }
         planCredential = identity
+        bindHistoryContext(nil)
         usage.subscription = nil; subscriptionLastOK = nil
         usage.level = nil; planLevelLastOK = nil
     }
@@ -3385,7 +3435,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         // 恢复上次「结果未知」遗留的幂等 key：跨重启防重复扣卡
-        pendingResetKeys = GLMPendingResetStore.load(dir: Self.supportDir)
+        if !preview {
+            pendingResetKeys = GLMPendingResetStore.load(dir: Self.supportDir)
+            historyCoordinator = GLMQuotaCycleCoordinator(root: URL(fileURLWithPath: Self.supportDir, isDirectory: true).appendingPathComponent("quota-history", isDirectory: true)) { [weak self] snapshot in
+                guard let self = self else { return }
+                self.historySnapshot = snapshot
+                self.rebuildPanel()
+            }
+        }
         if preview, let argument = CommandLine.arguments.first(where: { $0.hasPrefix("--preview-background=") }) {
             backgroundStyle = GLMPanelBackgroundStyle.parse(String(argument.dropFirst("--preview-background=".count)))
         }
@@ -3403,13 +3460,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         popover.animates = false
         // 仅离线 GUI 回归进程：改用 applicationDefined，避免测试期间的真实鼠标点击
         // （用户正在用机）把 transient Popover 关掉造成几何断言误报；生产与普通预览不变
-        if CommandLine.arguments.contains("--preview-popover-test") || CommandLine.arguments.contains("--preview-daily-test") {
+        if CommandLine.arguments.contains("--preview-popover-test") || CommandLine.arguments.contains("--preview-daily-test") || CommandLine.arguments.contains("--preview-quota-history-test") {
             popover.behavior = .applicationDefined
         }
         if preview {
             if CommandLine.arguments.contains("--preview-dark") { NSApp.appearance = NSAppearance(named: .darkAqua) }
             // 几何测试需保留展开模型所需的高度余量；每日图交互由独立测试覆盖。
-            if CommandLine.arguments.contains("--preview-popover-test") { dailyExpanded = false }
+            if CommandLine.arguments.contains("--preview-popover-test") { dailyExpanded = false; historyExpanded = false }
+            if CommandLine.arguments.contains("--preview-quota-history-test") { try? FileManager.default.removeItem(atPath: "/tmp/glm_quota_history_test_result.txt") }
             installPreviewData()
             rebuildPanel()
             statusItem.button?.title = "GLM 预览"
@@ -3428,7 +3486,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
                 previewWindow?.makeKeyAndOrderFront(nil)
                 NSApp.activate(ignoringOtherApps: true)
             }
-            if CommandLine.arguments.contains("--preview-auto-open") || CommandLine.arguments.contains("--preview-popover-test") || CommandLine.arguments.contains("--preview-daily-test") || (Bundle.main.object(forInfoDictionaryKey: "GLMPreviewPopover") as? Bool == true) {
+            if CommandLine.arguments.contains("--preview-auto-open") || CommandLine.arguments.contains("--preview-popover-test") || CommandLine.arguments.contains("--preview-daily-test") || CommandLine.arguments.contains("--preview-quota-history-test") || (Bundle.main.object(forInfoDictionaryKey: "GLMPreviewPopover") as? Bool == true) {
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak self] in
                     guard let self = self else { return }
                     self.togglePanel()
@@ -3439,10 +3497,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
                     if CommandLine.arguments.contains("--preview-daily-test") {
                         DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { self.testDailyInteraction() }
                     }
+                    if CommandLine.arguments.contains("--preview-quota-history-test") {
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { self.testHistoryInteraction() }
+                    }
                 }
             }
             if CommandLine.arguments.contains("--preview-update-test") {
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.7) { [weak self] in self?.testUpdatePreview() }
+            }
+            if CommandLine.arguments.contains("--preview-connection-test") {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.7) { [weak self] in self?.testConnectionPresentation() }
             }
             if let i = CommandLine.arguments.firstIndex(of: "--preview-screenshot"), CommandLine.arguments.count > i + 1 {
                 let shotPath = CommandLine.arguments[i + 1]
@@ -3479,19 +3543,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             self?.reconcileBarAppearance()
         }
         appearancePollTimer?.tolerance = 1
-        // 凭据钥匙串授权引导：更新后二进制签名指纹变化会使已授权条目重新上锁，且 ZCode
-        // 新版凭据（enc:v2:os）首次也需要授权。启动稳定后交互式解锁一次（系统授权框，
-        // 请点「始终允许」）；拒绝则依赖面板提示行与「解锁凭据」按钮。preview/CLI 不触发。
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in
-            guard let self = self, !self.preview else { return }
-            let savedLocked = CredStore.savedKeyNeedsUnlock
-            let systemLocked = CredStore.needsV2Unlock && !ZCodeSystemKey.isUnlocked
-            guard savedLocked || systemLocked else { return }
-            var unlocked = false
-            if savedLocked { unlocked = CredStore.unlockSavedKey() || unlocked }
-            if systemLocked { unlocked = CredStore.unlockZCodeKey() || unlocked }
-            if unlocked { self.refresh(tokens: true, manual: true) }
-        }
+        // Startup and polling stay non-interactive. Only an explicit repair/settings click
+        // may open a Keychain authorization dialog; a locked item must not stall the menu bar.
         refresh(tokens: true)
         timer = Timer.scheduledTimer(withTimeInterval: 10, repeats: true) { [weak self] _ in
             guard let self = self else { return }
@@ -3525,8 +3578,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
 
     private func performQuotaRefresh() {
         lastAttemptAt = Date()
-        let credential = CredStore.loadPlanCredential()
+        let credential = CredStore.loadPlanCredentialTyped()
         bindPlanCredential(credential.key)
+        bindHistoryContext(credential.context)
         guard let key = credential.key else {
             var failed = UsageData()
             failed.fiveHourError = credential.error; failed.weekError = failed.fiveHourError
@@ -3535,14 +3589,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             return
         }
         let savedConnection = CredStore.isSavedKeyActive
+        let startedAt = Date()
+        let historyToken = historyCoordinator?.capture(requestStartedAt: startedAt)
         Fetcher.fetchQuota(apiKey: key, rawKey: savedConnection) { [weak self] data in
             DispatchQueue.main.async {
                 guard let self = self else { return }
-                guard self.planCredentialMatches(key) && savedConnection == CredStore.isSavedKeyActive else {
+                let current = CredStore.loadPlanCredentialTyped()
+                self.bindPlanCredential(current.key)
+                self.bindHistoryContext(current.context)
+                guard current.key.map({ SHA256.hash(data: Data($0.utf8)) }) == SHA256.hash(data: Data(key.utf8)),
+                      current.context == credential.context, savedConnection == CredStore.isSavedKeyActive else {
                     self.updateUI()
                     if self.quotaGate.finish() { self.performQuotaRefresh() }
                     else { self.refreshQuota(manual: true) }
                     return
+                }
+                if let historyToken, let observation = GLMHistoryAdapter.observation(data, requestStartedAt: startedAt, observedAt: Date()) {
+                    self.historyCoordinator?.observe(observation, token: historyToken)
                 }
                 self.finishQuota(data)
             }
@@ -4104,19 +4167,50 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         resetUseInFlight = true
         // 上次结果未知则复用同一幂等 key（服务器按 key 幂等，重试不会重复扣卡）
         let key: String
+        let isNew: Bool
         if let existing = pendingResetKeys[type.rawValue] {
-            key = existing.key
+            key = existing.key; isNew = false
         } else {
             let fresh = UUID().uuidString
             pendingResetKeys[type.rawValue] = .init(key: fresh, createdAt: Date())
             persistPendingResetKeys()
-            key = fresh
+            key = fresh; isNew = true
+        }
+        let livePlan = CredStore.loadPlanCredentialTyped()
+        bindPlanCredential(livePlan.key)
+        bindHistoryContext(livePlan.context)
+        let operationHash = SHA256.hash(data: Data(key.utf8)).map { String(format: "%02x", $0) }.joined()
+        let createdAt = pendingResetKeys[type.rawValue]!.createdAt
+        if isNew, let token = historyCoordinator?.capture(requestStartedAt: createdAt) {
+            let attributable = livePlan.key.map { token.context.mayAttributeReset(planCredential: $0, resetCredential: maas) } ?? false
+            historyResetAttempts[operationHash] = (token, historySnapshot?.state.current?.id, attributable)
+        } else if historyResetAttempts[operationHash] == nil,
+                  let token = historyCoordinator?.capture(requestStartedAt: createdAt) {
+            // Pending from an earlier process has no provable baseline or attribution.
+            historyResetAttempts[operationHash] = (token, nil, false)
+        }
+        let attempt = historyResetAttempts[operationHash]
+        if let attempt {
+            historyCoordinator?.record(.init(operationHash: operationHash, originalRequestedAt: createdAt,
+                responseAt: nil, isWeek: type == .week, result: .requested,
+                baselineCycleID: attempt.baseline, attributionProven: attempt.attributable), token: attempt.token)
         }
         rebuildPanel()
         Fetcher.useResetCard(jwt: jwt, maas: maas, resetType: type, idempotencyKey: key) { [weak self] outcome in
             DispatchQueue.main.async {
                 guard let self = self else { return }
                 self.resetUseInFlight = false
+                if let attempt {
+                    let current = CredStore.loadPlanCredentialTyped()
+                    self.bindPlanCredential(current.key)
+                    self.bindHistoryContext(current.context)
+                    let stillAttributable = current.key.map { attempt.token.context.mayAttributeReset(planCredential: $0, resetCredential: maas) } ?? false
+                    if outcome.used && type == .week { self.historyCoordinator?.advanceEpoch(ifCurrent: attempt.token) }
+                    self.historyCoordinator?.record(.init(operationHash: operationHash, originalRequestedAt: createdAt,
+                        responseAt: Date(), isWeek: type == .week, result: GLMHistoryAdapter.operationResult(outcome),
+                        baselineCycleID: attempt.baseline, attributionProven: attempt.attributable && stillAttributable), token: attempt.token)
+                    if outcome.used || !outcome.retryable { self.historyResetAttempts.removeValue(forKey: operationHash) }
+                }
                 if outcome.used {
                     self.pendingResetKeys.removeValue(forKey: type.rawValue)
                     self.persistPendingResetKeys()
@@ -4150,6 +4244,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     @objc private func toggleMCP() { mcpExpanded.toggle(); rebuildPanel() }
     @objc private func toggleDaily() { dailyExpanded.toggle(); rebuildPanel() }
     @objc private func toggleCycle() { cycleExpanded.toggle(); rebuildPanel() }
+    @objc private func toggleHistory() { historyExpanded.toggle(); rebuildPanel() }
     // 版本点击等临时状态行；dismissAfter 到点后自动清除（与 CodexUsage 一致）
     private func setUpdateMessage(_ message: String?, dismissAfter: TimeInterval? = nil) {
         updateMessageDismissal?.cancel()
@@ -4174,6 +4269,31 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     }
 
     private func installPreviewData() {
+        if CommandLine.arguments.contains("--preview-quota-history") {
+            let stateName = CommandLine.arguments.first(where: { $0.hasPrefix("--preview-quota-history-state=") }).map { String($0.dropFirst("--preview-quota-history-state=".count)) } ?? "long"
+            var history = GLMQuotaCycleState()
+            let count = stateName == "empty" ? 0 : stateName == "short" ? 1 : 13
+            let base = Date(timeIntervalSince1970: 1_799_000_000)
+            for i in 0..<count {
+                let at = base.addingTimeInterval(Double(i) * 604800)
+                let remaining = i == 0 ? 0.0 : i == 5 ? 1900.0 : Double(10000 - ((i * 733) % 10000))
+                let observation = GLMQuotaObservation(requestStartedAt: at, observedAt: at.addingTimeInterval(1),
+                    limitCredits: 10000, reportedUsedCredits: 10000 - remaining,
+                    remainingCredits: remaining, resetAt: at.addingTimeInterval(604800), planLevel: "PRO")
+                var record = GLMQuotaCycleRecord(observation, startKind: i == 0 ? .firstObserved : .observedTransition)
+                if i == count - 1 { history.current = record }
+                else {
+                    record.end = [.natural, .redeemed, .unknownChange, .gap, .specificationChanged][i % 5]
+                    history.closed.append(record)
+                }
+            }
+            if stateName == "long", let current = history.current {
+                let last = current.lastObservation
+                let candidate = GLMQuotaObservation(requestStartedAt: last.observedAt.addingTimeInterval(10), observedAt: last.observedAt.addingTimeInterval(11), limitCredits: last.limitCredits, reportedUsedCredits: 1000, remainingCredits: 9000, resetAt: last.resetAt.addingTimeInterval(1000), planLevel: last.planLevel)
+                history.pending = GLMQuotaCycleCandidate(baselineID: current.id, first: candidate, reason: .unknownChange)
+            }
+            historySnapshot = GLMQuotaCycleSnapshot(state: history, isVolatile: stateName == "volatile", isProtected: stateName == "protected", isUnsaved: stateName == "unsaved")
+        }
         let now = Date()
         let newZCode = CommandLine.arguments.contains("--preview-new-zcode")
         let empty = CommandLine.arguments.contains("--preview-empty")
@@ -4296,6 +4416,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     }
 
     private func buildPanel() {
+        let restoreHistoryFocus = historyCanvasForFocus.map { canvas in
+            canvas.window?.firstResponder === canvas
+        } ?? false
+        historyCanvasForFocus = nil
         let savedOffset = activeScroll?.contentView.bounds.origin ?? .zero
         let width: CGFloat = CommandLine.arguments.contains("--preview-narrow") ? 280 : 340
         let inner = width - 32
@@ -4351,26 +4475,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         else if let confirmation = updateConfirmation { add(makeUpdateConfirmation(tag: confirmation.tag, notes: confirmation.notes, width: inner)) }
         else if (UpdateChecker.shared.available && !preview) || (preview && CommandLine.arguments.contains("--preview-update-notes")) { add(button("⬆ 新版本可用，点击更新", #selector(onUpdateApp), prominent: true)) }
 
-        let needsPlanConnection = [CredStore.newCredentialMessage, CredStore.keychainUnavailableMessage,
-                                   CredStore.v2LockedMessage, CredStore.missingPlanMessage]
-            .contains { $0 == usage.quotaError }
-        let resetNeedsUnlock = usage.resetCardsError == CredStore.v2LockedMessage
+        let recovery = GLMConnectionRecovery.action(quotaError: usage.quotaError, resetError: usage.resetCardsError)
+        let needsPlanConnection = GLMConnectionRecovery.action(quotaError: usage.quotaError, resetError: nil) != .none
         let resetLoginUnsupported = usage.resetCardsError == CredStore.newCredentialMessage
-        // 待授权（可恢复）→ 按钮直接解锁（不经过填 Key 弹窗）；凭据缺失/格式升级 → 才需要填 Key 连接
-        let unlockable = usage.quotaError == CredStore.keychainUnavailableMessage
-            || usage.quotaError == CredStore.v2LockedMessage || resetNeedsUnlock
-        if needsPlanConnection || resetNeedsUnlock {
-            let instruction = usage.quotaError == CredStore.keychainUnavailableMessage
-                ? "钥匙串连接待解锁，点击恢复自动读取"
-                : (usage.quotaError == CredStore.v2LockedMessage || resetNeedsUnlock
-                    ? "ZCode 凭据需钥匙串授权，点击解锁恢复自动用量与重置卡"
-                    : "使用套餐 API Key 恢复自动刷新")
+        if recovery != .none {
+            let instruction = recovery == .unlock
+                ? "连接需要系统授权，修复后恢复自动读取"
+                : "自动读取暂不可用，应用会继续重试；可修复连接使用备用来源"
             add(label(instruction, color: .systemOrange))
-            if unlockable {
-                add(button("解锁凭据", #selector(onUnlockCredentials), prominent: true))
-            } else {
-                add(button("连接套餐", #selector(onConnectPlan), prominent: true))
-            }
+            let repair = button("修复连接", #selector(onRepairConnection), prominent: true)
+            repair.identifier = NSUserInterfaceItemIdentifier("GLMRepairConnection")
+            add(repair)
         }
         let quotaCard = GLMPanelCard()
         quotaCard.content.spacing = 6
@@ -4650,26 +4765,51 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         addContent(cycleSection, to: cycleCard)
         add(cycleCard)
 
+        let historyCard = GLMPanelCard()
+        historyCard.content.spacing = 3
+        let historyHeader = section("额度周期回顾", icon: "chart.bar", expanded: historyExpanded, action: #selector(toggleHistory))
+        addContent(historyHeader, to: historyCard)
+        var historyCanvas: GLMQuotaHistoryCanvas?
+        if historyExpanded {
+            let state = historySnapshot?.state ?? GLMQuotaCycleState()
+            let records = state.closed + (state.current.map { [$0] } ?? [])
+            var historyNotes: [String] = []
+            if historySnapshot?.isLoading == true { historyNotes.append("加载历史中") }
+            if historySnapshot?.isProtected == true { historyNotes.append("历史文件受保护") }
+            else if historySnapshot?.isUnsaved == true { historyNotes.append("历史未保存") }
+            if historySnapshot?.isVolatile == true { historyNotes.append("仅保留本次运行") }
+            if !preview && state.current != nil && weekStale { historyNotes.append("额度待更新，余额为最后观测") }
+            if state.operations.values.contains(where: { $0.isWeek && $0.result == .confirmedUsed && !$0.attributionProven }) { historyNotes.append("本机用卡归属未确认") }
+            if state.current.map({ $0.expectedResetAt < Date() && state.pending == nil }) == true { historyNotes.append("等待窗口更新") }
+            let status: String? = historyNotes.isEmpty ? nil : historyNotes.joined(separator: " · ")
+            let historyView = GLMQuotaHistorySectionView(records: records, browser: historyBrowser, accent: GLMPeakTint.accent, pending: state.pending != nil, status: status) { [weak self] browser, needsRebuild in
+                guard let self = self else { return }
+                self.historyBrowser = browser
+                if needsRebuild {
+                    self.rebuildPanel()
+                }
+            }
+            historyCanvas = historyView.canvas
+            historyCanvasForFocus = historyView.canvas
+            addContent(historyView, to: historyCard)
+        }
+        add(historyCard)
+
         let mcpCard = GLMPanelCard()
         mcpCard.content.spacing = 4
         let mcpSection = section("MCP 工具（近 30 天）", icon: "square.stack.3d.up", expanded: mcpExpanded, action: #selector(toggleMCP))
         addContent(mcpSection, to: mcpCard)
-        // 键盘可达（PRD §6.2 支持键盘切换日期）：把柱图接进 key view loop——
-        // 「用量情况」标题 → 柱图 → 「MCP 工具」标题为显式顺序，其余环节按几何自动；
+        // 键盘可达（PRD §6.2 支持键盘切换日期）：把柱图们接进 key view loop——
+        // 「用量情况」标题 → 每日柱图 → 周期分配柱图 → 周期回顾标题/柱图 → 「MCP 工具」
+        // 标题为显式顺序，折叠的板块不在视图层级自动跳过；
         // Full Keyboard Access 下 Tab 即可到达柱图，左右方向键切换日期
-        if dailyExpanded && cycleExpanded {
-            usageSection.nextKeyView = dailySection.chartCanvas
-            dailySection.chartCanvas.nextKeyView = cycleSection.chartCanvas
-            cycleSection.chartCanvas.nextKeyView = mcpSection
-        } else if dailyExpanded {
-            usageSection.nextKeyView = dailySection.chartCanvas
-            dailySection.chartCanvas.nextKeyView = mcpSection
-        } else if cycleExpanded {
-            usageSection.nextKeyView = cycleSection.chartCanvas
-            cycleSection.chartCanvas.nextKeyView = mcpSection
-        } else {
-            usageSection.nextKeyView = mcpSection   // 折叠时柱图不在视图层级，直接桥接相邻板块
-        }
+        var keyChain: [NSView] = [usageSection]
+        if dailyExpanded { keyChain.append(dailySection.chartCanvas) }
+        if cycleExpanded { keyChain.append(cycleSection.chartCanvas) }
+        keyChain.append(historyHeader)
+        if let canvas = historyCanvas { keyChain.append(canvas) }
+        keyChain.append(mcpSection)
+        for (a, b) in zip(keyChain, keyChain.dropFirst()) { a.nextKeyView = b }
         if mcpExpanded {
             if let t = usage.tools30d { addContent(label("网络搜索 \(Fmt.count(t.networkSearch)) 次 · 网页读取 \(Fmt.count(t.webRead)) 次", color: .secondaryLabelColor), to: mcpCard) }
             else { addContent(label("暂无数据", color: .secondaryLabelColor), to: mcpCard) }
@@ -4687,8 +4827,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         // 隐藏不占空高。套餐到期仍在冻结区原位置显示。
         let headerText = GLMPanelStack(); headerText.orientation = .vertical; headerText.alignment = .leading; headerText.spacing = 2
         let titleRow = row(); titleRow.spacing = 7
-        let title = label("GLM 用量", size: 15, bold: true)
-        title.lineBreakMode = .byTruncatingTail; title.maximumNumberOfLines = 1
+        let title = GLMPanelAction(title: "GLM 用量", target: self, action: #selector(onConnectPlan))
+        title.isBordered = false; title.focusRingType = .default; title.alignment = .left
+        title.font = .systemFont(ofSize: 15, weight: .bold)
+        title.contentTintColor = .labelColor; title.cell?.lineBreakMode = .byTruncatingTail
+        title.wantsLayer = true; title.layer?.cornerRadius = 4
+        title.identifier = NSUserInterfaceItemIdentifier("GLMConnectionTitle")
+        title.toolTip = "连接设置（默认自动读取）"
+        title.setAccessibilityLabel("GLM 用量，连接设置")
+        title.heightAnchor.constraint(equalToConstant: 20).isActive = true
         title.setContentCompressionResistancePriority(.init(751), for: .horizontal)
         titleRow.addArrangedSubview(title)
         let tier = GLMPlanTier.resolve(subscription: usage.subscription,
@@ -4739,9 +4886,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         if let msg = updateMessage { footer.addArrangedSubview(label(msg, color: .secondaryLabelColor)) }
         let actions = row(); actions.spacing = 6
         let refresh = button("立即刷新", #selector(onRefresh), prominent: true); refresh.keyEquivalent = "r"; refresh.keyEquivalentModifierMask = .command; refresh.widthAnchor.constraint(equalToConstant: 76).isActive = true; actions.addArrangedSubview(refresh)
-        if !needsPlanConnection {
-            let connect = button("套餐设置", #selector(onConnectPlan)); actions.addArrangedSubview(connect)
-        }
         let login = NSButton(checkboxWithTitle: "开机自启", target: self, action: #selector(onToggleLogin)); login.font = .systemFont(ofSize: 12); login.state = (!preview && isLoginItemEnabled()) ? .on : .off; actions.addArrangedSubview(login); actions.addArrangedSubview(spacer())
         let quit = button("退出", #selector(onQuit)); quit.keyEquivalent = "q"; quit.keyEquivalentModifierMask = .command; quit.widthAnchor.constraint(equalToConstant: 40).isActive = true; actions.addArrangedSubview(quit)
         footer.addArrangedSubview(actions); actions.widthAnchor.constraint(equalToConstant: inner).isActive = true
@@ -4788,7 +4932,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         install(footer, in: panelFooterSlot)
         root.layoutSubtreeIfNeeded(); footer.layoutSubtreeIfNeeded()
         let maxHeight = (statusItem.button?.window?.screen ?? NSScreen.main)?.visibleFrame.height ?? 800
-        let rawHeight = min(maxHeight * 0.82, max(250, root.fittingSize.height + footer.fittingSize.height + 78))
+        // --preview-screenshot（预览窗口）不受屏幕高度截断：离线预览矩阵需完整渲染
+        // scroll 以下的底部卡片（额度周期回顾/MCP）；窗口可超屏，离屏缓存渲染不受影响。
+        let screenshotFull = preview && CommandLine.arguments.contains("--preview-screenshot") && !previewPopover
+        let rawHeight = screenshotFull
+            ? max(250, root.fittingSize.height + footer.fittingSize.height + 78)
+            : min(maxHeight * 0.82, max(250, root.fittingSize.height + footer.fittingSize.height + 78))
         // 量化为偶数点：Popover 顶部锚定状态栏，高度奇偶变化会让 AppKit 重新取整 ±1pt
         // （面板加每日用量后高度更常变化，回归曾抓到 anchor 漂移）；偶数高度保持取整稳定
         let height = (rawHeight / 2).rounded(.down) * 2
@@ -4812,6 +4961,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
                 window.contentViewController = panelController
             }
             previewWindow?.setContentSize(desiredSize)
+        }
+        if restoreHistoryFocus, let canvas = historyCanvasForFocus {
+            canvas.window?.makeFirstResponder(canvas)
         }
         tracePopover("rebuild")
     }
@@ -4852,7 +5004,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         func buttons(_ view: NSView) -> [NSButton] {
             ((view as? NSButton).map { [$0] } ?? []) + view.subviews.flatMap { buttons($0) }
         }
-        func fail(_ message: String) { fputs("GLM popover test: FAIL \(message)\n", stderr) }
+        func fail(_ message: String) -> Never { fputs("GLM popover test: FAIL \(message)\n", stderr); exit(1) }
         // 环境扰动恢复标记：测试期间用户真实点击/激活切换可能把 popover 关掉（生产语义正确），
         // 此时重开并以当前高度为新基线继续；视图身份变化仍是硬失败
         var envRecovered = false
@@ -4975,6 +5127,173 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             }
         }
         run(0)
+    }
+
+    // Test-only AppKit event dispatch. The isolated preview never loads real credentials or history.
+    private func testHistoryInteraction() {
+        let resultFile = "/tmp/glm_quota_history_test_result.txt"
+        func fail(_ message: String) -> Never {
+            fputs("GLM history test: FAIL \(message)\n", stderr)
+            try? "FAIL \(message)".write(toFile: resultFile, atomically: true, encoding: .utf8)
+            exit(1)
+        }
+        NSApp.activate(ignoringOtherApps: true)
+        RunLoop.current.run(until: Date().addingTimeInterval(0.2))
+        if panelController.view.window?.isKeyWindow != true {
+            popover.performClose(nil); RunLoop.current.run(until: Date().addingTimeInterval(0.3)); togglePanel()
+            RunLoop.current.run(until: Date().addingTimeInterval(0.5))
+        }
+        guard let window = panelController.view.window, window.isKeyWindow, let initial = historyCanvasForFocus,
+              let snapshot = historySnapshot else { fail("key window or fixture unavailable; keyboard unverified") }
+        let records = snapshot.state.closed + (snapshot.state.current.map { [$0] } ?? [])
+        guard records.count >= 13 else { fail("13-cycle fixture unavailable") }
+        func hasSeparateUsageRow(_ view: NSView) -> Bool {
+            if let label = view as? NSTextField, label.stringValue.hasPrefix("已用 ") { return true }
+            return view.subviews.contains(where: hasSeparateUsageRow)
+        }
+        guard !hasSeparateUsageRow(panelController.view) else { fail("percentage must be under each date, not in a separate detail row") }
+        initial.scrollToVisible(initial.bounds); panelController.view.layoutSubtreeIfNeeded(); window.acceptsMouseMovedEvents = true
+        func mouse(_ type: NSEvent.EventType, _ view: NSView, _ point: NSPoint) {
+            guard let event = NSEvent.mouseEvent(with: type, location: view.convert(point, to: nil), modifierFlags: [],
+                timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber, context: nil,
+                eventNumber: 0, clickCount: type == .leftMouseDown ? 1 : 0, pressure: 1) else { fail("mouse event") }
+            NSApp.sendEvent(event)
+        }
+        func key(_ code: UInt16, _ text: String = "") {
+            guard let event = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [],
+                timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber, context: nil,
+                characters: text, charactersIgnoringModifiers: text, isARepeat: false, keyCode: code) else { fail("key event") }
+            NSApp.sendEvent(event)
+        }
+        var reached = window.firstResponder === initial
+        for _ in 0..<30 where !reached { key(48, "\t"); reached = window.firstResponder === initial }
+        guard reached else { fail("history canvas not reachable with Tab") }
+        let columns = GLMQuotaHistoryGeometry.columns(width: initial.bounds.width, height: initial.bounds.height, count: initial.records.count)
+        guard columns.count == 6 else { fail("six columns not laid out") }
+        let point = NSPoint(x: columns[0].maxX - 0.5, y: initial.bounds.midY)
+        mouse(.mouseMoved, initial, point)
+        guard initial.hover == initial.records[0].id else { fail("hover column edge") }
+        mouse(.leftMouseDown, initial, point); mouse(.leftMouseUp, initial, point)
+        guard historyBrowser.selectedCycleID == initial.records[0].id else { fail("click selection") }
+        mouse(.mouseMoved, initial, NSPoint(x: columns[1].midX, y: initial.bounds.midY))
+        guard initial.hover == initial.records[1].id else { fail("hover changes temporary selection") }
+        key(123)
+        guard historyBrowser.selectedCycleID == records[6].id,
+              let afterPage = historyCanvasForFocus, afterPage !== initial,
+              window.firstResponder === afterPage else { fail("cross-page left/focus") }
+        key(124)
+        guard historyBrowser.selectedCycleID == records[7].id else { fail("cross-page right") }
+        key(124)
+        guard historyBrowser.selectedCycleID == records[8].id else { fail("repeated keyboard focus") }
+        let selectionBeforeRefresh = historyBrowser.selectedCycleID
+        rebuildPanel()
+        guard let refreshedCanvas = historyCanvasForFocus,
+              window.firstResponder === refreshedCanvas,
+              historyBrowser.selectedCycleID == selectionBeforeRefresh else { fail("refresh lost history keyboard focus or selection") }
+        guard (refreshedCanvas.accessibilityValue() as? String)?.contains("窗口变化待确认") != true else { fail("current pending notice leaked into closed cycle details") }
+        func findButton(_ view: NSView, title: String? = nil, action: Selector? = nil) -> NSButton? {
+            if let button = view as? NSButton, (title == nil || button.title == title), (action == nil || button.action == action) { return button }
+            for child in view.subviews { if let found = findButton(child, title: title, action: action) { return found } }
+            return nil
+        }
+        func clickButton(_ button: NSButton) {
+            button.scrollToVisible(button.bounds); panelController.view.layoutSubtreeIfNeeded()
+            let center = NSPoint(x: button.bounds.midX, y: button.bounds.midY)
+            mouse(.leftMouseDown, button, center); mouse(.leftMouseUp, button, center)
+        }
+        guard let newer = findButton(panelController.view, title: "›"), !newer.isEnabled,
+              newer.accessibilityLabel() == "更新的周期" else { fail("latest page boundary or accessible navigation label") }
+        guard let older = findButton(panelController.view, title: "‹") else { fail("older button missing") }
+        clickButton(older)
+        guard historyBrowser.pageAnchorID != nil else { fail("older page click") }
+        guard let more = findButton(panelController.view, title: "更早") else { fail("earlier button missing") }
+        clickButton(more)
+        guard historyBrowser.loadedLimit >= 24, historyBrowser.visibleRange(records).lowerBound == 0 else { fail("earlier page click") }
+        let selectedBeforeCollapse = historyBrowser.selectedCycleID
+        guard let fold = findButton(panelController.view, action: #selector(toggleHistory)) else { fail("fold button missing") }
+        clickButton(fold)
+        guard !historyExpanded else { fail("collapse") }
+        guard let unfold = findButton(panelController.view, action: #selector(toggleHistory)) else { fail("unfold button missing") }
+        clickButton(unfold)
+        guard historyExpanded && historyBrowser.selectedCycleID == selectedBeforeCollapse else { fail("reopen preserves selection") }
+        print("GLM history test: PASS (tab, hover, click, paging, earlier, fold, cross-page and repeated keyboard)")
+        try? "PASS".write(toFile: resultFile, atomically: true, encoding: .utf8)
+        exit(0)
+    }
+
+    private func testConnectionPresentation() {
+        func fail(_ message: String) -> Never { fputs("GLM connection test: FAIL \(message)\n", stderr); exit(1) }
+        func buttons(_ view: NSView) -> [NSButton] {
+            ((view as? NSButton).map { [$0] } ?? []) + view.subviews.flatMap { buttons($0) }
+        }
+        func fields(_ view: NSView) -> [NSSecureTextField] {
+            ((view as? NSSecureTextField).map { [$0] } ?? []) + view.subviews.flatMap { fields($0) }
+        }
+        // Deterministic native-control activation, not a claim of hardware mouse coverage.
+        // Cua separately verifies the visible title/settings path in a real AppKit window.
+        func click(_ button: NSButton) {
+            guard let window = button.window else { fail("button window missing") }
+            button.scrollToVisible(button.bounds); window.contentView?.layoutSubtreeIfNeeded()
+            button.performClick(nil)
+        }
+        func titleButton() -> NSButton {
+            guard let title = buttons(panelHeaderSlot).first(where: { $0.identifier?.rawValue == "GLMConnectionTitle" }),
+                  title.title == "GLM 用量", title.action == #selector(onConnectPlan),
+                  title.toolTip?.contains("连接设置") == true, title.canBecomeKeyView else { fail("hidden title entry missing or inaccessible") }
+            return title
+        }
+        func expectSettingsDialog(_ trigger: () -> Void) {
+            var inspected = false
+            // A run-loop timer, not a main-queue block: NSAlert's nested modal loop
+            // cannot re-enter the GCD block that started this fixture.
+            let inspection = Timer(timeInterval: 0.1, repeats: true) { timer in
+                guard let modal = NSApp.modalWindow else { return }
+                guard let content = modal.contentView,
+                      buttons(content).contains(where: { $0.title == "取消" }),
+                      fields(content).count == 1 else { fail("settings dialog or secure field missing") }
+                func containsTitle(_ view: NSView) -> Bool {
+                    ((view as? NSTextField)?.stringValue == "连接设置") || view.subviews.contains(where: containsTitle)
+                }
+                guard containsTitle(content) else { fail("settings dialog title is misleading") }
+                inspected = true; timer.invalidate()
+                NSApp.stopModal(withCode: .alertSecondButtonReturn)
+                modal.orderOut(nil)
+            }
+            RunLoop.current.add(inspection, forMode: .common)
+            RunLoop.current.add(inspection, forMode: .modalPanel)
+            defer { inspection.invalidate() }
+            trigger()
+            let deadline = Date().addingTimeInterval(2)
+            while !inspected && Date() < deadline {
+                RunLoop.current.run(until: Date().addingTimeInterval(0.05))
+            }
+            guard inspected else { fail("entry did not open native settings dialog") }
+        }
+        guard buttons(panelFooterSlot).allSatisfy({ $0.action != #selector(onConnectPlan) }),
+              !buttons(panelRoot).contains(where: { $0.title == "修复连接" }) else { fail("normal state exposes connection controls") }
+        expectSettingsDialog { click(titleButton()) }
+        for error in [CredStore.keychainUnavailableMessage, CredStore.v2LockedMessage] {
+            usage.quotaError = error; usage.resetCardsError = nil; rebuildPanel()
+            guard let repair = buttons(panelRoot).first(where: { $0.title == "修复连接" }) else { fail("locked state has no repair entry") }
+            click(repair)
+            guard updateMessage?.contains("预览模式：解锁") == true else { fail("repair did not choose unlock route") }
+        }
+        usage.quotaError = nil; usage.resetCardsError = CredStore.v2LockedMessage; rebuildPanel()
+        guard buttons(panelRoot).contains(where: { $0.title == "修复连接" }) else { fail("reset credential lock has no repair entry") }
+        usage.resetCardsError = nil
+        for error in [CredStore.missingPlanMessage, CredStore.newCredentialMessage, "HTTP 401", "HTTP 403"] {
+            usage.quotaError = error; rebuildPanel()
+            guard buttons(panelRoot).contains(where: { $0.title == "修复连接" }) else { fail("credential failure has no repair entry") }
+        }
+        guard let repair = buttons(panelRoot).first(where: { $0.title == "修复连接" }) else { fail("repair entry missing") }
+        expectSettingsDialog { click(repair) }
+        usage.quotaError = "HTTP 500"; rebuildPanel()
+        guard !buttons(panelRoot).contains(where: { $0.title == "修复连接" }) else { fail("server failure should keep automatic retries, not request a Key") }
+        usage.quotaError = nil; rebuildPanel()
+        guard buttons(panelFooterSlot).allSatisfy({ $0.action != #selector(onConnectPlan) }) else { fail("footer setting button returned") }
+        _ = titleButton()
+        print("GLM connection test: PASS (native control activation, title entry, dialog/cancel, footer removal, unlock/manual repair, automatic retry state)")
+        exit(0)
     }
 
     // 离线回归：每日用量交互（合成数据）。鼠标事件经 NSApp.sendEvent 真实派发
@@ -5204,30 +5523,38 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
 
     private var connectingPlan = false
 
-    /// 待授权场景的直接入口：一键交互式解锁自建连接与 ZCode 系统密钥（系统授权框），
-    /// 不经过填 Key 弹窗。任一成功即全量刷新。
+    @objc private func onRepairConnection() {
+        switch GLMConnectionRecovery.action(quotaError: usage.quotaError, resetError: usage.resetCardsError) {
+        case .unlock: onUnlockCredentials()
+        case .settings: onConnectPlan()
+        case .none: if !preview { refresh(tokens: true, manual: true) }
+        }
+    }
+
+    /// Interactive authorization is restricted to the credential source that is locked.
     @objc private func onUnlockCredentials() {
-        guard !preview else { return }
+        if preview { setUpdateMessage("预览模式：解锁凭据，不访问真实钥匙串", dismissAfter: 3); return }
         NSApp.activate(ignoringOtherApps: true)
-        let savedOK = CredStore.unlockSavedKey()
-        let systemOK = CredStore.unlockZCodeKey()
+        let savedOK = usage.quotaError == CredStore.keychainUnavailableMessage && CredStore.unlockSavedKey()
+        let systemLocked = usage.quotaError == CredStore.v2LockedMessage || usage.resetCardsError == CredStore.v2LockedMessage
+        let systemOK = systemLocked && CredStore.unlockZCodeKey()
         if savedOK || systemOK {
             setUpdateMessage("凭据已解锁，正在恢复自动读取", dismissAfter: 4)
             refresh(tokens: true, manual: true)
         } else {
-            setUpdateMessage("钥匙串解锁被拒绝，可重试或用「套餐设置」连接", dismissAfter: 8)
+            setUpdateMessage("钥匙串解锁被拒绝，可重试或点击顶部「GLM 用量」打开连接设置", dismissAfter: 8)
         }
     }
 
     @objc private func onConnectPlan() {
         guard !connectingPlan else { return }
-        if ProcessInfo.processInfo.environment[CredStore.envKey]?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false {
+        if !preview && ProcessInfo.processInfo.environment[CredStore.envKey]?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false {
             setUpdateMessage("当前由 GLM_API_KEY 指定套餐，请先移除该环境变量再连接", dismissAfter: 6); return
         }
         NSApp.activate(ignoringOtherApps: true)
         let alert = NSAlert()
-        alert.messageText = "连接 GLM Coding Plan"
-        alert.informativeText = "粘贴套餐 API Key。验证成功后将安全保存在本机钥匙串，用于刷新用量。"
+        alert.messageText = "连接设置"
+        alert.informativeText = "默认自动读取 ZCode。仅在自动读取不可用或需要切换来源时，填写套餐 API Key；验证成功后安全保存在本机钥匙串。"
         let field = NSSecureTextField(frame: NSRect(x: 0, y: 0, width: 320, height: 24))
         field.placeholderString = "套餐 API Key"
         alert.accessoryView = field
@@ -5235,8 +5562,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         alert.addButton(withTitle: "取消")
         alert.addButton(withTitle: "获取 API Key")
         // 解锁入口覆盖两类钥匙串条目：本应用的已保存连接、ZCode 新版凭据的系统密钥
-        let canUnlock = !preview && (usage.quotaError == CredStore.keychainUnavailableMessage
-            || usage.quotaError == CredStore.v2LockedMessage || usage.resetCardsError == CredStore.v2LockedMessage)
+        let canUnlock = !preview && GLMConnectionRecovery.action(quotaError: usage.quotaError, resetError: usage.resetCardsError) == .unlock
         if canUnlock { alert.addButton(withTitle: "解锁凭据") }
         if canUnlock {
             alert.informativeText = "粘贴套餐 API Key，或选「解锁凭据」恢复自动读取（首次会弹钥匙串授权，请点「始终允许」）。"
@@ -5247,14 +5573,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         alert.window.initialFirstResponder = field
         let response = alert.runModal()
         if canUnlock && response.rawValue == NSApplication.ModalResponse.alertFirstButtonReturn.rawValue + 3 {
-            let savedOK = CredStore.unlockSavedKey()
-            let systemOK = CredStore.unlockZCodeKey()
-            if savedOK || systemOK { refresh(tokens: true, manual: true) }
-            else { setUpdateMessage("钥匙串解锁被拒绝，可稍后重试", dismissAfter: 8) }
+            onUnlockCredentials()
             return
         }
-        if canDisconnect && response.rawValue == NSApplication.ModalResponse.alertFirstButtonReturn.rawValue + 4 {
+        if canDisconnect && response.rawValue == NSApplication.ModalResponse.alertFirstButtonReturn.rawValue + (canUnlock ? 4 : 3) {
             CredStore.forgetSavedKey()
+            bindHistoryContext(nil)
             setUpdateMessage("已断开连接，改用 ZCode 凭据自动读取", dismissAfter: 5)
             refresh(tokens: true, manual: true)
             return
@@ -5296,6 +5620,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
                     self.dailySelectedIndex = nil
                 }
                 self.bindPlanCredential(key)
+                self.bindHistoryContext(CredStore.loadPlanCredentialTyped().context)
                 self.lastAttemptAt = Date()
                 self.applyQuota(result)
                 self.setUpdateMessage("套餐已连接，正在刷新", dismissAfter: 5)
@@ -5580,6 +5905,19 @@ func onceMode() {
     exit(0)
 }
 
+enum GLMHistoryAdapter {
+    static func operationResult(_ outcome: ResetUseOutcome) -> GLMQuotaOperationResult {
+        outcome.used ? .confirmedUsed : (outcome.retryable ? .unknown : .rejected)
+    }
+    static func observation(_ fresh: UsageData, requestStartedAt: Date, observedAt: Date) -> GLMQuotaObservation? {
+        guard fresh.weekError == nil, fresh.weekWarning == nil, let week = fresh.week, let reset = week.reset else { return nil }
+        let observation = GLMQuotaObservation(requestStartedAt: requestStartedAt, observedAt: observedAt,
+            limitCredits: week.limit, reportedUsedCredits: week.used, remainingCredits: week.remaining,
+            resetAt: reset, planLevel: fresh.level)
+        return observation.isValid ? observation : nil
+    }
+}
+
 enum GLMOfflineRegression {
     struct Failure: Error, CustomStringConvertible {
         let description: String
@@ -5596,6 +5934,61 @@ enum GLMOfflineRegression {
             try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
             defer { try? FileManager.default.removeItem(at: root) }
             let now = Date(timeIntervalSince1970: 1_800_000_000)
+
+            try expect(GLMHistoryAdapter.operationResult(.init(used: true, error: nil, retryable: false)) == .confirmedUsed &&
+                       GLMHistoryAdapter.operationResult(.init(used: false, error: nil, retryable: true)) == .unknown &&
+                       GLMHistoryAdapter.operationResult(.init(used: false, error: nil, retryable: false)) == .rejected,
+                       "reset evidence mapping must preserve existing protocol")
+            let typedFixture = CredStore.resolvePlanCredentialTyped(envValue: "fixture-key", record: [:])
+            try expect(typedFixture.key == "fixture-key" && typedFixture.mode == .apiKey,
+                       "environment credential must be an API Key")
+            let fakeWeek = LimitEntry(label: "7D", isFiveHour: false, limit: 10000, used: 4300,
+                                      remaining: 5700, usedRatio: 0.43, reset: now.addingTimeInterval(1000))
+            var historyFresh = UsageData()
+            try expect(GLMHistoryAdapter.observation(historyFresh, requestStartedAt: now, observedAt: now) == nil,
+                       "missing fresh week must not sample")
+            historyFresh.week = fakeWeek; historyFresh.weekWarning = "fixture warning"
+            try expect(GLMHistoryAdapter.observation(historyFresh, requestStartedAt: now, observedAt: now) == nil,
+                       "warning week must not sample")
+            historyFresh.weekWarning = nil
+            try expect(GLMHistoryAdapter.observation(historyFresh, requestStartedAt: now, observedAt: now)?.remainingCredits == 5700,
+                       "valid week not captured")
+
+            let heartbeatDelivery = DispatchQueue(label: "GlmUsage.self-test.history-delivery")
+            var heartbeatSnapshots: [GLMQuotaCycleSnapshot] = []
+            var heartbeatWrites = 0
+            let heartbeatCoordinator = GLMQuotaCycleCoordinator(
+                root: root.appendingPathComponent("history-heartbeat"),
+                writer: { _, _ in heartbeatWrites += 1 }, deliveryQueue: heartbeatDelivery,
+                deliver: { heartbeatSnapshots.append($0) })
+            heartbeatCoordinator.activate(.apiKey("fixture-heartbeat"))
+            func observeHeartbeat(_ seconds: Double, resetJitter: Double = 0) {
+                let time = now.addingTimeInterval(seconds)
+                let observation = GLMQuotaObservation(requestStartedAt: time.addingTimeInterval(-1),
+                    observedAt: time, limitCredits: 10000, reportedUsedCredits: 4300,
+                    remainingCredits: 5700, resetAt: now.addingTimeInterval(604800 + resetJitter), planLevel: "PRO")
+                let token = heartbeatCoordinator.capture(requestStartedAt: observation.requestStartedAt)!
+                heartbeatCoordinator.observe(observation, token: token)
+                heartbeatCoordinator.drain(); heartbeatDelivery.sync {}
+            }
+            observeHeartbeat(0)
+            observeHeartbeat(10, resetJitter: 1)
+            try expect(heartbeatWrites == 1, "reset jitter alone must not force history writes")
+            observeHeartbeat(300)
+            let lastHeartbeat = heartbeatDelivery.sync { heartbeatSnapshots.last?.state.current?.lastObservation.observedAt }
+            try expect(heartbeatWrites == 2 && lastHeartbeat == now.addingTimeInterval(300),
+                       "unchanged quota heartbeat must update the UI observation timestamp")
+
+            let recoveryCases: [(String?, String?, GLMConnectionRecovery.Action)] = [
+                (nil, nil, .none), ("HTTP 500", nil, .none), ("request timed out", nil, .none),
+                (CredStore.keychainUnavailableMessage, nil, .unlock),
+                (CredStore.v2LockedMessage, nil, .unlock), (nil, CredStore.v2LockedMessage, .unlock),
+                (CredStore.missingPlanMessage, nil, .settings), (CredStore.newCredentialMessage, nil, .settings),
+                ("HTTP 401", nil, .settings), ("HTTP 403", nil, .settings)]
+            for (quota, reset, action) in recoveryCases {
+                try expect(GLMConnectionRecovery.action(quotaError: quota, resetError: reset) == action,
+                           "connection recovery route must distinguish authorization from transient failures")
+            }
 
             try expect(GLMNumber.finite(nil) == nil, "missing numeric value became zero")
             try expect(GLMNumber.finite(true) == nil, "boolean numeric value was accepted")
@@ -6609,6 +7002,11 @@ enum GLMOfflineRegression {
             try expect(CredStore.zcodeAccountEmail(record: zcodeV2Record, systemKey: v2Key) == "user@example.com", "v2 ZCode email unavailable")
             try expect(CredStore.zcodeAccountEmail(record: zcodeV2Record, systemKey: Data(repeating: 9, count: 32)) == nil, "v2 email accepted wrong key")
             let fixtureV2 = ["oauth:bigmodel:access_token": fixtureV2OS, "zcodejwttoken": fixtureV2OS]
+            try expect(CredStore.resolvePlanCredentialTyped(record: fixtureV2, systemKey: v2Key).mode == .oauth,
+                       "OAuth credential source incorrectly persisted")
+            let typedAPIRecord = ["coding-plan:api-key:bigmodel": fixtureV2OS, "oauth:bigmodel:access_token": fixtureV2OS]
+            try expect(CredStore.resolvePlanCredentialTyped(record: typedAPIRecord, systemKey: v2Key).mode == .apiKey,
+                       "API candidate source incorrectly treated as OAuth")
             let upgradedPlan = CredStore.resolvePlanCredential(record: fixtureV2, systemKey: v2Key)
             try expect(upgradedPlan.key == "fixture-token", "v2 os plan credential failed")
             let upgradedReset = CredStore.resolveResetCredential(record: fixtureV2, systemKey: v2Key)
