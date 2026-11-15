@@ -639,12 +639,12 @@ enum GLMUsageComparison {
         }
     }
 
-    /// 窗口求和：任一日缺失 → nil（缺失不能当 0 参与比较）
-    static func sum(_ buckets: [GLMDayBucket?]) -> Double? {
+    /// 窗口求和：任一日缺失（tokens=nil）→ nil（缺失不能当 0 参与比较）
+    static func sum(_ buckets: [GLMDayBucket]) -> Double? {
         guard !buckets.isEmpty else { return nil }
         var total: Double = 0
         for bucket in buckets {
-            guard let tokens = bucket?.tokens else { return nil }
+            guard let tokens = bucket.tokens else { return nil }
             total += tokens
         }
         return total
@@ -664,8 +664,8 @@ enum GLMUsageComparison {
     static func dailyPair(buckets: [GLMDayBucket]) -> (dayOnDay: Outcome, weekOnWeek: Outcome) {
         let dayOnDay = outcome(current: buckets.last?.tokens,
                                base: buckets.count >= 2 ? buckets[buckets.count - 2].tokens : nil)
-        let weekCurrent = buckets.count >= 7 ? sum(Array(buckets.suffix(7)).map { Optional($0) }) : nil
-        let weekBase = buckets.count >= 14 ? sum(buckets.suffix(14).prefix(7).map { Optional($0) }) : nil
+        let weekCurrent = buckets.count >= 7 ? sum(Array(buckets.suffix(7))) : nil
+        let weekBase = buckets.count >= 14 ? sum(Array(buckets.suffix(14).prefix(7))) : nil
         return (dayOnDay, outcome(current: weekCurrent, base: weekBase))
     }
 }
@@ -2499,7 +2499,6 @@ final class GLMQuotaBar: NSView {
 final class GLMPillBackground: NSView {
     var radius: CGFloat = 4
     var backgroundAlpha: CGFloat = 0.12
-    var useSecondaryLabel: Bool = true
     var planTier: GLMPlanTier?
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
@@ -2515,7 +2514,7 @@ final class GLMPillBackground: NSView {
         effectiveAppearance.performAsCurrentDrawingAppearance {
             layer?.cornerRadius = radius
             layer?.masksToBounds = true
-            let base: NSColor = planTier?.theme ?? (useSecondaryLabel ? .secondaryLabelColor : .labelColor)
+            let base: NSColor = planTier?.theme ?? .secondaryLabelColor
             let dark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
             layer?.backgroundColor = base.withAlphaComponent(planTier == nil ? backgroundAlpha : (dark ? 0.19 : 0.10)).cgColor
         }
@@ -2597,10 +2596,10 @@ final class GLMDailyChartCanvas: NSView {
             let x = CGFloat(index) * columnWidth + inset
             accent.withAlphaComponent(index == selectedIndex ? 1 : 0.4).setFill()
             if tokens == 0 {
-                NSRect(x: x, y: 1, width: width, height: 2).fill()   // 有记录的零日 = 基线短柱
+                GLMPanelVisuals.dailyPath(in: NSRect(x: x, y: 1, width: width, height: 2), isZero: true).fill()   // 有记录的零日 = 基线短柱
             } else {
                 let height = maxTokens > 0 ? max(3, chartHeight * CGFloat(tokens / maxTokens)) : 3
-                NSRect(x: x, y: 1, width: width, height: min(chartHeight, height)).fill()
+                GLMPanelVisuals.dailyPath(in: NSRect(x: x, y: 1, width: width, height: min(chartHeight, height)), isZero: false).fill()
             }
         }
     }
@@ -2670,80 +2669,117 @@ final class GLMDailyChartCanvas: NSView {
 // 两项比较：单行浅底圆角条 + 中间竖分隔线，两半各「标签+数值」靠近并整体居中，
 // 高约 30pt；数值按变化方向着色，缺数文案留在对应半区，不串组。
 final class GLMComparisonStrip: NSView {
+    private struct Entry {
+        let caption: NSTextField
+        let chip: GLMDeltaChip
+        let row: NSStackView
+    }
+    private var entries: [Entry] = []
+    private var stripHeight: NSLayoutConstraint!
+    private var stackHeight: NSLayoutConstraint!
+    private var dividerHeights: [NSLayoutConstraint] = []
+    private var isTwoRows = false
+
     init(pairs: [(label: String, outcome: GLMUsageComparison.Outcome)]) {
         super.init(frame: .zero)
         translatesAutoresizingMaskIntoConstraints = false
-        wantsLayer = true
-        layer?.cornerRadius = 6
-        heightAnchor.constraint(equalToConstant: 30).isActive = true
-        let strip = GLMPillBackground()
-        strip.radius = 6
-        strip.backgroundAlpha = 0.06
-        strip.translatesAutoresizingMaskIntoConstraints = false
-        addSubview(strip)
-        NSLayoutConstraint.activate([strip.topAnchor.constraint(equalTo: topAnchor), strip.bottomAnchor.constraint(equalTo: bottomAnchor),
-                                     strip.leadingAnchor.constraint(equalTo: leadingAnchor), strip.trailingAnchor.constraint(equalTo: trailingAnchor)])
+        stripHeight = heightAnchor.constraint(equalToConstant: 30)
+        stripHeight.isActive = true
+        let background = GLMPillBackground()
+        background.radius = 6; background.backgroundAlpha = 0.02
+        background.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(background)
+        NSLayoutConstraint.activate([
+            background.leadingAnchor.constraint(equalTo: leadingAnchor),
+            background.trailingAnchor.constraint(equalTo: trailingAnchor),
+            background.topAnchor.constraint(equalTo: topAnchor),
+            background.bottomAnchor.constraint(equalTo: bottomAnchor)
+        ])
         let stack = NSStackView()
-        stack.orientation = .horizontal
-        stack.distribution = .fillEqually
-        stack.spacing = 0
+        stack.orientation = .horizontal; stack.distribution = .fill
+        stack.alignment = .centerY; stack.spacing = 0
         stack.translatesAutoresizingMaskIntoConstraints = false
         addSubview(stack)
-        NSLayoutConstraint.activate([stack.centerYAnchor.constraint(equalTo: centerYAnchor),
-                                     stack.heightAnchor.constraint(equalToConstant: 30),
-                                     stack.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 4),
-                                     stack.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -4)])
+        stackHeight = stack.heightAnchor.constraint(equalToConstant: 30)
+        NSLayoutConstraint.activate([
+            stack.centerYAnchor.constraint(equalTo: centerYAnchor), stackHeight,
+            stack.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 4),
+            stack.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -4)
+        ])
+        var firstHalf: NSView?
         for (index, pair) in pairs.enumerated() {
             if index > 0 {
-                let divider = NSBox()
-                divider.boxType = .separator
+                let divider = NSBox(); divider.boxType = .separator
                 divider.translatesAutoresizingMaskIntoConstraints = false
                 stack.addArrangedSubview(divider)
-                divider.widthAnchor.constraint(equalToConstant: 1).isActive = true
-                divider.heightAnchor.constraint(equalToConstant: 18).isActive = true
+                let h = divider.heightAnchor.constraint(equalToConstant: 18)
+                dividerHeights.append(h)
+                NSLayoutConstraint.activate([divider.widthAnchor.constraint(equalToConstant: 1), h])
             }
             let half = NSView()
             half.translatesAutoresizingMaskIntoConstraints = false
             half.toolTip = index == 0 ? "今日（未结束）与前一日比较" : "最近 7 天（含今日）与此前 7 天比较"
-            let row = NSStackView()
-            row.orientation = .horizontal
-            row.alignment = .centerY
-            row.spacing = 4
-            row.translatesAutoresizingMaskIntoConstraints = false
-            let caption = NSTextField(wrappingLabelWithString: pair.label)
+            stack.addArrangedSubview(half)
+            half.heightAnchor.constraint(equalTo: stack.heightAnchor).isActive = true
+            if let firstHalf {
+                half.widthAnchor.constraint(equalTo: firstHalf.widthAnchor).isActive = true
+            } else { firstHalf = half }
+            let caption = NSTextField(labelWithString: pair.label)
             caption.font = .systemFont(ofSize: 10)
             caption.textColor = .secondaryLabelColor
-            caption.lineBreakMode = .byTruncatingTail
-            caption.maximumNumberOfLines = 1
-            let value = NSTextField(wrappingLabelWithString: pair.outcome.text)
-            value.font = .systemFont(ofSize: 11, weight: .semibold)
+            let valueColor: NSColor
             switch pair.outcome.direction {
             case .increase:
-                value.textColor = NSColor(name: nil) { appearance in
+                valueColor = NSColor(name: nil) { appearance in
                     let dark = appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
                     return dark ? NSColor(srgbRed: 0.44, green: 0.78, blue: 0.61, alpha: 1)
                                 : NSColor(srgbRed: 0.13, green: 0.45, blue: 0.31, alpha: 1)
                 }
             case .decrease:
-                value.textColor = NSColor(name: nil) { appearance in
+                valueColor = NSColor(name: nil) { appearance in
                     let dark = appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
                     return dark ? NSColor(srgbRed: 0.91, green: 0.64, blue: 0.37, alpha: 1)
                                 : NSColor(srgbRed: 0.64, green: 0.32, blue: 0.08, alpha: 1)
                 }
-            case .neutral:
-                value.textColor = .secondaryLabelColor
+            case .neutral: valueColor = .secondaryLabelColor
             }
-            value.lineBreakMode = .byTruncatingTail
-            value.maximumNumberOfLines = 1
-            row.addArrangedSubview(caption)
-            row.addArrangedSubview(value)
+            let chip = GLMDeltaChip(text: pair.outcome.text, foreground: valueColor)
+            let row = NSStackView(views: [caption, chip])
+            row.orientation = .horizontal; row.alignment = .centerY; row.spacing = 4
+            row.translatesAutoresizingMaskIntoConstraints = false
             half.addSubview(row)
-            NSLayoutConstraint.activate([row.centerXAnchor.constraint(equalTo: half.centerXAnchor),
-                                         row.centerYAnchor.constraint(equalTo: half.centerYAnchor)])
-            stack.addArrangedSubview(half)
+            NSLayoutConstraint.activate([
+                row.centerXAnchor.constraint(equalTo: half.centerXAnchor),
+                row.centerYAnchor.constraint(equalTo: half.centerYAnchor),
+                row.widthAnchor.constraint(lessThanOrEqualTo: half.widthAnchor)
+            ])
+            entries.append(Entry(caption: caption, chip: chip, row: row))
         }
     }
-    required init?(coder: NSCoder) { fatalError() }
+
+    required init?(coder: NSCoder) { fatalError("init(coder:) not supported") }
+
+    override func layout() {
+        super.layout()
+        guard bounds.width > 0, !entries.isEmpty else { return }
+        let available = bounds.width - 8 - CGFloat(max(0, entries.count - 1))
+        let halfWidth = max(0, available / CGFloat(entries.count))
+        let next = entries.contains {
+            GLMDeltaChip.requiresTwoRows(halfWidth: halfWidth,
+                captionWidth: $0.caption.intrinsicContentSize.width,
+                chipWidth: $0.chip.intrinsicContentSize.width)
+        }
+        guard next != isTwoRows else { return }
+        isTwoRows = next
+        for entry in entries {
+            entry.row.orientation = next ? .vertical : .horizontal
+            entry.row.alignment = next ? .centerX : .centerY
+            entry.row.spacing = next ? 2 : 4
+        }
+        stripHeight.constant = next ? 44 : 30
+        stackHeight.constant = next ? 44 : 30
+        dividerHeights.forEach { $0.constant = next ? 30 : 18 }
+    }
 }
 
 // 「每日用量」整块：标题行 + 选中行 + 柱图 + 刻度 + 比较条。
@@ -2761,7 +2797,7 @@ final class GLMDailyUsageSectionView: NSView {
     }
 
     private let dateLabel = NSTextField(wrappingLabelWithString: "")
-    private let valueLabel = NSTextField(wrappingLabelWithString: "")
+    private let valueLabel = GLMAnimatedTokenLabel { "\(Fmt.tokens($0)) Token" }
     private let canvas = GLMDailyChartCanvas()
 
     /// 柱图（供面板把每日图接进 key view loop，Tab/FKA 可达）
@@ -2789,7 +2825,7 @@ final class GLMDailyUsageSectionView: NSView {
         header.alignment = .centerY
         header.spacing = 6
         header.translatesAutoresizingMaskIntoConstraints = false
-        let icon = NSImageView(image: NSImage(systemSymbolName: "chart.bar", accessibilityDescription: nil) ?? NSImage())
+        let icon = NSImageView(image: NSImage(systemSymbolName: GLMPanelVisuals.dailySymbol, accessibilityDescription: nil) ?? NSImage())
         icon.contentTintColor = GLMPeakTint.accent
         icon.symbolConfiguration = NSImage.SymbolConfiguration(pointSize: 14, weight: .regular)
         icon.setContentHuggingPriority(.required, for: .horizontal)
@@ -2884,7 +2920,7 @@ final class GLMDailyUsageSectionView: NSView {
         canvas.configure(buckets: buckets, initialIndex: defaultIndex)
         canvas.focusRingType = .default
         canvas.onSelect = { [weak self] index in
-            self?.syncSelection(index)
+            self?.syncSelection(index, animated: true)
             onSelect(index)
         }
         canvas.translatesAutoresizingMaskIntoConstraints = false
@@ -2925,19 +2961,13 @@ final class GLMDailyUsageSectionView: NSView {
 
     required init?(coder: NSCoder) { fatalError() }
 
-    private func syncSelection(_ index: Int) {
-        // 由 canvas 在选中变化时调用（含键盘/悬停）；直接改本块标签，不重建面板、不发请求
+    private func syncSelection(_ index: Int, animated: Bool = false) {
         let buckets = canvas.dayBuckets
         guard buckets.indices.contains(index) else { return }
         let bucket = buckets[index]
         dateLabel.stringValue = Self.dayText(for: bucket.day)
-        if let tokens = bucket.tokens {
-            valueLabel.stringValue = "\(Fmt.tokens(tokens)) Token"
-            valueLabel.textColor = .labelColor
-        } else {
-            valueLabel.stringValue = "数据不足"
-            valueLabel.textColor = .secondaryLabelColor
-        }
+        valueLabel.textColor = bucket.tokens == nil ? .secondaryLabelColor : .labelColor
+        valueLabel.setTokens(bucket.tokens, animated: animated)
     }
 
     private func comparisonPairs(for buckets: [GLMDayBucket]?) -> [(label: String, outcome: GLMUsageComparison.Outcome)] {
@@ -4860,7 +4890,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             // 额度周期回顾：默认紧跟每日用量、位于 MCP 之前；与其他内容卡一样支持独立显隐和排序。
             let historyCard = GLMPanelCard()
             historyCard.content.spacing = 3
-            let historyHeader = section("额度周期回顾", icon: "chart.bar", expanded: historyExpanded, action: #selector(toggleHistory))
+            let historyHeader = section("额度周期回顾", icon: GLMPanelVisuals.historySymbol, expanded: historyExpanded, action: #selector(toggleHistory))
             addContent(historyHeader, to: historyCard)
             var historyCanvas: GLMQuotaHistoryCanvas?
             if historyExpanded {
@@ -5269,8 +5299,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         let records = snapshot.state.closed + (snapshot.state.current.map { [$0] } ?? [])
         guard records.count >= 13 else { fail("13-cycle fixture unavailable") }
         func hasSeparateUsageRow(_ view: NSView) -> Bool {
-            if let label = view as? NSTextField, label.stringValue.hasPrefix("已用 ") { return true }
+            if let label = view as? NSTextField,
+               label.stringValue.hasPrefix("已用 "), label.stringValue.contains("%") { return true }
             return view.subviews.contains(where: hasSeparateUsageRow)
+        }
+        // The legend names the two portions of a single track; only a numeric
+        // percentage row duplicates the values already shown beneath each date.
+        guard !hasSeparateUsageRow(NSTextField(labelWithString: "已用 / 距上限")),
+              hasSeparateUsageRow(NSTextField(labelWithString: "已用 68% · 最后观测剩余 3,200 / 10,000 积分")) else {
+            fail("usage-row classification must distinguish legend from duplicate values")
         }
         guard !hasSeparateUsageRow(panelController.view) else { fail("percentage must be under each date, not in a separate detail row") }
         initial.scrollToVisible(initial.bounds); panelController.view.layoutSubtreeIfNeeded(); window.acceptsMouseMovedEvents = true
@@ -5698,11 +5735,58 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         }
         let buckets = canvas.dayBuckets
         guard buckets.count == 30 else { fail("bucket count \(buckets.count)") }
+        // Exercise actual AppKit layout, not only the pure width predicate.
+        // This host is outside the visible window so it cannot disturb the UI.
+        let probeHost = NSView(frame: NSRect(x: -1000, y: 0, width: 220, height: 100))
+        window.contentView?.addSubview(probeHost)
+        let probeStrip = GLMComparisonStrip(pairs: [("日环比", .added("新增 999.99B")), ("7日环比", .insufficient)])
+        probeHost.addSubview(probeStrip)
+        NSLayoutConstraint.activate([
+            probeStrip.leadingAnchor.constraint(equalTo: probeHost.leadingAnchor),
+            probeStrip.trailingAnchor.constraint(equalTo: probeHost.trailingAnchor),
+            probeStrip.topAnchor.constraint(equalTo: probeHost.topAnchor)
+        ])
+        func chips(_ view: NSView) -> [GLMDeltaChip] {
+            (view as? GLMDeltaChip).map { [$0] } ?? view.subviews.flatMap { chips($0) }
+        }
+        probeHost.layoutSubtreeIfNeeded()
+        probeStrip.needsLayout = true; probeStrip.layoutSubtreeIfNeeded()
+        window.contentView?.layoutSubtreeIfNeeded()
+        guard abs(probeStrip.frame.height - 44) < 0.5 else {
+            fail("narrow long chip must use two rows: frame=\(probeStrip.frame), fitting=\(probeStrip.fittingSize), widths=\(chips(probeStrip).map { $0.intrinsicContentSize.width })")
+        }
+        let probeChips = chips(probeStrip)
+        guard probeChips.count == 2,
+              probeChips.allSatisfy({ $0.valueLabel.frame.width + 0.5 >= $0.valueLabel.intrinsicContentSize.width }) else {
+            fail("narrow long chip clipped its value")
+        }
+        probeHost.setFrameSize(NSSize(width: 280, height: 100))
+        probeHost.layoutSubtreeIfNeeded()
+        probeStrip.needsLayout = true; probeStrip.layoutSubtreeIfNeeded()
+        window.contentView?.layoutSubtreeIfNeeded()
+        guard abs(probeStrip.frame.height - 30) < 0.5 else { fail("wide chip must return to one row") }
+        let detachedLabel = GLMAnimatedTokenLabel { "\(Int($0)) Token" }
+        probeHost.addSubview(detachedLabel)
+        detachedLabel.setTokens(100, animated: false)
+        detachedLabel.setTokens(200, animated: true)
+        guard detachedLabel.accessibilityValue() == "200 Token" else { fail("animation AX target must be immediate") }
+        if !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion,
+           !detachedLabel.isAnimating { fail("attached label did not animate") }
+        detachedLabel.removeFromSuperview()
+        guard !detachedLabel.isAnimating, detachedLabel.stringValue == "200 Token" else {
+            fail("detached label must stop timer and settle")
+        }
+        probeHost.removeFromSuperview()
+        print("GLM_DAILY_TEST chip-two-row-layout-and-animation-detach: PASS")
         window.acceptsMouseMovedEvents = true
         canvas.scrollToVisible(canvas.bounds)
         panelController.view.layoutSubtreeIfNeeded()
         func sendMouse(_ type: NSEvent.EventType, atViewPoint point: NSPoint) {
             let location = canvas.convert(point, to: nil)
+            if type == .leftMouseDown, let content = window.contentView {
+                let hit = content.hitTest(content.convert(location, from: nil))
+                print("GLM_DAILY_TEST click-target: key=\(window.isKeyWindow) canvas=\(hit === canvas) location=\(location) visible=\(canvas.visibleRect)")
+            }
             guard let event = NSEvent.mouseEvent(with: type, location: location, modifierFlags: [],
                 timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
                 context: nil, eventNumber: 0, clickCount: type == .leftMouseDown ? 1 : 0, pressure: 1) else {
@@ -5732,7 +5816,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             guard dateLabel.stringValue == expectedDate else {
                 fail("\(step): date \(dateLabel.stringValue) != \(expectedDate)")
             }
-            guard valueLabel.stringValue == expectedValue else {
+            guard let animatedLabel = valueLabel as? GLMAnimatedTokenLabel,
+                  animatedLabel.accessibilityValue() as? String == expectedValue else { fail("\(step): AX target") }
+            if bucket.tokens == nil && valueLabel.stringValue != expectedValue { fail("\(step): missing must be immediate") }
+            let deadline = ProcessInfo.processInfo.systemUptime + 0.8
+            while (valueLabel.stringValue != expectedValue || animatedLabel.isAnimating) && ProcessInfo.processInfo.systemUptime < deadline {
+                RunLoop.current.run(until: Date().addingTimeInterval(0.01))
+            }
+            guard valueLabel.stringValue == expectedValue && !animatedLabel.isAnimating else {
                 fail("\(step): value \(valueLabel.stringValue) != \(expectedValue)")
             }
             print("GLM_DAILY_TEST \(step): \(expectedDate) \(expectedValue)")
@@ -5757,14 +5848,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         }
         steps.append {
             hover(5)
+            if !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion,
+               let label = valueLabel as? GLMAnimatedTokenLabel, buckets[5].tokens != nil,
+               buckets[5].tokens != buckets.last?.tokens, !label.isAnimating { fail("hover did not animate") }
             print("GLM_DAILY_DEBUG selected=\(canvas.selectedIndex) firstResponder=\(String(describing: window.firstResponder)) canvasInWindow=\(canvas.convert(canvas.bounds, to: nil)) acceptsMoved=\(window.acceptsMouseMovedEvents) tracking=\(canvas.trackingAreas.count)")
             verify("hover-day", index: 5)
         }
         steps.append { hover(10); verify("hover-zero-day", index: 10) }            // 零值日可命中
         steps.append { hover(17); verify("hover-missing-day", index: 17) }         // 缺失日=数据不足（非 0）
         steps.append { hover(17, edge: true); verify("hover-column-edge", index: 17) }  // 整天宽命中
-        steps.append { hover(20); verify("hover-move", index: 20) }
-        steps.append {
+        steps.append { hover(5); hover(20); verify("hover-retarget", index: 20)
+            RunLoop.current.run(until: Date().addingTimeInterval(0.4))
+            verify("hover-retarget-stable", index: 20)
+            // Verify exit in the same main-loop turn as the known selection;
+            // a later test step could receive a genuine hardware hover first.
             // NSEvent.mouseEventWithType 只接受 MouseMask/MouseMoved；离开事件须用
             // enterExitEvent 合成（与真实 tracking-area 离开事件同类型）
             let location = canvas.convert(NSPoint(x: -50, y: -50), to: nil)
@@ -5775,8 +5872,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             }
             NSApp.sendEvent(exitEvent)
             // 离开图表保留最后选中值
-            guard dateLabel.stringValue == GLMDailyUsageSectionView.dayText(for: buckets[20].day) else {
-                fail("mouse-exited: selection jumped")
+            guard canvas.selectedIndex == 20,
+                  dateLabel.stringValue == GLMDailyUsageSectionView.dayText(for: buckets[20].day) else {
+                fail("mouse-exited: selection jumped to index \(canvas.selectedIndex), date \(dateLabel.stringValue)")
             }
             print("GLM_DAILY_TEST mouse-exited-keeps-selection: PASS"); fflush(stdout)
         }
@@ -5820,6 +5918,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             guard index < steps.count else { return }
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) { [weak self] in
                 guard let self = self, self.popover.isShown else { fail("popover closed mid-test") }
+                guard window.isKeyWindow else { fail("key window lost before step \(index); native event delivery unverified") }
                 steps[index]()
                 runStep(index + 1)
             }
