@@ -1,7 +1,7 @@
 import Foundation
 
 enum GLMPanelCardID: String, CaseIterable, Codable {
-    case quota, peak, resetCards, usage, daily, cycle, history, mcp
+    case quota, peak, resetCards, usage, daily, cycle, history, mcp, speed, cache
 
     var title: String {
         switch self {
@@ -13,6 +13,8 @@ enum GLMPanelCardID: String, CaseIterable, Codable {
         case .cycle: return "本周期额度分配"
         case .history: return "额度周期回顾"
         case .mcp: return "MCP 工具"
+        case .speed: return "模型速度"
+        case .cache: return "缓存命中"
         }
     }
 }
