@@ -207,7 +207,7 @@ enum CredStore {
     static func resolvePlanCredential(envValue: String? = nil, record: [String: String], secret: String? = nil, systemKey: Data? = nil) -> (key: String?, error: String) {
         if let value = envValue, !value.trimmingCharacters(in: .whitespaces).isEmpty { return (value, "") }
         // 纯 OAuth 登录时使用 access_token 作为监控接口的 Bearer 凭证。
-        let selected = preferredApiKey(record: record) ?? record["oauth:bigmodel:access_token"] ?? ""
+        let selected = preferredApiKey(record: record) ?? zcodeOAuthAccessToken(record: record)
         if selected.hasPrefix("enc:v2:env:") { return (nil, newCredentialMessage) }
         if let key = decrypt(selected, secret: secret, systemKey: systemKey), !key.isEmpty { return (key, "") }
         if selected.hasPrefix("enc:v2:") {
@@ -241,7 +241,7 @@ enum CredStore {
 
     static func resolveResetCredential(record: [String: String], secret: String? = nil, systemKey: Data? = nil) -> (tokens: (jwt: String, maas: String)?, error: String) {
         let jwtValue = record["zcodejwttoken"] ?? ""
-        let maasValue = record["oauth:bigmodel:access_token"] ?? ""
+        let maasValue = zcodeOAuthAccessToken(record: record)
         if jwtValue.hasPrefix("enc:v2:env:") || maasValue.hasPrefix("enc:v2:env:") { return (nil, newCredentialMessage) }
         guard let jwt = decrypt(jwtValue, secret: secret, systemKey: systemKey)?.trimmingCharacters(in: .whitespacesAndNewlines),
               !jwt.isEmpty,
@@ -288,11 +288,21 @@ enum CredStore {
         return zcodeAccountEmail(record: obj)
     }
 
+    /// ZCode 2026-11-24 起登录体系由 bigmodel 迁移为 zai_cn（键族 oauth:zai_cn:*），
+    /// 新格式文件里 oauth:bigmodel:* 整体缺席。取值一律「旧键优先、新键回退」，旧文件继续兼容；
+    /// 不读 oauth:active_provider（其值同为密文，解析它徒增一个失败面）。
+    static func zcodeOAuthAccessToken(record: [String: String]) -> String {
+        return record["oauth:bigmodel:access_token"] ?? record["oauth:zai_cn:access_token"] ?? ""
+    }
+    static func zcodeOAuthUserInfo(record: [String: String]) -> String {
+        return record["oauth:bigmodel:user_info"] ?? record["oauth:zai_cn:user_info"] ?? ""
+    }
+
     /// 解密 ZCode OAuth 记录的 access_token 与 user_info（同一 enc 格式）。
     /// user_info 无 enc 前缀时按明文处理；字段缺失返回 nil，不做任何同源判断。
     static func decryptZCodeOAuthRecord(_ record: [String: String], secret: String? = nil, systemKey: Data? = nil) -> (token: String?, userInfoJSON: String?) {
-        let token = decrypt(record["oauth:bigmodel:access_token"] ?? "", secret: secret, systemKey: systemKey)
-        let rawUserInfo = record["oauth:bigmodel:user_info"] ?? ""
+        let token = decrypt(zcodeOAuthAccessToken(record: record), secret: secret, systemKey: systemKey)
+        let rawUserInfo = zcodeOAuthUserInfo(record: record)
         let userInfoJSON = rawUserInfo.isEmpty ? nil : (rawUserInfo.hasPrefix("enc:") ? decrypt(rawUserInfo, secret: secret, systemKey: systemKey) : rawUserInfo)
         return (token, userInfoJSON)
     }
@@ -9610,6 +9620,20 @@ enum GLMOfflineRegression {
             try expect(CredStore.oauthHistoryIdentity(record: candidateRecord, secret: fixtureSecret) == nil, "存在 api-key 候选时身份不可证")
             let identityTyped = CredStore.resolvePlanCredentialTyped(record: identityRecord, secret: fixtureSecret)
             try expect(identityTyped.mode == .oauth && identityTyped.oauthHistoryIdentity == "fixture-acct-1", "Typed credential 携带 OAuth 身份")
+
+            // zai_cn 键族（2026-11-24 ZCode 登录体系迁移）：旧 bigmodel 键缺席时回退 zai_cn，旧文件不回归
+            let zaiTokenRecord = ["oauth:zai_cn:access_token": fixtureV1, "oauth:zai_cn:user_info": fixtureInfo]
+            try expect(CredStore.resolvePlanCredential(record: zaiTokenRecord, secret: fixtureSecret).key == "fixture-token", "zai_cn access_token 充当监控 Bearer 凭证")
+            try expect(CredStore.zcodeAccountEmail(record: zaiTokenRecord, secret: fixtureSecret) == "user@example.com", "zai_cn user_info 邮箱可读")
+            let zaiIdentityRecord = ["oauth:zai_cn:access_token": fixtureV1, "oauth:zai_cn:user_info": identityInfo]
+            try expect(CredStore.oauthHistoryIdentity(record: zaiIdentityRecord, secret: fixtureSecret) == "fixture-acct-1", "zai_cn 身份可证")
+            let zaiReset = CredStore.resolveResetCredential(record: ["zcodejwttoken": fixtureV1, "oauth:zai_cn:access_token": fixtureV1], secret: fixtureSecret)
+            try expect(zaiReset.tokens?.jwt == "fixture-token" && zaiReset.tokens?.maas == "fixture-token", "重置卡凭证走 zai_cn 回退")
+            // 旧键优先：两族并存时 bigmodel 胜出（zai_cn 候选即使损坏也不干扰）
+            let bothRecord = ["oauth:bigmodel:access_token": fixtureV1,
+                              "oauth:zai_cn:access_token": "enc:v2:os:deadbeefdeadbeefdeadbeef:notbase64!"]
+            try expect(CredStore.resolvePlanCredential(record: bothRecord, secret: fixtureSecret).key == "fixture-token", "并存时旧键优先")
+            try expect(CredStore.resolvePlanCredential(record: [:], secret: fixtureSecret).error == CredStore.missingPlanMessage, "两族全缺报「未找到或无法读取」")
             try expect(identityTyped.context?.partition == GLMQuotaHistoryContext.oauth(userInfoId: "fixture-acct-1").partition, "context 走 oauth 分区工厂")
             try expect(GLMQuotaHistoryContext.oauth(userInfoId: "fixture-acct-1").partition != GLMQuotaHistoryContext.apiKey("fixture-acct-1").partition, "oauth 与 apiKey material 域隔离")
             try expect(GLMQuotaHistoryContext.oauth(userInfoId: "fixture-acct-1") == GLMQuotaHistoryContext.oauth(userInfoId: "fixture-acct-1"), "同 id 分区稳定（token 轮换不碎裂）")
