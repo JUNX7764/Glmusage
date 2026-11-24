@@ -298,6 +298,26 @@ enum CredStore {
         return record["oauth:bigmodel:user_info"] ?? record["oauth:zai_cn:user_info"] ?? ""
     }
 
+    // MARK: 监控接口 host 选择（zai_cn OAuth 迁移配套）
+    //
+    // ZCode 2026-11-24 迁移 zai_cn OAuth 后，新 token 对 open.bigmodel.cn 全线 401（实测）。
+    // 官方 glm-plan-usage 插件口径（zai-org/zai-coding-plugins query-usage.mjs）：
+    // 两平台 monitor 路径完全相同、仅 host 不同（open.bigmodel.cn ↔ api.z.ai），
+    // 且 ZAI 平台 Authorization 用裸 token（无 Bearer 前缀）。
+    static let bigmodelMonitorHost = "https://open.bigmodel.cn"
+    static let zaiMonitorHost = "https://api.z.ai"
+
+    /// 纯函数（self-test 直测）：按凭据键族判监控 host。并存时旧键优先（与取凭证同序）。
+    static func monitorHost(record: [String: String]) -> String {
+        record["oauth:bigmodel:access_token"] == nil && record["oauth:zai_cn:access_token"] != nil
+            ? zaiMonitorHost : bigmodelMonitorHost
+    }
+
+    /// 生产用：读真实凭据库判 host（本地文件读取，无钥匙串、无网络）
+    static func monitorHost() -> String {
+        monitorHost(record: credentialRecord() ?? [:])
+    }
+
     /// 解密 ZCode OAuth 记录的 access_token 与 user_info（同一 enc 格式）。
     /// user_info 无 enc 前缀时按明文处理；字段缺失返回 nil，不做任何同源判断。
     static func decryptZCodeOAuthRecord(_ record: [String: String], secret: String? = nil, systemKey: Data? = nil) -> (token: String?, userInfoJSON: String?) {
@@ -1462,13 +1482,16 @@ enum Fetcher {
     /// 通用 GET（code==200 判成功），回调 data 字段原始 JSON（dict / array 均可）
     private static func fetchRaw(apiKey: String, path: String, from: Date? = nil, to: Date? = nil, rawKey: Bool = false,
                                  extraQuery: [URLQueryItem] = [], completion: @escaping (Any?, String?) -> Void) {
+        // host 按凭据键族选（zai_cn OAuth → api.z.ai）；zai 平台认证用裸 token（官方插件口径）
+        let host = CredStore.monitorHost()
+        let useRawKey = rawKey || host == CredStore.zaiMonitorHost
         let req: URLRequest?
         if let from = from, let to = to {
-            var comp = URLComponents(string: base + path)
+            var comp = URLComponents(string: host + path)
             comp?.queryItems = winParams(from: from, to: to) + extraQuery
-            req = comp?.url.map { authRequest($0.absoluteString, apiKey: apiKey, rawKey: rawKey)! }
+            req = comp?.url.map { authRequest($0.absoluteString, apiKey: apiKey, rawKey: useRawKey)! }
         } else {
-            req = authRequest(base + path, apiKey: apiKey, rawKey: rawKey)
+            req = authRequest(host + path, apiKey: apiKey, rawKey: useRawKey)
         }
         guard let req = req else { completion(nil, "bad url"); return }
         URLSession.shared.dataTask(with: req) { data, resp, err in
@@ -9634,6 +9657,11 @@ enum GLMOfflineRegression {
                               "oauth:zai_cn:access_token": "enc:v2:os:deadbeefdeadbeefdeadbeef:notbase64!"]
             try expect(CredStore.resolvePlanCredential(record: bothRecord, secret: fixtureSecret).key == "fixture-token", "并存时旧键优先")
             try expect(CredStore.resolvePlanCredential(record: [:], secret: fixtureSecret).error == CredStore.missingPlanMessage, "两族全缺报「未找到或无法读取」")
+            // 监控 host 按键族选择：zai_cn → api.z.ai，bigmodel/裸 key → open.bigmodel.cn（官方插件同款口径）
+            try expect(CredStore.monitorHost(record: zaiTokenRecord) == CredStore.zaiMonitorHost, "zai_cn 键族走 api.z.ai")
+            try expect(CredStore.monitorHost(record: identityRecord) == CredStore.bigmodelMonitorHost, "bigmodel 键族走 open.bigmodel.cn")
+            try expect(CredStore.monitorHost(record: [:]) == CredStore.bigmodelMonitorHost, "无 OAuth 记录默认 bigmodel")
+            try expect(CredStore.monitorHost(record: bothRecord) == CredStore.bigmodelMonitorHost, "并存时旧键优先选 host")
             try expect(identityTyped.context?.partition == GLMQuotaHistoryContext.oauth(userInfoId: "fixture-acct-1").partition, "context 走 oauth 分区工厂")
             try expect(GLMQuotaHistoryContext.oauth(userInfoId: "fixture-acct-1").partition != GLMQuotaHistoryContext.apiKey("fixture-acct-1").partition, "oauth 与 apiKey material 域隔离")
             try expect(GLMQuotaHistoryContext.oauth(userInfoId: "fixture-acct-1") == GLMQuotaHistoryContext.oauth(userInfoId: "fixture-acct-1"), "同 id 分区稳定（token 轮换不碎裂）")
