@@ -222,15 +222,30 @@ enum CredStore {
 
     static func resolvePlanCredential(envValue: String? = nil, record: [String: String], secret: String? = nil, systemKey: Data? = nil) -> (key: String?, error: String) {
         if let value = envValue, !value.trimmingCharacters(in: .whitespaces).isEmpty { return (value, "") }
-        // 纯 OAuth 登录时使用 access_token 作为监控接口的 Bearer 凭证。
-        let selected = preferredApiKey(record: record) ?? zcodeOAuthAccessToken(record: record)
-        if selected.hasPrefix("enc:v2:env:") { return (nil, newCredentialMessage) }
-        if let key = decrypt(selected, secret: secret, systemKey: systemKey), !key.isEmpty { return (key, "") }
-        if selected.hasPrefix("enc:v2:") {
-            // 首选候选不可静默降级到其他账号的凭据：区分「待授权」（可恢复）与「格式再升级」（不可恢复）
-            return (nil, v2FailureMessage(systemKey: systemKey))
+        // 候选链：api-key 类条目 → 旧 bigmodel OAuth 键 → linked_bigmodel 内嵌 token
+        // （2026-11 zai_cn 统一登录后中国版凭证，已解密直接可用）→ zai_cn OAuth 键（z.ai 平台）
+        var selected = ""
+        var selectedPlain = false
+        if let api = preferredApiKey(record: record) {
+            selected = api
+        } else if let legacy = record["oauth:bigmodel:access_token"], !legacy.isEmpty {
+            selected = legacy
+        } else if let linked = linkedBigModelAccessToken(record: record, secret: secret, systemKey: systemKey) {
+            selected = linked
+            selectedPlain = true
+        } else {
+            selected = zcodeOAuthAccessToken(record: record)
         }
-        return (nil, missingPlanMessage)
+        if selected.hasPrefix("enc:v2:env:") { return (nil, newCredentialMessage) }
+        let key = selectedPlain ? selected : decrypt(selected, secret: secret, systemKey: systemKey)
+        guard let key, !key.isEmpty else {
+            if selected.hasPrefix("enc:v2:") {
+                // 首选候选不可静默降级到其他账号的凭据：区分「待授权」（可恢复）与「格式再升级」（不可恢复）
+                return (nil, v2FailureMessage(systemKey: systemKey))
+            }
+            return (nil, missingPlanMessage)
+        }
+        return (key, "")
     }
 
     static func preferredApiKey(record obj: [String: String]) -> String? {
@@ -314,6 +329,19 @@ enum CredStore {
         return record["oauth:bigmodel:user_info"] ?? record["oauth:zai_cn:user_info"] ?? ""
     }
 
+    /// oauth:linked_bigmodel：ZCode 2026-11 统一登录后，中国版（bigmodel）账号以「关联账号」挂靠，
+    /// 值为加密 JSON {userId, customerId, accessToken}（ZCode OAuthCredentialRepo.tokenSetFromSnapshot
+    /// 同款口径：bigmodel 家族的 accessToken 即取此处）。accessToken 为明文 token，可直接作
+    /// open.bigmodel.cn 系接口的 Bearer 凭证；解不开/字段缺失返回 nil。
+    static func linkedBigModelAccessToken(record: [String: String], secret: String? = nil, systemKey: Data? = nil) -> String? {
+        guard let enc = record["oauth:linked_bigmodel"], !enc.isEmpty else { return nil }
+        let raw = enc.hasPrefix("enc:") ? decrypt(enc, secret: secret, systemKey: systemKey) : enc
+        guard let raw, let data = raw.data(using: .utf8),
+              let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+              let token = obj["accessToken"] as? String, !token.isEmpty else { return nil }
+        return token
+    }
+
     // MARK: 监控接口 host 选择（zai_cn OAuth 迁移配套）
     //
     // ZCode 2026-11-24 迁移 zai_cn OAuth 后，新 token 对 open.bigmodel.cn 全线 401（实测）。
@@ -326,10 +354,12 @@ enum CredStore {
     /// api.z.ai 实测对该 OAuth token 仍 401（2026-11-24），zcode.z.ai 已验证接受同族 token（重置卡）
     static let zaiMonitorHost = "https://zcode.z.ai"
 
-    /// 纯函数（self-test 直测）：按凭据键族判监控 host。并存时旧键优先（与取凭证同序）。
+    /// 纯函数（self-test 直测）：按凭据键族判监控 host。linked_bigmodel（中国版挂靠凭证）
+    /// 与旧 bigmodel 键都属 bigmodel 平台；仅剩 zai_cn 键才是 z.ai 平台。
     static func monitorHost(record: [String: String]) -> String {
-        record["oauth:bigmodel:access_token"] == nil && record["oauth:zai_cn:access_token"] != nil
-            ? zaiMonitorHost : bigmodelMonitorHost
+        let hasZai = record["oauth:zai_cn:access_token"] != nil || record["oauth:zai:access_token"] != nil
+        let hasBigmodel = record["oauth:bigmodel:access_token"] != nil || record["oauth:linked_bigmodel"] != nil
+        return hasBigmodel || !hasZai ? bigmodelMonitorHost : zaiMonitorHost
     }
 
     /// 生产用：读真实凭据库判 host（本地文件读取，无钥匙串、无网络）
@@ -9681,6 +9711,18 @@ enum GLMOfflineRegression {
             try expect(CredStore.monitorHost(record: identityRecord) == CredStore.bigmodelMonitorHost, "bigmodel 键族走 open.bigmodel.cn")
             try expect(CredStore.monitorHost(record: [:]) == CredStore.bigmodelMonitorHost, "无 OAuth 记录默认 bigmodel")
             try expect(CredStore.monitorHost(record: bothRecord) == CredStore.bigmodelMonitorHost, "并存时旧键优先选 host")
+            // linked_bigmodel（zai_cn 统一登录后中国版挂靠凭证）：加密 JSON 内嵌 accessToken，走 bigmodel host
+            let linkedJSON = #"{"userId":"fixture-acct-1","customerId":"cust-1","accessToken":"fixture-token"}"#
+            let linkedBox = try AES.GCM.seal(Data(linkedJSON.utf8), using: fixtureKey)
+            let linkedEnc = "enc:v1:" + b64url(Data(linkedBox.nonce)) + "." + b64url(linkedBox.tag) + "." + b64url(linkedBox.ciphertext)
+            let linkedRecord = ["oauth:zai_cn:access_token": fixtureV1, "oauth:linked_bigmodel": linkedEnc]
+            try expect(CredStore.resolvePlanCredential(record: linkedRecord, secret: fixtureSecret).key == "fixture-token", "linked_bigmodel 内嵌 token 充当监控凭证")
+            try expect(CredStore.monitorHost(record: linkedRecord) == CredStore.bigmodelMonitorHost, "linked_bigmodel 走 bigmodel host")
+            try expect(CredStore.resolvePlanCredential(record: ["oauth:linked_bigmodel": linkedEnc], secret: "wrong").error == CredStore.missingPlanMessage, "linked 解密失败降级报缺失")
+            let linkedNoToken = #"{"userId":"u","customerId":"c"}"#
+            let linkedNoTokenBox = try AES.GCM.seal(Data(linkedNoToken.utf8), using: fixtureKey)
+            let linkedNoTokenEnc = "enc:v1:" + b64url(Data(linkedNoTokenBox.nonce)) + "." + b64url(linkedNoTokenBox.tag) + "." + b64url(linkedNoTokenBox.ciphertext)
+            try expect(CredStore.resolvePlanCredential(record: ["oauth:linked_bigmodel": linkedNoTokenEnc], secret: fixtureSecret).error == CredStore.missingPlanMessage, "linked 无 accessToken 视为缺失")
             try expect(identityTyped.context?.partition == GLMQuotaHistoryContext.oauth(userInfoId: "fixture-acct-1").partition, "context 走 oauth 分区工厂")
             try expect(GLMQuotaHistoryContext.oauth(userInfoId: "fixture-acct-1").partition != GLMQuotaHistoryContext.apiKey("fixture-acct-1").partition, "oauth 与 apiKey material 域隔离")
             try expect(GLMQuotaHistoryContext.oauth(userInfoId: "fixture-acct-1") == GLMQuotaHistoryContext.oauth(userInfoId: "fixture-acct-1"), "同 id 分区稳定（token 轮换不碎裂）")
