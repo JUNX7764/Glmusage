@@ -28,8 +28,9 @@ enum GLMPlanKeychain {
         [kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: service,
          kSecAttrAccount as String: account]
     }
-    static func read(interactive: Bool = false) -> ReadResult {
+    static func read(account: String = "api-key", interactive: Bool = false) -> ReadResult {
         var q = query()
+        q[kSecAttrAccount as String] = account
         q[kSecReturnData as String] = true
         q[kSecMatchLimit as String] = kSecMatchLimitOne
         if !interactive {
@@ -49,14 +50,14 @@ enum GLMPlanKeychain {
     }
     // Called only after the user submits a verified key. Existing items are updated in place;
     // an access denial never deletes the old item.
-    static func save(_ key: String) -> Bool {
+    static func save(_ key: String, account: String = "api-key") -> Bool {
         let q = query()
-        let data = Data(key.utf8)
-        let status = SecItemUpdate(q as CFDictionary, [kSecValueData as String: data] as CFDictionary)
+        var item = q
+        item[kSecAttrAccount as String] = account
+        item[kSecValueData as String] = Data(key.utf8)
+        let status = SecItemUpdate(item as CFDictionary, [kSecValueData as String: Data(key.utf8)] as CFDictionary)
         if status == errSecSuccess { return true }
         guard status == errSecItemNotFound else { return false }
-        var item = q
-        item[kSecValueData as String] = data
         return SecItemAdd(item as CFDictionary, nil) == errSecSuccess
     }
 
@@ -71,6 +72,11 @@ enum GLMPlanKeychain {
 // 同一红线：background reads must never prompt），交互式读取只在用户显式解锁时发生。
 enum ZCodeSystemKey {
     static let service = "ZCode Credential Encryption"
+    /// 解密密钥的自有镜像条目（本应用钥匙串）。ZCode 每次重写凭据会重置其条目 ACL，
+    /// 且重构建部署会令既有授权失效（2026-11-24 实测：每换一个二进制就回到「待授权」）；
+    /// 自有条目由本应用创建、跨重构建可读（API Key 同机制），交互授权成功一次即写入，
+    /// 此后所有重启/升级免弹窗。密钥仅存登录钥匙串，与凭据文件同一保护域，不落日志/status.json。
+    static let mirrorAccount = "zcode-system-key"
     private static let lock = NSLock()
     private static var cached: Data?
 
@@ -106,6 +112,8 @@ enum ZCodeSystemKey {
         guard SecItemCopyMatching(q as CFDictionary, &result) == errSecSuccess,
               let raw = result as? Data,
               let text = String(data: raw, encoding: .utf8), !text.isEmpty else { return nil }
+        // 成功读取即镜像到自有条目（幂等更新），下次非交互读失败时由 shared() 回退使用
+        GLMPlanKeychain.save(text, account: mirrorAccount)
         return CredStore.base64urlDecode(text)
     }
 
@@ -114,9 +122,17 @@ enum ZCodeSystemKey {
     static func shared() -> Data? {
         lock.lock(); let hit = cached; lock.unlock()
         if let hit { return hit }
-        guard let fresh = valueData(interactive: false) else { return nil }
-        cache(fresh)
-        return fresh
+        if let fresh = valueData(interactive: false) {
+            cache(fresh)
+            return fresh
+        }
+        // ZCode 条目非交互读被拒（ACL 被重写/二进制换签）：回退自有镜像条目
+        if case .key(let text) = GLMPlanKeychain.read(account: mirrorAccount),
+           let decoded = CredStore.base64urlDecode(text), !decoded.isEmpty {
+            cache(decoded)
+            return decoded
+        }
+        return nil
     }
 }
 
@@ -7770,7 +7786,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             DispatchQueue.main.async {
                 guard let self = self else { return }
                 self.connectingPlan = false
-                switch GLMPlanConnection.commit(result, key: key, save: GLMPlanKeychain.save) {
+                switch GLMPlanConnection.commit(result, key: key, save: { GLMPlanKeychain.save($0) }) {
                 case .invalid:
                     self.setUpdateMessage("验证失败，请检查套餐 API Key 和网络后重试", dismissAfter: 8); return
                 case .saveFailed:
