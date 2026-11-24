@@ -305,7 +305,10 @@ enum CredStore {
     // 两平台 monitor 路径完全相同、仅 host 不同（open.bigmodel.cn ↔ api.z.ai），
     // 且 ZAI 平台 Authorization 用裸 token（无 Bearer 前缀）。
     static let bigmodelMonitorHost = "https://open.bigmodel.cn"
-    static let zaiMonitorHost = "https://api.z.ai"
+    /// zai_cn 键族走 ZCode 自有域：官方插件按 ANTHROPIC_BASE_URL 的 host 推 monitor 路径，
+    /// ZCode 桌面端的会话 base 是 zcode.z.ai/api/v1/zcode-plan/anthropic → monitor 同 host；
+    /// api.z.ai 实测对该 OAuth token 仍 401（2026-11-24），zcode.z.ai 已验证接受同族 token（重置卡）
+    static let zaiMonitorHost = "https://zcode.z.ai"
 
     /// 纯函数（self-test 直测）：按凭据键族判监控 host。并存时旧键优先（与取凭证同序）。
     static func monitorHost(record: [String: String]) -> String {
