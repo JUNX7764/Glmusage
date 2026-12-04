@@ -19,6 +19,21 @@ import LocalAuthentication
 //   "enc:v2:env:" 走 ZCode 进程环境派生密钥，本应用无法获取，保持不支持。
 // 本应用只读取、绝不写入该文件；key 仅存在于内存，不写日志或诊断状态。
 
+// 进程级钥匙串交互开关锁：SecKeychainGetUserInteractionAllowed / SecKeychainSetUserInteractionAllowed
+// 属于进程全局状态，后台 non-interactive 轮询与主线程交互式解锁并发时必须串行保护临界区。
+enum GLMKeychainLock {
+    private static let lock = NSLock()
+    static func withUserInteractionAllowed<T>(interactive: Bool, _ body: () -> T) -> T {
+        lock.lock()
+        defer { lock.unlock() }
+        var wasAllowed: DarwinBoolean = true
+        let restoreInteraction = !interactive && SecKeychainGetUserInteractionAllowed(&wasAllowed) == errSecSuccess
+        if restoreInteraction { SecKeychainSetUserInteractionAllowed(false) }
+        defer { if restoreInteraction { SecKeychainSetUserInteractionAllowed(wasAllowed.boolValue) } }
+        return body()
+    }
+}
+
 // Only this app's dedicated item is accessed; background reads must never prompt.
 enum GLMPlanKeychain {
     static let service = "com.local.glm-usage.coding-plan"
@@ -37,33 +52,35 @@ enum GLMPlanKeychain {
             let context = LAContext(); context.interactionNotAllowed = true
             q[kSecUseAuthenticationContext as String] = context
         }
-        var wasAllowed: DarwinBoolean = true
-        let restoreInteraction = !interactive && SecKeychainGetUserInteractionAllowed(&wasAllowed) == errSecSuccess
-        if restoreInteraction { SecKeychainSetUserInteractionAllowed(false) }
-        defer { if restoreInteraction { SecKeychainSetUserInteractionAllowed(wasAllowed.boolValue) } }
-        var result: CFTypeRef?
-        let status = SecItemCopyMatching(q as CFDictionary, &result)
-        if status == errSecItemNotFound { return .missing }
-        guard status == errSecSuccess, let data = result as? Data,
-              let value = String(data: data, encoding: .utf8), !value.isEmpty else { return .unavailable }
-        return .key(value)
+        return GLMKeychainLock.withUserInteractionAllowed(interactive: interactive) {
+            var result: CFTypeRef?
+            let status = SecItemCopyMatching(q as CFDictionary, &result)
+            if status == errSecItemNotFound { return .missing }
+            guard status == errSecSuccess, let data = result as? Data,
+                  let value = String(data: data, encoding: .utf8), !value.isEmpty else { return .unavailable }
+            return .key(value)
+        }
     }
     // Called only after the user submits a verified key. Existing items are updated in place;
     // an access denial never deletes the old item.
     static func save(_ key: String, account: String = "api-key") -> Bool {
-        let q = query()
-        var item = q
-        item[kSecAttrAccount as String] = account
-        item[kSecValueData as String] = Data(key.utf8)
-        let status = SecItemUpdate(item as CFDictionary, [kSecValueData as String: Data(key.utf8)] as CFDictionary)
-        if status == errSecSuccess { return true }
-        guard status == errSecItemNotFound else { return false }
-        return SecItemAdd(item as CFDictionary, nil) == errSecSuccess
+        GLMKeychainLock.withUserInteractionAllowed(interactive: true) {
+            let q = query()
+            var item = q
+            item[kSecAttrAccount as String] = account
+            item[kSecValueData as String] = Data(key.utf8)
+            let status = SecItemUpdate(item as CFDictionary, [kSecValueData as String: Data(key.utf8)] as CFDictionary)
+            if status == errSecSuccess { return true }
+            guard status == errSecItemNotFound else { return false }
+            return SecItemAdd(item as CFDictionary, nil) == errSecSuccess
+        }
     }
 
     // 仅「断开连接」入口调用：用户显式放弃已保存的连接，回退凭据库自动读取。
     static func delete() {
-        SecItemDelete(query() as CFDictionary)
+        GLMKeychainLock.withUserInteractionAllowed(interactive: true) {
+            _ = SecItemDelete(query() as CFDictionary)
+        }
     }
 }
 
@@ -104,17 +121,15 @@ enum ZCodeSystemKey {
             let context = LAContext(); context.interactionNotAllowed = true
             q[kSecUseAuthenticationContext as String] = context
         }
-        var wasAllowed: DarwinBoolean = true
-        let restoreInteraction = !interactive && SecKeychainGetUserInteractionAllowed(&wasAllowed) == errSecSuccess
-        if restoreInteraction { SecKeychainSetUserInteractionAllowed(false) }
-        defer { if restoreInteraction { SecKeychainSetUserInteractionAllowed(wasAllowed.boolValue) } }
-        var result: CFTypeRef?
-        guard SecItemCopyMatching(q as CFDictionary, &result) == errSecSuccess,
-              let raw = result as? Data,
-              let text = String(data: raw, encoding: .utf8), !text.isEmpty else { return nil }
-        // 成功读取即镜像到自有条目（幂等更新），下次非交互读失败时由 shared() 回退使用
-        GLMPlanKeychain.save(text, account: mirrorAccount)
-        return CredStore.base64urlDecode(text)
+        return GLMKeychainLock.withUserInteractionAllowed(interactive: interactive) {
+            var result: CFTypeRef?
+            guard SecItemCopyMatching(q as CFDictionary, &result) == errSecSuccess,
+                  let raw = result as? Data,
+                  let text = String(data: raw, encoding: .utf8), !text.isEmpty else { return nil }
+            // 成功读取即镜像到自有条目（幂等更新），下次非交互读失败时由 shared() 回退使用
+            GLMPlanKeychain.save(text, account: mirrorAccount)
+            return CredStore.base64urlDecode(text)
+        }
     }
 
     /// 后台读取：优先进程内缓存，miss 时 non-interactive 查询（成功才缓存；失败不缓存，
@@ -153,27 +168,65 @@ enum CredStore {
 
     static let keychainUnavailableMessage = "已保存的套餐连接暂不可用，请重新连接"
     // A single non-interactive lookup per process avoids repeated Keychain prompts/work.
-    private static var savedKey: GLMPlanKeychain.ReadResult = GLMPlanKeychain.read()
-    static func useSavedKey(_ key: String) { savedKey = .key(key) }
+    // 独立锁保护进程内缓存读写，持锁期间绝不执行 Keychain 交互或删除调用。
+    private static let savedKeyLock = NSLock()
+    private static var _savedKey: GLMPlanKeychain.ReadResult?
+
+    private static func readSavedKey() -> GLMPlanKeychain.ReadResult {
+        savedKeyLock.lock()
+        if let cached = _savedKey {
+            savedKeyLock.unlock()
+            return cached
+        }
+        savedKeyLock.unlock()
+        let fresh = GLMPlanKeychain.read(interactive: false)
+        savedKeyLock.lock()
+        if let existing = _savedKey {
+            savedKeyLock.unlock()
+            return existing
+        }
+        _savedKey = fresh
+        savedKeyLock.unlock()
+        return fresh
+    }
+
+    static func useSavedKey(_ key: String) {
+        savedKeyLock.lock()
+        _savedKey = .key(key)
+        savedKeyLock.unlock()
+    }
+    // 仅离线自测清理进程内缓存（绝不触发 Keychain 删除）
+    static func resetSavedKeyCacheForTesting() {
+        savedKeyLock.lock()
+        _savedKey = nil
+        savedKeyLock.unlock()
+    }
     // 断开已保存连接：删除钥匙串条目并回到凭据库自动读取路径（用户显式操作）。
     static func forgetSavedKey() {
         GLMPlanKeychain.delete()
-        savedKey = .missing
+        savedKeyLock.lock()
+        _savedKey = .missing
+        savedKeyLock.unlock()
     }
     static func unlockSavedKey() -> Bool {
         let result = GLMPlanKeychain.read(interactive: true)
-        if case .key = result { savedKey = result; return true }
+        if case .key = result {
+            savedKeyLock.lock()
+            _savedKey = result
+            savedKeyLock.unlock()
+            return true
+        }
         return false
     }
     static var isSavedKeyActive: Bool {
         let env = ProcessInfo.processInfo.environment[envKey]?.trimmingCharacters(in: .whitespacesAndNewlines)
         if env?.isEmpty == false { return false }
-        if case .key = savedKey { return true }
+        if case .key = readSavedKey() { return true }
         return false
     }
     // 条目存在但当前二进制不在 ACL（更新后签名指纹变化）→ 交互式解锁可恢复
     static var savedKeyNeedsUnlock: Bool {
-        if case .unavailable = savedKey { return true }
+        if case .unavailable = readSavedKey() { return true }
         return false
     }
     static func loadApiKey() -> String? {
@@ -184,12 +237,15 @@ enum CredStore {
         let key: String?
         let error: String
         let mode: GLMQuotaHistoryContext.Mode?
-        // OAuth 回退模式下可证明的同源账号 id（user_info 顶层服务端 id）；nil = 退回会话历史
+        // OAuth 回退模式下可证明的同源账号 id（直连取 user_info.id，关联取 linked_bigmodel.customerId）；nil = 退回会话历史
         var oauthHistoryIdentity: String? = nil
+        // 区分直连 BigModel OAuth 与 ZCode 4.0 oauth:linked_bigmodel，保证两者历史分区域隔离
+        var isLinkedOAuth: Bool = false
         var context: GLMQuotaHistoryContext? {
             guard let key, let mode else { return nil }
             if mode == .apiKey { return .apiKey(key) }
-            return oauthHistoryIdentity.map { .oauth(userInfoId: $0) } ?? .oauth
+            guard let id = oauthHistoryIdentity else { return .oauth }
+            return isLinkedOAuth ? .oauthLinked(customerId: id) : .oauth(userInfoId: id)
         }
     }
     static func loadPlanCredential() -> (key: String?, error: String) {
@@ -201,18 +257,55 @@ enum CredStore {
         if let value = envValue, !value.trimmingCharacters(in: .whitespaces).isEmpty {
             return .init(key: value, error: "", mode: .apiKey)
         }
-        switch savedKey {
+        switch readSavedKey() {
         case .key(let key): return .init(key: key, error: "", mode: .apiKey)
         case .unavailable: return .init(key: nil, error: keychainUnavailableMessage, mode: nil)
         case .missing: return resolvePlanCredentialTyped(record: credentialRecord() ?? [:])
         }
     }
     static func resolvePlanCredentialTyped(envValue: String? = nil, record: [String: String], secret: String? = nil, systemKey: Data? = nil) -> TypedPlanCredential {
-        let result = resolvePlanCredential(envValue: envValue, record: record, secret: secret, systemKey: systemKey)
-        guard result.key != nil else { return .init(key: nil, error: result.error, mode: nil) }
-        let mode: GLMQuotaHistoryContext.Mode = (envValue?.trimmingCharacters(in: .whitespaces).isEmpty == false || preferredApiKey(record: record) != nil) ? .apiKey : .oauth
-        let identity = mode == .oauth ? oauthHistoryIdentity(record: record, secret: secret, systemKey: systemKey) : nil
-        return .init(key: result.key, error: result.error, mode: mode, oauthHistoryIdentity: identity)
+        if let value = envValue, !value.trimmingCharacters(in: .whitespaces).isEmpty {
+            return .init(key: value, error: "", mode: .apiKey)
+        }
+        // 优先级：preferredApiKey > oauth:bigmodel:access_token > oauth:linked_bigmodel。
+        // 严禁静默降级：高优先级候选存在（非空）且加密不可用/解密失败时必须直接报错，
+        // 绝不跳过它去读取低优先级或关联账号的凭据。
+        if let apiCandidate = preferredApiKey(record: record) {
+            if apiCandidate.hasPrefix("enc:v2:env:") { return .init(key: nil, error: newCredentialMessage, mode: nil) }
+            if let key = decrypt(apiCandidate, secret: secret, systemKey: systemKey), !key.isEmpty {
+                return .init(key: key, error: "", mode: .apiKey)
+            }
+            if apiCandidate.hasPrefix("enc:v2:") {
+                return .init(key: nil, error: v2FailureMessage(systemKey: systemKey), mode: nil)
+            }
+            return .init(key: nil, error: missingPlanMessage, mode: nil)
+        }
+        if let directOAuth = record["oauth:bigmodel:access_token"], !directOAuth.isEmpty {
+            if directOAuth.hasPrefix("enc:v2:env:") { return .init(key: nil, error: newCredentialMessage, mode: nil) }
+            if let key = decrypt(directOAuth, secret: secret, systemKey: systemKey), !key.isEmpty {
+                let identity = directOAuthHistoryIdentity(record: record, secret: secret, systemKey: systemKey)
+                return .init(key: key, error: "", mode: .oauth, oauthHistoryIdentity: identity)
+            }
+            if directOAuth.hasPrefix("enc:v2:") {
+                return .init(key: nil, error: v2FailureMessage(systemKey: systemKey), mode: nil)
+            }
+            return .init(key: nil, error: missingPlanMessage, mode: nil)
+        }
+        if let linkedOAuth = record[GLMLinkedBigModel.credentialKey], !linkedOAuth.isEmpty {
+            if linkedOAuth.hasPrefix("enc:v2:env:") { return .init(key: nil, error: newCredentialMessage, mode: nil) }
+            guard let plain = decrypt(linkedOAuth, secret: secret, systemKey: systemKey) else {
+                if linkedOAuth.hasPrefix("enc:v2:") {
+                    return .init(key: nil, error: v2FailureMessage(systemKey: systemKey), mode: nil)
+                }
+                return .init(key: nil, error: missingPlanMessage, mode: nil)
+            }
+            guard let payload = GLMLinkedBigModel.parse(plain) else {
+                return .init(key: nil, error: missingPlanMessage, mode: nil)
+            }
+            return .init(key: payload.accessToken, error: "", mode: .oauth,
+                         oauthHistoryIdentity: payload.customerId, isLinkedOAuth: true)
+        }
+        return .init(key: nil, error: missingPlanMessage, mode: nil)
     }
 
     private static func credentialRecord() -> [String: String]? {
@@ -221,31 +314,8 @@ enum CredStore {
     }
 
     static func resolvePlanCredential(envValue: String? = nil, record: [String: String], secret: String? = nil, systemKey: Data? = nil) -> (key: String?, error: String) {
-        if let value = envValue, !value.trimmingCharacters(in: .whitespaces).isEmpty { return (value, "") }
-        // 候选链：api-key 类条目 → 旧 bigmodel OAuth 键 → linked_bigmodel 内嵌 token
-        // （2026-11 zai_cn 统一登录后中国版凭证，已解密直接可用）→ zai_cn OAuth 键（z.ai 平台）
-        var selected = ""
-        var selectedPlain = false
-        if let api = preferredApiKey(record: record) {
-            selected = api
-        } else if let legacy = record["oauth:bigmodel:access_token"], !legacy.isEmpty {
-            selected = legacy
-        } else if let linked = linkedBigModelAccessToken(record: record, secret: secret, systemKey: systemKey) {
-            selected = linked
-            selectedPlain = true
-        } else {
-            selected = zcodeOAuthAccessToken(record: record)
-        }
-        if selected.hasPrefix("enc:v2:env:") { return (nil, newCredentialMessage) }
-        let key = selectedPlain ? selected : decrypt(selected, secret: secret, systemKey: systemKey)
-        guard let key, !key.isEmpty else {
-            if selected.hasPrefix("enc:v2:") {
-                // 首选候选不可静默降级到其他账号的凭据：区分「待授权」（可恢复）与「格式再升级」（不可恢复）
-                return (nil, v2FailureMessage(systemKey: systemKey))
-            }
-            return (nil, missingPlanMessage)
-        }
-        return (key, "")
+        let result = resolvePlanCredentialTyped(envValue: envValue, record: record, secret: secret, systemKey: systemKey)
+        return (result.key, result.error)
     }
 
     static func preferredApiKey(record obj: [String: String]) -> String? {
@@ -272,13 +342,24 @@ enum CredStore {
 
     static func resolveResetCredential(record: [String: String], secret: String? = nil, systemKey: Data? = nil) -> (tokens: (jwt: String, maas: String)?, error: String) {
         let jwtValue = record["zcodejwttoken"] ?? ""
-        let maasValue = zcodeOAuthAccessToken(record: record)
-        if jwtValue.hasPrefix("enc:v2:env:") || maasValue.hasPrefix("enc:v2:env:") { return (nil, newCredentialMessage) }
-        guard let jwt = decrypt(jwtValue, secret: secret, systemKey: systemKey)?.trimmingCharacters(in: .whitespacesAndNewlines),
-              !jwt.isEmpty,
-              let maas = decrypt(maasValue, secret: secret, systemKey: systemKey)?.trimmingCharacters(in: .whitespacesAndNewlines),
-              !maas.isEmpty else {
-            if jwtValue.hasPrefix("enc:v2:") || maasValue.hasPrefix("enc:v2:") {
+        let directMaasValue = record["oauth:bigmodel:access_token"] ?? ""
+        // 仅当 oauth:bigmodel:access_token 缺失/为空时才回退 oauth:linked_bigmodel，禁止静默降级。
+        let useLinkedMaas = directMaasValue.isEmpty
+        let maasSourceValue = useLinkedMaas ? (record[GLMLinkedBigModel.credentialKey] ?? "") : directMaasValue
+        if jwtValue.hasPrefix("enc:v2:env:") || maasSourceValue.hasPrefix("enc:v2:env:") { return (nil, newCredentialMessage) }
+        let jwtDecrypted = decrypt(jwtValue, secret: secret, systemKey: systemKey)
+        let maasDecrypted = decrypt(maasSourceValue, secret: secret, systemKey: systemKey)
+        let jwt = jwtDecrypted?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let maas: String?
+        if useLinkedMaas {
+            maas = maasDecrypted.flatMap { GLMLinkedBigModel.parse($0)?.accessToken }
+        } else {
+            maas = maasDecrypted?.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        guard let jwt, !jwt.isEmpty, let maas, !maas.isEmpty else {
+            let jwtV2Failed = jwtDecrypted == nil && jwtValue.hasPrefix("enc:v2:")
+            let maasV2Failed = maasDecrypted == nil && maasSourceValue.hasPrefix("enc:v2:")
+            if jwtV2Failed || maasV2Failed {
                 return (nil, v2FailureMessage(systemKey: systemKey))
             }
             return (nil, "未找到或无法读取 ZCode 登录凭证")
@@ -319,29 +400,6 @@ enum CredStore {
         return zcodeAccountEmail(record: obj)
     }
 
-    /// ZCode 2026-11-24 起登录体系由 bigmodel 迁移为 zai_cn（键族 oauth:zai_cn:*），
-    /// 新格式文件里 oauth:bigmodel:* 整体缺席。取值一律「旧键优先、新键回退」，旧文件继续兼容；
-    /// 不读 oauth:active_provider（其值同为密文，解析它徒增一个失败面）。
-    static func zcodeOAuthAccessToken(record: [String: String]) -> String {
-        return record["oauth:bigmodel:access_token"] ?? record["oauth:zai_cn:access_token"] ?? ""
-    }
-    static func zcodeOAuthUserInfo(record: [String: String]) -> String {
-        return record["oauth:bigmodel:user_info"] ?? record["oauth:zai_cn:user_info"] ?? ""
-    }
-
-    /// oauth:linked_bigmodel：ZCode 2026-11 统一登录后，中国版（bigmodel）账号以「关联账号」挂靠，
-    /// 值为加密 JSON {userId, customerId, accessToken}（ZCode OAuthCredentialRepo.tokenSetFromSnapshot
-    /// 同款口径：bigmodel 家族的 accessToken 即取此处）。accessToken 为明文 token，可直接作
-    /// open.bigmodel.cn 系接口的 Bearer 凭证；解不开/字段缺失返回 nil。
-    static func linkedBigModelAccessToken(record: [String: String], secret: String? = nil, systemKey: Data? = nil) -> String? {
-        guard let enc = record["oauth:linked_bigmodel"], !enc.isEmpty else { return nil }
-        let raw = enc.hasPrefix("enc:") ? decrypt(enc, secret: secret, systemKey: systemKey) : enc
-        guard let raw, let data = raw.data(using: .utf8),
-              let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
-              let token = obj["accessToken"] as? String, !token.isEmpty else { return nil }
-        return token
-    }
-
     // MARK: 监控接口 host 选择（zai_cn OAuth 迁移配套）
     //
     // ZCode 2026-11-24 迁移 zai_cn OAuth 后，新 token 对 open.bigmodel.cn 全线 401（实测）。
@@ -370,8 +428,8 @@ enum CredStore {
     /// 解密 ZCode OAuth 记录的 access_token 与 user_info（同一 enc 格式）。
     /// user_info 无 enc 前缀时按明文处理；字段缺失返回 nil，不做任何同源判断。
     static func decryptZCodeOAuthRecord(_ record: [String: String], secret: String? = nil, systemKey: Data? = nil) -> (token: String?, userInfoJSON: String?) {
-        let token = decrypt(zcodeOAuthAccessToken(record: record), secret: secret, systemKey: systemKey)
-        let rawUserInfo = zcodeOAuthUserInfo(record: record)
+        let token = decrypt(record["oauth:bigmodel:access_token"] ?? "", secret: secret, systemKey: systemKey)
+        let rawUserInfo = record["oauth:bigmodel:user_info"] ?? ""
         let userInfoJSON = rawUserInfo.isEmpty ? nil : (rawUserInfo.hasPrefix("enc:") ? decrypt(rawUserInfo, secret: secret, systemKey: systemKey) : rawUserInfo)
         return (token, userInfoJSON)
     }
@@ -389,11 +447,25 @@ enum CredStore {
     }
 
     /// OAuth 回退历史的同源身份证明：与邮箱展示同一套守卫哲学——
-    /// 存在任何 api-key 候选（key 无法证明与 user_info 同账号）、token 缺失/解密失败、
-    /// 或 user_info 无非空顶层服务端 id 时一律 nil（历史退回会话模式，不落盘）。
+    /// 存在任何 api-key 候选（key 无法证明与 user_info/linked_bigmodel 同账号）、token 缺失/解密失败、
+    /// 或缺少可证服务端账号 id 时一律 nil（历史退回会话模式，不落盘）。
+    /// - 直接 `oauth:bigmodel:access_token`：取 `oauth:bigmodel:user_info` 顶层 `id`；
+    /// - 仅当 `oauth:bigmodel:access_token` 缺失/为空时，才回退取 `oauth:linked_bigmodel` 内的 `customerId`。
     /// 返回值仅用于分区哈希：不写 status.json、不打日志、不进 JSON 内容。
     static func oauthHistoryIdentity(record: [String: String], secret: String? = nil, systemKey: Data? = nil) -> String? {
         guard preferredApiKey(record: record) == nil else { return nil }
+        if let directOAuth = record["oauth:bigmodel:access_token"], !directOAuth.isEmpty {
+            return directOAuthHistoryIdentity(record: record, secret: secret, systemKey: systemKey)
+        }
+        if let linkedOAuth = record[GLMLinkedBigModel.credentialKey], !linkedOAuth.isEmpty,
+           let plain = decrypt(linkedOAuth, secret: secret, systemKey: systemKey),
+           let payload = GLMLinkedBigModel.parse(plain) {
+            return payload.customerId
+        }
+        return nil
+    }
+
+    private static func directOAuthHistoryIdentity(record: [String: String], secret: String? = nil, systemKey: Data? = nil) -> String? {
         let parts = decryptZCodeOAuthRecord(record, secret: secret, systemKey: systemKey)
         guard let token = parts.token?.trimmingCharacters(in: .whitespacesAndNewlines), !token.isEmpty else { return nil }
         guard let jsonString = parts.userInfoJSON, !jsonString.isEmpty,
@@ -727,13 +799,14 @@ enum GLMLocalModelStats {
         defer { sqlite3_close(database) }
         guard opened == SQLITE_OK else { throw ReadFailure() }
         sqlite3_busy_timeout(database, 1_000)
-        return try queryWindow(from: from, to: to, calendar: calendar, database: database)
+        let startMs = calendar.startOfDay(for: from).timeIntervalSince1970 * 1_000
+        return try queryWindows(windows: [(0, startMs)], to: to, database: database)[0]
+            ?? Snapshot(rows: [], overall: nil)
     }
 
-    /// 一次刷新的三个周期共用一个只读连接（2026-11-21 性能：原实现逐周期独立 sqlite3_open_v2/close）。
-    /// 每个周期仍执行与 load 逐字节相同的查询、过滤与累计（顺序同 Period.allCases），聚合口径、
-    /// 行过滤、排序语义不变——这是第 8/9 张卡的数据源，口径红线。任一周期抛错即整体失败，
-    /// 上层保留旧快照并置异常态（与原循环 break 语义一致）。
+    /// 一次刷新的三个周期共用一个只读连接与单次 SQLite 查询（按近 30 天最大窗口扫描一次，
+    /// 游标单次遍历按 started_at 同时累计到三个独立累加器）。每个周期各自维护独立的 order 与
+    /// displayName，确保与逐周期独立 load 逐字节等价。
     static func loadAll(now: Date,
                         databasePath: String = NSHomeDirectory() + "/.zcode/cli/db/db.sqlite",
                         calendar: Calendar = .current) throws -> [Period: Snapshot] {
@@ -745,17 +818,95 @@ enum GLMLocalModelStats {
         defer { sqlite3_close(database) }
         guard opened == SQLITE_OK else { throw ReadFailure() }
         sqlite3_busy_timeout(database, 1_000)
-        var results: [Period: Snapshot] = [:]
-        for period in Period.allCases {
-            results[period] = try queryWindow(from: period.windowStart(now: now, calendar: calendar),
-                                              to: now, calendar: calendar, database: database)
+        let windows = Period.allCases.map { period -> (Period, Double) in
+            let from = period.windowStart(now: now, calendar: calendar)
+            return (period, calendar.startOfDay(for: from).timeIntervalSince1970 * 1_000)
         }
-        return results
+        return try queryWindows(windows: windows, to: now, database: database)
     }
 
-    /// 单个时间窗的查询与累计（原 load 主体逐字节保留，仅改为接收已打开的连接）。
-    private static func queryWindow(from: Date, to: Date, calendar: Calendar,
-                                    database: OpaquePointer?) throws -> Snapshot {
+    private struct Accum {
+        var displayName: String
+        var requests = 0
+        var samples = 0
+        var outputTokens: Double = 0
+        var sampleOutput: Double = 0
+        var sampleDurationMs: Double = 0
+        var ttftSum: Double = 0
+        var ttftCount = 0
+        var inputTokens: Double = 0
+        var cacheReadTokens: Double = 0
+        var hasCacheActivity = false
+    }
+
+    private struct WindowAccumulator {
+        let startMs: Double
+        var order: [String] = []
+        var accums: [String: Accum] = [:]
+
+        mutating func add(key: String, model: String, output: Double,
+                          firstToken: Double?, completed: Double?, ttft: Double?,
+                          input: Double, cacheRead: Double, cacheCreation: Double) {
+            if accums[key] == nil { order.append(key); accums[key] = Accum(displayName: model) }
+            var accum = accums[key]!
+            accum.requests += 1
+            accum.outputTokens += output
+            // 有效速度样本：first_token_at 非空且 completed_at > first_token_at 且 output_tokens > 0
+            if let firstToken, let completed, completed > firstToken, output > 0 {
+                accum.samples += 1
+                accum.sampleOutput += output
+                accum.sampleDurationMs += completed - firstToken
+            }
+            // TTFT 仅统计 > 0 的行
+            if let ttft, ttft > 0 { accum.ttftSum += ttft; accum.ttftCount += 1 }
+            // 缓存活动 = 任一纳入行 cache_read>0 或 cache_creation>0（与 input 行数无关，计划口径字面）
+            if cacheRead > 0 || cacheCreation > 0 { accum.hasCacheActivity = true }
+            // input_tokens ≤ 0 的行不进任何分母/分子（除零守卫）
+            if input > 0 {
+                accum.inputTokens += input
+                accum.cacheReadTokens += cacheRead
+            }
+            accums[key] = accum
+        }
+
+        func buildSnapshot() -> Snapshot {
+            let rows = order.map { key -> ModelRow in
+                let a = accums[key]!
+                return ModelRow(name: a.displayName,
+                                requests: a.requests,
+                                decodeSamples: a.samples,
+                                decodeTps: a.samples > 0 ? 1_000 * a.sampleOutput / a.sampleDurationMs : nil,
+                                avgTtftMs: a.ttftCount > 0 ? a.ttftSum / Double(a.ttftCount) : nil,
+                                outputTokens: a.outputTokens,
+                                inputTokens: a.inputTokens,
+                                cacheReadTokens: a.cacheReadTokens,
+                                cacheHitRate: a.hasCacheActivity && a.inputTokens > 0
+                                    ? a.cacheReadTokens / a.inputTokens : nil)
+            }
+            if rows.isEmpty { return Snapshot(rows: [], overall: nil) }
+            let totalInput = rows.reduce(0.0) { $0 + $1.inputTokens }
+            let totalCacheRead = rows.reduce(0.0) { $0 + $1.cacheReadTokens }
+            let anyActivity = order.contains { accums[$0]!.hasCacheActivity }
+            let overall = ModelRow(name: "整体",
+                                   requests: rows.reduce(0) { $0 + $1.requests },
+                                   decodeSamples: rows.reduce(0) { $0 + $1.decodeSamples },
+                                   decodeTps: nil, avgTtftMs: nil,
+                                   outputTokens: rows.reduce(0.0) { $0 + $1.outputTokens },
+                                   inputTokens: totalInput,
+                                   cacheReadTokens: totalCacheRead,
+                                   cacheHitRate: anyActivity && totalInput > 0 ? totalCacheRead / totalInput : nil)
+            return Snapshot(rows: rows, overall: overall)
+        }
+    }
+
+    /// 单次 SQL 扫描驱动单个或多个时间窗的聚合（按 started_at ASC 升序读取，
+    /// 每个窗口各自维护独立的 order 与 displayName，保证首现大小写口径与独立查询一致）。
+    private static func queryWindows<Key: Hashable>(
+        windows: [(Key, Double)],
+        to: Date,
+        database: OpaquePointer?
+    ) throws -> [Key: Snapshot] {
+        guard let minStartMs = windows.map(\.1).min() else { return [:] }
         // 通用剔除（计划口径）：cancelled_by_user=1 与 status='running' 的行不进任何统计；
         // 按时间升序读取，保证模型显示名保留首次（最早）出现的大小写。
         let query = """
@@ -773,28 +924,14 @@ enum GLMLocalModelStats {
         guard sqlite3_prepare_v2(database, query, -1, &statement, nil) == SQLITE_OK else {
             // 尚无逐次请求表的旧版 ZCode → 空态；表结构不识别（缺列）→ 明确失败，不静默造 0
             if String(cString: sqlite3_errmsg(database)) == "no such table: model_usage" {
-                return Snapshot(rows: [], overall: nil)
+                return Dictionary(uniqueKeysWithValues: windows.map { ($0.0, Snapshot(rows: [], overall: nil)) })
             }
             throw ReadFailure()
         }
         // 日界对齐 Start Plan 读取器：窗口首日按本地自然日 0 点准入
-        sqlite3_bind_double(statement, 1, calendar.startOfDay(for: from).timeIntervalSince1970 * 1_000)
+        sqlite3_bind_double(statement, 1, minStartMs)
         sqlite3_bind_double(statement, 2, to.timeIntervalSince1970 * 1_000)
-        struct Accum {
-            var displayName: String
-            var requests = 0
-            var samples = 0
-            var outputTokens: Double = 0
-            var sampleOutput: Double = 0
-            var sampleDurationMs: Double = 0
-            var ttftSum: Double = 0
-            var ttftCount = 0
-            var inputTokens: Double = 0
-            var cacheReadTokens: Double = 0
-            var hasCacheActivity = false
-        }
-        var order: [String] = []
-        var accums: [String: Accum] = [:]
+        var buckets = windows.map { WindowAccumulator(startMs: $0.1) }
         func cell(_ index: Int32) throws -> Double? {
             switch sqlite3_column_type(statement, index) {
             case SQLITE_INTEGER, SQLITE_FLOAT: return sqlite3_column_double(statement, index)
@@ -806,6 +943,7 @@ enum GLMLocalModelStats {
         while step == SQLITE_ROW {
             guard sqlite3_column_type(statement, 0) == SQLITE_INTEGER,
                   let rawModel = sqlite3_column_text(statement, 1) else { throw ReadFailure() }
+            let startedAtMs = sqlite3_column_double(statement, 0)
             let model = String(cString: rawModel).trimmingCharacters(in: .whitespacesAndNewlines)
             guard !model.isEmpty else { throw ReadFailure() }
             let output = try cell(4) ?? 0
@@ -816,55 +954,19 @@ enum GLMLocalModelStats {
             let cacheRead = try cell(9) ?? 0
             let cacheCreation = try cell(10) ?? 0
             let key = model.lowercased()
-            if accums[key] == nil { order.append(key); accums[key] = Accum(displayName: model) }
-            var accum = accums[key]!
-            accum.requests += 1
-            accum.outputTokens += output
-            // 有效速度样本：first_token_at 非空且 completed_at > first_token_at 且 output_tokens > 0
-            if firstToken != nil, completed != nil, completed! > firstToken!, output > 0 {
-                accum.samples += 1
-                accum.sampleOutput += output
-                accum.sampleDurationMs += completed! - firstToken!
+            for i in buckets.indices where startedAtMs >= buckets[i].startMs {
+                buckets[i].add(key: key, model: model, output: output,
+                               firstToken: firstToken, completed: completed, ttft: ttft,
+                               input: input, cacheRead: cacheRead, cacheCreation: cacheCreation)
             }
-            // TTFT 仅统计 > 0 的行
-            if let ttft, ttft > 0 { accum.ttftSum += ttft; accum.ttftCount += 1 }
-            // 缓存活动 = 任一纳入行 cache_read>0 或 cache_creation>0（与 input 行数无关，计划口径字面）
-            if cacheRead > 0 || cacheCreation > 0 { accum.hasCacheActivity = true }
-            // input_tokens ≤ 0 的行不进任何分母/分子（除零守卫）
-            if input > 0 {
-                accum.inputTokens += input
-                accum.cacheReadTokens += cacheRead
-            }
-            accums[key] = accum
             step = sqlite3_step(statement)
         }
         guard step == SQLITE_DONE else { throw ReadFailure() }
-        let rows = order.map { key -> ModelRow in
-            let a = accums[key]!
-            return ModelRow(name: a.displayName,
-                            requests: a.requests,
-                            decodeSamples: a.samples,
-                            decodeTps: a.samples > 0 ? 1_000 * a.sampleOutput / a.sampleDurationMs : nil,
-                            avgTtftMs: a.ttftCount > 0 ? a.ttftSum / Double(a.ttftCount) : nil,
-                            outputTokens: a.outputTokens,
-                            inputTokens: a.inputTokens,
-                            cacheReadTokens: a.cacheReadTokens,
-                            cacheHitRate: a.hasCacheActivity && a.inputTokens > 0
-                                ? a.cacheReadTokens / a.inputTokens : nil)
+        var results: [Key: Snapshot] = [:]
+        for (i, window) in windows.enumerated() {
+            results[window.0] = buckets[i].buildSnapshot()
         }
-        if rows.isEmpty { return Snapshot(rows: [], overall: nil) }
-        let totalInput = rows.reduce(0.0) { $0 + $1.inputTokens }
-        let totalCacheRead = rows.reduce(0.0) { $0 + $1.cacheReadTokens }
-        let anyActivity = order.contains { accums[$0]!.hasCacheActivity }
-        let overall = ModelRow(name: "整体",
-                               requests: rows.reduce(0) { $0 + $1.requests },
-                               decodeSamples: rows.reduce(0) { $0 + $1.decodeSamples },
-                               decodeTps: nil, avgTtftMs: nil,
-                               outputTokens: rows.reduce(0.0) { $0 + $1.outputTokens },
-                               inputTokens: totalInput,
-                               cacheReadTokens: totalCacheRead,
-                               cacheHitRate: anyActivity && totalInput > 0 ? totalCacheRead / totalInput : nil)
-        return Snapshot(rows: rows, overall: overall)
+        return results
     }
 }
 
@@ -1513,13 +1615,28 @@ enum GLMPlanConnection {
 enum Fetcher {
     static let base = "https://open.bigmodel.cn"
 
-    static func authRequest(_ urlStr: String, apiKey: String, rawKey: Bool = false) -> URLRequest? {
-        guard let url = URL(string: urlStr) else { return nil }
+    // 专用 ephemeral 会话：不写磁盘缓存/Cookie，并统一请求与资源超时。
+    private static let session: URLSession = {
+        let config = URLSessionConfiguration.ephemeral
+        config.urlCache = nil
+        config.timeoutIntervalForRequest = 15
+        config.timeoutIntervalForResource = 25
+        return URLSession(configuration: config)
+    }()
+
+    private static let validDateRegex = try? NSRegularExpression(pattern: #"\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}"#)
+
+    static func authRequest(_ url: URL, apiKey: String, rawKey: Bool = false) -> URLRequest {
         var req = URLRequest(url: url, timeoutInterval: 15)
         req.setValue(rawKey ? apiKey : "Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
         req.setValue("GlmUsage-Menubar/1.0", forHTTPHeaderField: "User-Agent")
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         return req
+    }
+
+    static func authRequest(_ urlStr: String, apiKey: String, rawKey: Bool = false) -> URLRequest? {
+        guard let url = URL(string: urlStr) else { return nil }
+        return authRequest(url, apiKey: apiKey, rawKey: rawKey)
     }
 
     private static func winParams(from: Date, to: Date) -> [URLQueryItem] {
@@ -1538,12 +1655,12 @@ enum Fetcher {
         if let from = from, let to = to {
             var comp = URLComponents(string: host + path)
             comp?.queryItems = winParams(from: from, to: to) + extraQuery
-            req = comp?.url.map { authRequest($0.absoluteString, apiKey: apiKey, rawKey: useRawKey)! }
+            req = comp?.url.flatMap { authRequest($0, apiKey: apiKey, rawKey: useRawKey) }
         } else {
             req = authRequest(host + path, apiKey: apiKey, rawKey: useRawKey)
         }
         guard let req = req else { completion(nil, "bad url"); return }
-        URLSession.shared.dataTask(with: req) { data, resp, err in
+        session.dataTask(with: req) { data, resp, err in
             // 先看 HTTP 状态：非 200 且 body 非 JSON 时也能报出真实状态码，而不是笼统的 bad response
             if let http = resp as? HTTPURLResponse, http.statusCode != 200 {
                 completion(nil, "HTTP \(http.statusCode)"); return
@@ -1682,6 +1799,8 @@ enum Fetcher {
     /// model-usage：一个时间窗的 token/调用统计；第二/三参数为每日桶与其解析失败标记
     /// （复用同一响应，不新增请求；Gate 已于 2026-11-06 真实验收确认，解析失败仍整体拒绝）
     static func fetchModelUsage(apiKey: String, from: Date, to: Date, includeLocal: Bool = true, rawKey: Bool = false,
+                                parseDaily: Bool = true,
+                                preloadedLocal: (() -> GLMStartPlanUsage.Snapshot?)? = nil,
                                 completion: @escaping (ModelUsage?, [GLMDayBucket]?, Bool, String?) -> Void) {
         // 环境变量可指向其他账号，其用量不能与当前 ZCode 的本机记录直接合并。
         let externalKey = ProcessInfo.processInfo.environment[CredStore.envKey]?
@@ -1691,20 +1810,28 @@ enum Fetcher {
             guard let usage = parseModelUsage(data) else {
                 completion(nil, nil, false, "missing or invalid model usage fields"); return
             }
-            let daily = Self.dailyBuckets(from: data, windowStart: from, now: Date())
+            let daily: (buckets: [GLMDayBucket]?, parseFailed: Bool) = parseDaily
+                ? Self.dailyBuckets(from: data, windowStart: from, now: Date())
+                : (nil, false)
             guard includeLocal && externalKey?.isEmpty != false else {
                 completion(usage, daily.buckets, daily.parseFailed, nil)
                 return
             }
-            do {
-                let startPlan = try GLMStartPlanUsage.load(from: from, to: to)
-                completion(startPlan.merging(usage, from: from, to: to),
-                           daily.buckets.map { startPlan.merging($0) }, daily.parseFailed, nil)
-            } catch {
+            let startPlan: GLMStartPlanUsage.Snapshot?
+            if let preloadedLocal {
+                startPlan = preloadedLocal()
+            } else {
+                startPlan = try? GLMStartPlanUsage.load(from: from, to: to)
+            }
+            guard let startPlan else {
                 // 本地赠送用量库读失败（如 ZCode 正活跃写入、busy 超时）：服务端统计本身有效，
                 // 降级为未合并的服务端数据继续展示，不再整体丢弃本次成功响应回退旧值。
                 completion(usage, daily.buckets, daily.parseFailed, nil)
+                return
             }
+            completion(startPlan.merging(usage, from: from, to: to),
+                       parseDaily ? daily.buckets.map { startPlan.merging($0) } : nil,
+                       daily.parseFailed, nil)
         }
     }
 
@@ -1825,7 +1952,7 @@ enum Fetcher {
         guard let req = resetRequest("/api/v1/coding-plan/reset/status", jwt: jwt, maas: maas) else {
             completion(ResetCardsResult(fiveHourError: "bad url", weekError: "bad url")); return
         }
-        URLSession.shared.dataTask(with: req) { data, resp, err in
+        session.dataTask(with: req) { data, resp, err in
             guard err == nil, let data = data,
                   let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
                 let error = err?.localizedDescription ?? "bad response"
@@ -1880,7 +2007,7 @@ enum Fetcher {
                                             "reset_type": resetType.rawValue]) else {
             completion(ResetUseOutcome(used: false, error: "bad request", retryable: false)); return
         }
-        URLSession.shared.dataTask(with: req) { data, resp, err in
+        session.dataTask(with: req) { data, resp, err in
             if let err = err {
                 completion(ResetUseOutcome(used: false, error: err.localizedDescription, retryable: true)); return
             }
@@ -1915,6 +2042,7 @@ enum Fetcher {
     }
 
     /// 套餐订阅：取 status=="VALID" 的第一条；到期时间解析失败时仅降级显示名称
+    /// 注：现行沿用默认 Bearer 认证头（未透传 rawKey），待实网确认后再决定是否透传。
     static func fetchSubscription(apiKey: String,
                                   completion: @escaping (SubscriptionInfo?, String?) -> Void) {
         fetchRaw(apiKey: apiKey, path: "/api/biz/subscription/list") { data, err in
@@ -1977,7 +2105,7 @@ enum Fetcher {
     }
 
     private static func parseValidDates(_ valid: String) -> [Date] {
-        guard let re = try? NSRegularExpression(pattern: #"\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}"#) else {
+        guard let re = validDateRegex else {
             return []
         }
         let ns = valid as NSString
@@ -1993,7 +2121,7 @@ enum Fetcher {
 // MARK: - 菜单栏堆叠两行文字渲染
 
 enum StackImage {
-    struct Line {
+    struct Line: Equatable {
         let badge: String
         let label: String
         let value: String
@@ -2022,7 +2150,7 @@ enum StackImage {
     /// 底部实心柱 = 实际/预设 映射到框高（≤70% 绿、>70% 橙、>90% 红），达预设即满框、
     /// 超预设柱高不变（满框红即超额信号）。横向虚线刻度与虚线轮廓两版实测后弃用
     /// （断续线在菜单栏尺度下可见度不足），连续细实线 + 围合满框更易辨识。
-    struct TodayBar {
+    struct TodayBar: Equatable {
         enum Tier { case normal, warn, critical }
         let ratio: Double       // 实际/预设
         var tier: Tier { ratio > 0.9 ? .critical : (ratio > 0.7 ? .warn : .normal) }
@@ -2360,6 +2488,8 @@ final class UpdateProgressController: NSObject {
         phase == .installing ? "应用将自动退出并重启，无需手动操作" : nil
     }
 
+    private static let progressPercentRegex = try? NSRegularExpression(pattern: #"([0-9]+(?:\.[0-9]+)?)%"#)
+
     private var timer: Timer?
     private var directory: URL?
 
@@ -2378,7 +2508,7 @@ final class UpdateProgressController: NSObject {
             export UPDATE_PROGRESS_FILE="$1/progress"
             /bin/bash "$1/update.sh" "$2" "$3" > "$1/log" 2>&1
             result=$?
-            printf '%s' "$result" > "$1/result"
+            printf '%s' "$result" > "$1/result.tmp" && /bin/mv "$1/result.tmp" "$1/result"
             if [ "$result" -ne 0 ] && /usr/bin/grep -q '4/5' "$1/log"; then
                 detail=$(/usr/bin/grep '!!' "$1/log" | /usr/bin/tail -1)
                 /usr/bin/osascript - "${detail:-更新未完成，请查看日志。}" "$1/log" <<'APPLESCRIPT' >/dev/null 2>&1
@@ -2418,21 +2548,31 @@ final class UpdateProgressController: NSObject {
         if changed { notify() }
     }
 
+    /// 从 update.sh 日志解析当前更新阶段（纯函数，--self-test 覆盖无 v 前缀 tag 与全阶段识别）。
+    static func phase(fromLog log: String) -> Phase? {
+        if log.contains("4/5") || log.contains("5/5") { return .installing }
+        if log.contains("3/5") { return .staging }
+        if log.contains("2/5") { return .verifying }
+        if log.contains("==> 下载 ") { return .downloading }
+        return nil
+    }
+
     private func refresh() {
         guard let dir = directory else { return }
         let log = (try? String(contentsOf: dir.appendingPathComponent("log"), encoding: .utf8)) ?? ""
-        if log.contains("4/5") || log.contains("5/5") { setPhase(.installing) }
-        else if log.contains("3/5") { setPhase(.staging) }
-        else if log.contains("2/5") { setPhase(.verifying) }
-        else if log.contains("下载 v") {
-            var value: Double?
-            if let text = try? String(contentsOf: dir.appendingPathComponent("progress"), encoding: .utf8),
-               let regex = try? NSRegularExpression(pattern: #"([0-9]+(?:\.[0-9]+)?)%"#),
-               let match = regex.matches(in: text, range: NSRange(text.startIndex..., in: text)).last,
-               let range = Range(match.range(at: 1), in: text) {
-                value = Double(text[range])
+        if let detected = Self.phase(fromLog: log) {
+            if detected == .downloading {
+                var value: Double?
+                if let text = try? String(contentsOf: dir.appendingPathComponent("progress"), encoding: .utf8),
+                   let regex = Self.progressPercentRegex,
+                   let match = regex.matches(in: text, range: NSRange(text.startIndex..., in: text)).last,
+                   let range = Range(match.range(at: 1), in: text) {
+                    value = Double(text[range])
+                }
+                setPhase(.downloading, fraction: value)   // 百分比尚未写出时保留旧值
+            } else {
+                setPhase(detected)
             }
-            setPhase(.downloading, fraction: value)   // 百分比尚未写出时保留旧值
         }
         if let result = try? String(contentsOf: dir.appendingPathComponent("result"), encoding: .utf8) {
             if result != "0" {
@@ -2615,6 +2755,13 @@ enum UpdateCheck {
 /// 状态只在主线程读写（回调统一 dispatch 回主线程），无需加锁。
 final class UpdateChecker {
     static let shared = UpdateChecker()
+    private static let session: URLSession = {
+        let config = URLSessionConfiguration.ephemeral
+        config.urlCache = nil
+        config.timeoutIntervalForRequest = 15
+        config.timeoutIntervalForResource = 25
+        return URLSession(configuration: config)
+    }()
     private(set) var available = false
     private(set) var targetTag: String?
     private(set) var releaseNotes = ""
@@ -2640,7 +2787,7 @@ final class UpdateChecker {
         req.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
         req.setValue("GlmUsage/1.0 (menubar; update check)", forHTTPHeaderField: "User-Agent")
         if let etag = etag { req.setValue(etag, forHTTPHeaderField: "If-None-Match") }
-        URLSession.shared.dataTask(with: req) { [weak self] data, resp, err in
+        Self.session.dataTask(with: req) { [weak self] data, resp, err in
             DispatchQueue.main.async {
                 guard let self = self else { return }
                 self.inFlight = false
@@ -3826,11 +3973,22 @@ private final class GLMStubDraggingInfo: NSObject, NSDraggingInfo {
 }
 
 final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
+    private struct BarRenderKey: Equatable {
+        let line1: StackImage.Line
+        let line2: StackImage.Line
+        let dark: Bool
+        let toolTip: String
+        let todayBar: StackImage.TodayBar?   // 今日柱进度随刷新变化，纳入去重键
+    }
+
     private var statusItem: NSStatusItem!
     // 状态栏底色随全屏进出/深浅模式翻转时，KVO 触发按新外观重画（否则浅色栏上残留白色余量文字）；
     // setImage 也会再次触发 KVO 通知，用明暗主题快照去重防止 renderBar↔KVO 反馈循环
     private var statusItemAppearanceObs: NSKeyValueObservation?
     private var barThemeDark: Bool?
+    private var lastBarRenderKey: BarRenderKey?
+    private var wakeObserver: NSObjectProtocol?
+    private var wakeRefreshWorkItem: DispatchWorkItem?
     // 菜单栏可因深色壁纸、双屏或全屏而与 App 外观合法地不同，不能用 App 外观覆盖菜单栏。
     // 2026-11-21 起 App 级 effectiveAppearance KVO 取代 5s 轮询 timer：系统深浅色两个方向
     // 切换都会触发同一套对账路径 reconcileBarAppearance，不一致时仅重建不缓存的动态颜色图片，
@@ -3933,6 +4091,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         bindHistoryContext(nil)
         usage.subscription = nil; subscriptionLastOK = nil
         usage.level = nil; planLevelLastOK = nil
+        usage.accountEmail = nil; usage.accountEmailIsZCode = false
     }
     private func planCredentialMatches(_ key: String) -> Bool {
         guard let current = CredStore.loadApiKey() else { bindPlanCredential(nil); return false }
@@ -4026,7 +4185,32 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     @objc private func toggleSpeed() { speedExpanded.toggle(); rebuildPanel(force: true) }
     @objc private func toggleCache() { cacheExpanded.toggle(); rebuildPanel(force: true) }
 
+    /// 纯代码启动的 .accessory 应用没有 MainMenu.nib，系统不会自动装配 Edit 菜单；
+    /// 缺少 Edit 菜单会导致「连接设置」等原生弹窗中的输入框无法响应 ⌘V / ⌘C / ⌘X / ⌘A / ⌘Z / ⇧⌘Z。
+    /// 此处只注册标准编辑快捷键，不放 ⌘Q，保留 GLMPanelRootView 对面板内 ⌘Q 的精确控制。
+    static func makeMainMenu() -> NSMenu {
+        let main = NSMenu()
+        let appItem = NSMenuItem()
+        appItem.submenu = NSMenu(title: "GlmUsage")
+        main.addItem(appItem)
+
+        let editItem = NSMenuItem(title: "编辑", action: nil, keyEquivalent: "")
+        let edit = NSMenu(title: "编辑")
+        edit.addItem(withTitle: "撤销", action: Selector(("undo:")), keyEquivalent: "z")
+        let redo = edit.addItem(withTitle: "重做", action: Selector(("redo:")), keyEquivalent: "z")
+        redo.keyEquivalentModifierMask = [.command, .shift]
+        edit.addItem(.separator())
+        edit.addItem(withTitle: "剪切", action: #selector(NSText.cut(_:)), keyEquivalent: "x")
+        edit.addItem(withTitle: "复制", action: #selector(NSText.copy(_:)), keyEquivalent: "c")
+        edit.addItem(withTitle: "粘贴", action: #selector(NSText.paste(_:)), keyEquivalent: "v")
+        edit.addItem(withTitle: "全选", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
+        editItem.submenu = edit
+        main.addItem(editItem)
+        return main
+    }
+
     func applicationDidFinishLaunching(_ notification: Notification) {
+        NSApp.mainMenu = Self.makeMainMenu()
         // 恢复上次「结果未知」遗留的幂等 key：跨重启防重复扣卡
         if !preview {
             pendingResetKeys = GLMPendingResetStore.load(dir: Self.supportDir)
@@ -4209,6 +4393,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         }
         // 显式容差让系统合并定时器唤醒（Apple 节能指南建议 ≥间隔 10%；10s → 3s）
         timer?.tolerance = 3
+        // 休眠唤醒补偿刷新：取消未触发的旧任务，延迟 2.5s 等网络恢复后触发全量刷新
+        // （走既有 RefreshGate 去重，不强置 manualRefreshInFlight）
+        wakeObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didWakeNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            self?.scheduleWakeRefresh()
+        }
         // 更新检查：启动 20 秒后首查（避开启动网络高峰），此后每 30 分钟；
         // 打开菜单也会触发一次（同一 interval 节流，不增加请求频率）
         updateTimer = Timer.scheduledTimer(withTimeInterval: UpdateCheck.interval, repeats: true) { [weak self] _ in
@@ -4218,9 +4409,38 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         DispatchQueue.main.asyncAfter(deadline: .now() + 20) { [weak self] in self?.checkForUpdate() }
     }
 
-    // 退出前等 status.json 待写快照排空：同步写盘时代「最后一次状态落盘」的行为保持不变
-    // （有界等待，写盘卡住最多 2s，不拖死退出）
+    private func scheduleWakeRefresh() {
+        wakeRefreshWorkItem?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.wakeRefreshWorkItem = nil
+            self.refresh(tokens: true)
+        }
+        wakeRefreshWorkItem = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2.5, execute: work)
+    }
+
+    // 退出前清理定时器、观察者与唤醒延迟任务，并等 status.json 待写快照排空：
+    // 同步写盘时代「最后一次状态落盘」的行为保持不变（有界等待，写盘卡住最多 2s，不拖死退出）
     func applicationWillTerminate(_ notification: Notification) {
+        timer?.invalidate(); timer = nil
+        updateTimer?.invalidate(); updateTimer = nil
+        statusItemAppearanceObs = nil
+        appAppearanceObs = nil
+        wakeRefreshWorkItem?.cancel()
+        wakeRefreshWorkItem = nil
+        if let observer = wakeObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(observer)
+            wakeObserver = nil
+        }
+        if let observer = backgroundObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(observer)
+            backgroundObserver = nil
+        }
+        if let observer = updateProgressObserver {
+            NotificationCenter.default.removeObserver(observer)
+            updateProgressObserver = nil
+        }
         _ = statusWriter.waitForIdle(timeout: 2)
     }
 
@@ -4395,10 +4615,31 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
                 (1, now.addingTimeInterval(-7 * 86400), now),
                 (2, now.addingTimeInterval(-30 * 86400), now)
             ]
+            // Start Plan 本机赠送用量：单次读取 30 天窗口快照，三个周期网络回调复用合并，
+            // 避免每轮慢刷新重复扫 3 次 SQLite；读失败时传 nil 降级为服务端统计。
+            let externalKey = ProcessInfo.processInfo.environment[CredStore.envKey]?
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            let shouldIncludeLocal = !savedConnection && externalKey?.isEmpty != false
+            let localLoadGroup = DispatchGroup()
+            var preloadedStartPlan: GLMStartPlanUsage.Snapshot?
+            if shouldIncludeLocal {
+                let thirtyStart = windows[2].from
+                localLoadGroup.enter()
+                DispatchQueue.global().async {
+                    preloadedStartPlan = try? GLMStartPlanUsage.load(from: thirtyStart, to: now)
+                    localLoadGroup.leave()
+                }
+            }
+            let localProvider: (() -> GLMStartPlanUsage.Snapshot?)? = shouldIncludeLocal ? {
+                localLoadGroup.wait()
+                return preloadedStartPlan
+            } : nil
             let wg = DispatchGroup()
             for w in windows {
                 wg.enter()
-                Fetcher.fetchModelUsage(apiKey: key, from: w.from, to: w.to, includeLocal: !savedConnection, rawKey: savedConnection) { r, daily, dailyFailed, err in
+                Fetcher.fetchModelUsage(apiKey: key, from: w.from, to: w.to, includeLocal: !savedConnection,
+                                        rawKey: savedConnection, parseDaily: w.label == 2,
+                                        preloadedLocal: localProvider) { r, daily, dailyFailed, err in
                     accumulator.update { current in
                         switch w.label {
                         case 0:
@@ -4611,7 +4852,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         let appDark = isDark(NSApp.effectiveAppearance)
         let buttonDark = isDark(button.effectiveAppearance)
         if buttonDark != appDark {
-            renderBar()
+            renderBar(force: true)
         } else {
             renderBarIfThemeChanged()
         }
@@ -4641,7 +4882,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         renderBar()
     }
 
-    private func renderBar() {
+    private func renderBar(force: Bool = false) {
         let peak = Peak.evaluate()
         let fiveRemaining = usage.fiveHour?.usedRemainingRatio
         let weekRemaining = usage.week?.usedRemainingRatio
@@ -4652,7 +4893,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         let line2 = StackImage.Line(badge: marks2.joined(), label: "7D",
                                     value: Fmt.pct(weekRemaining), remaining: weekRemaining)
         let appearance = statusItem.button?.effectiveAppearance ?? NSApp.effectiveAppearance
-        barThemeDark = isDark(appearance)
+        let dark = isDark(appearance)
+        barThemeDark = dark
         // 今日用量迷你双柱（数据源与周期分配图一致；周额度/每日 credits 任一缺失即隐藏）
         // 今日单柱：优先取周期分组内今天（actual/preset）；重置日上午（今天 = 重置日，
         // 不在分组 D1..D7 内）直读 series 当日值——新周期 14:20 才开始、此时值纯净，
@@ -4670,10 +4912,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             return (actual, week.limit * GLMCycleBudget.dayWeight(resetDate))
         }
         let todayBar = cycleToday.flatMap { StackImage.TodayBar(actual: $0.actual, preset: $0.preset) }
-        statusItem.button?.image = StackImage.make(line1: line1, line2: line2, todayBar: todayBar)
-        statusItem.button?.title = ""
         // toolTip 显示最后成功时间而非渲染时间：断网时能直接看出数据有多旧
-        statusItem.button?.toolTip = "GLM 余额 · 5H最后成功 \(Fmt.lastOK(fiveHourLastOK))"
+        var toolTip = "GLM 余额 · 5H最后成功 \(Fmt.lastOK(fiveHourLastOK))"
             + " · 7D最后成功 \(Fmt.lastOK(weekLastOK))"
             + " · 今日Token最后成功 \(Fmt.lastOK(tokensTodayLastOK))"
             + " · 7天Token最后成功 \(Fmt.lastOK(tokens7dLastOK))"
@@ -4684,8 +4924,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
                 + " · 今日 \(Fmt.credits(today.actual)) / 预设 \(Fmt.credits(today.preset)) credits"
         }
         if UpdateProgressController.shared.isActive {
-            statusItem.button?.toolTip = (statusItem.button?.toolTip ?? "")
-                + " · \(UpdateProgressController.shared.statusLine)"
+            toolTip += " · \(UpdateProgressController.shared.statusLine)"
+        }
+        let renderKey = BarRenderKey(line1: line1, line2: line2, dark: dark, toolTip: toolTip, todayBar: todayBar)
+        if force || statusItem.button?.image == nil || renderKey != lastBarRenderKey {
+            statusItem.button?.image = StackImage.make(line1: line1, line2: line2, todayBar: todayBar)
+            statusItem.button?.title = ""
+            statusItem.button?.toolTip = toolTip
+            lastBarRenderKey = renderKey
         }
         writeStatus(line1: (marks1.isEmpty ? "" : marks1.joined() + " ") + "\(line1.label) \(line1.value)",
                     line2: (marks2.isEmpty ? "" : marks2.joined() + " ") + "\(line2.label) \(line2.value)",
@@ -4999,7 +5245,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         if panelConfigured, updateConfirmation != nil { return }
         if !panelConfigured { buildPanel(); return }
         guard panelDisplayed else {
-            panelDirty = currentPanelSnapshot() != lastPanelSnapshot
+            panelDirty = true
             return
         }
         let snapshot = currentPanelSnapshot()
@@ -5032,18 +5278,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     }
 
     /// 打开面板。hover 打开与点击打开共用全路径（打开即最新、门控去重的刷新与更新检查），
-    /// 仅来源标记与 panelPresentedByHover 语义不同。
-    private func openPanel(byHover: Bool) {
+    /// 仅来源标记与 panelPresentedByHover 语义不同；`refreshData=false` 用于模态弹窗返回后
+    /// 原位恢复面板展示反馈，避免触发额外网络刷新。
+    private func openPanel(byHover: Bool, refreshData: Bool = true) {
         panelPresentedByHover = byHover
         dailySelectedIndex = nil
         cycleSelectedIndex = nil
-        if !preview { refresh(tokens: false); checkForUpdate() }
+        if !preview && refreshData { refresh(tokens: false); checkForUpdate() }
         // 打开即最新：dailySelectedIndex 重置与关闭期间的数据变化都在此刻落树。
         // 快照一致（含未选中日的干净状态）时沿用现树，秒开；脏（关闭期有变化）则先重建再显示。
         // 横幅语义与首次配置仍走 rebuildPanel 的既有守卫。
         if panelConfigured && updateConfirmation == nil {
             let snapshot = currentPanelSnapshot()
-            if panelDirty || snapshot != lastPanelSnapshot { buildPanel() }
+            if snapshot != lastPanelSnapshot { buildPanel(with: snapshot) }
             panelDirty = false
         } else {
             rebuildPanel()
@@ -5057,6 +5304,39 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             }
         }
         tracePopover(byHover ? "hover-open" : "open")
+    }
+
+    /// 模态连接设置 / 钥匙串授权弹窗会因 transient behavior 自动收起 popover；
+    /// 展示反馈提示后按触发上下文决定恢复策略：
+    /// - 同步模态返回（`.modalReturn`）：下一主队列 tick 激活应用并重展为常开面板，避免与
+    ///   `NSAlert` / `SecurityAgent` 退场竞争焦点导致 `.transient` popover 闪关或无法 Esc 关闭；
+    /// - 异步网络回调（`.asyncCallback`）：仅在应用仍活跃或面板已打开时展示/转常开，用户切走时不抢焦点打断。
+    private func presentPanelForFeedback(trigger: PanelFeedbackTrigger) {
+        switch panelFeedbackPresentationAction(
+            isPreview: preview,
+            isShown: popover.isShown,
+            presentedByHover: panelPresentedByHover,
+            trigger: trigger,
+            appIsActive: NSApp.isActive
+        ) {
+        case .none:
+            break
+        case .pin:
+            panelPresentedByHover = false
+            panelHoverController?.cancelPending()
+        case .reopen:
+            panelHoverController?.cancelPending()
+            if trigger == .modalReturn {
+                DispatchQueue.main.async { [weak self] in
+                    guard let self = self, !self.preview, !self.popover.isShown else { return }
+                    self.panelHoverController?.cancelPending()
+                    NSApp.activate(ignoringOtherApps: true)
+                    self.openPanel(byHover: false, refreshData: false)
+                }
+            } else {
+                openPanel(byHover: false, refreshData: false)
+            }
+        }
     }
 
     /// 状态栏图标的屏幕矩形（悬停几何与点击判定的共用基准）。
@@ -6901,19 +7181,65 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
                   title.toolTip?.contains("连接设置") == true, title.canBecomeKeyView else { fail("hidden title entry missing or inaccessible") }
             return title
         }
-        func expectSettingsDialog(_ trigger: () -> Void) {
+        func expectSettingsDialog(_ trigger: () -> Void, verifyEditShortcuts: Bool = false) {
             var inspected = false
             // A run-loop timer, not a main-queue block: NSAlert's nested modal loop
             // cannot re-enter the GCD block that started this fixture.
             let inspection = Timer(timeInterval: 0.1, repeats: true) { timer in
                 guard let modal = NSApp.modalWindow else { return }
+                let secureFields = fields(modal.contentView ?? NSView())
                 guard let content = modal.contentView,
                       buttons(content).contains(where: { $0.title == "取消" }),
-                      fields(content).count == 1 else { fail("settings dialog or secure field missing") }
+                      secureFields.count == 1,
+                      let secureField = secureFields.first else { fail("settings dialog or secure field missing") }
                 func containsTitle(_ view: NSView) -> Bool {
                     ((view as? NSTextField)?.stringValue == "连接设置") || view.subviews.contains(where: containsTitle)
                 }
                 guard containsTitle(content) else { fail("settings dialog title is misleading") }
+                if verifyEditShortcuts {
+                    // 校验标准 Edit 主菜单与模态弹窗内真实快捷键派发（⌘V 目标路由 + ⌘A 真实 sendEvent，不触碰系统剪贴板）
+                    guard let editMenu = NSApp.mainMenu?.items.dropFirst().first?.submenu else {
+                        fail("mainMenu Edit submenu missing")
+                    }
+                    let expected: [(Selector, String, NSEvent.ModifierFlags)] = [
+                        (Selector(("undo:")), "z", .command),
+                        (Selector(("redo:")), "z", [.command, .shift]),
+                        (#selector(NSText.cut(_:)), "x", .command),
+                        (#selector(NSText.copy(_:)), "c", .command),
+                        (#selector(NSText.paste(_:)), "v", .command),
+                        (#selector(NSText.selectAll(_:)), "a", .command),
+                    ]
+                    for (action, key, mask) in expected {
+                        guard let item = editMenu.items.first(where: { $0.action == action }),
+                              item.keyEquivalent == key,
+                              item.keyEquivalentModifierMask == mask else {
+                            fail("mainMenu Edit item missing or misconfigured: \(action)")
+                        }
+                    }
+                    guard modal.isKeyWindow else { fail("settings dialog did not become key window for keyboard shortcut check") }
+                    guard let editor = secureField.currentEditor(),
+                          modal.firstResponder === editor else {
+                        fail("secure field is not initial first responder with active editor")
+                    }
+                    secureField.stringValue = "glm-test-key"
+                    editor.selectedRange = NSRange(location: 0, length: 0)
+                    guard let pasteItem = editMenu.items.first(where: { $0.action == #selector(NSText.paste(_:)) }),
+                          let pasteTarget = NSApp.target(forAction: #selector(NSText.paste(_:)), to: nil, from: pasteItem) as AnyObject?,
+                          pasteTarget === editor else {
+                        fail("paste action does not resolve to secure field editor in modal dialog")
+                    }
+                    guard let cmdA = NSEvent.keyEvent(
+                        with: .keyDown, location: .zero, modifierFlags: .command,
+                        timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: modal.windowNumber,
+                        context: nil, characters: "a", charactersIgnoringModifiers: "a",
+                        isARepeat: false, keyCode: 0
+                    ) else { fail("failed to synthesize Cmd+A event") }
+                    NSApp.sendEvent(cmdA)
+                    guard editor.selectedRange == NSRange(location: 0, length: "glm-test-key".count) else {
+                        fail("Cmd+A via NSApp.sendEvent did not select secure field text (range=\(editor.selectedRange))")
+                    }
+                    secureField.stringValue = ""
+                }
                 inspected = true; timer.invalidate()
                 NSApp.stopModal(withCode: .alertSecondButtonReturn)
                 modal.orderOut(nil)
@@ -6930,7 +7256,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         }
         guard buttons(panelFooterSlot).allSatisfy({ $0.action != #selector(onConnectPlan) }),
               !buttons(panelRoot).contains(where: { $0.title == "修复连接" }) else { fail("normal state exposes connection controls") }
-        expectSettingsDialog { click(titleButton()) }
+        expectSettingsDialog({ click(titleButton()) }, verifyEditShortcuts: true)
         for error in [CredStore.keychainUnavailableMessage, CredStore.v2LockedMessage] {
             usage.quotaError = error; usage.resetCardsError = nil; rebuildPanel()
             guard let repair = buttons(panelRoot).first(where: { $0.title == "修复连接" }) else { fail("locked state has no repair entry") }
@@ -6951,7 +7277,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         usage.quotaError = nil; rebuildPanel()
         guard buttons(panelFooterSlot).allSatisfy({ $0.action != #selector(onConnectPlan) }) else { fail("footer setting button returned") }
         _ = titleButton()
-        print("GLM connection test: PASS (native control activation, title entry, dialog/cancel, footer removal, unlock/manual repair, automatic retry state)")
+        print("GLM connection test: PASS (native control activation, title entry, dialog/cancel, edit shortcuts, footer removal, unlock/manual repair, automatic retry state)")
         exit(0)
     }
 
@@ -7715,10 +8041,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         case .alertFirstButtonReturn:
             recordExplicitLoginChoice()
             applyLoginPreference(turningOn: turningOn)
+            let execName = ((Bundle.main.executablePath ?? "") as NSString).lastPathComponent
+            let procName = execName.isEmpty
+                ? GLMLaunchAgent.processName(forAppPath: Bundle.main.bundlePath)
+                : execName
             let spawned = GLMLaunchAgent.spawnExitHelper(
                 direction: turningOn ? .bootstrap : .bootoutThenOpen,
                 waitingPID: ProcessInfo.processInfo.processIdentifier,
-                appPath: Bundle.main.bundlePath)
+                appPath: Bundle.main.bundlePath,
+                processName: procName)
             guard spawned else {
                 setUpdateMessage("无法安排受控重启，已仅保存偏好（下次登录生效）", dismissAfter: 6)
                 return
@@ -7755,16 +8086,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         let systemOK = systemLocked && CredStore.unlockZCodeKey()
         if savedOK || systemOK {
             setUpdateMessage("凭据已解锁，正在恢复自动读取", dismissAfter: 4)
+            presentPanelForFeedback(trigger: .modalReturn)
             refresh(tokens: true, manual: true)
         } else {
             setUpdateMessage("钥匙串解锁被拒绝，可重试或点击顶部「GLM 用量」打开连接设置", dismissAfter: 8)
+            presentPanelForFeedback(trigger: .modalReturn)
         }
     }
 
     @objc private func onConnectPlan() {
         guard !connectingPlan else { return }
         if !preview && ProcessInfo.processInfo.environment[CredStore.envKey]?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false {
-            setUpdateMessage("当前由 GLM_API_KEY 指定套餐，请先移除该环境变量再连接", dismissAfter: 6); return
+            setUpdateMessage("当前由 GLM_API_KEY 指定套餐，请先移除该环境变量再连接", dismissAfter: 6)
+            presentPanelForFeedback(trigger: .modalReturn)
+            return
         }
         NSApp.activate(ignoringOtherApps: true)
         let alert = NSAlert()
@@ -7795,6 +8130,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             CredStore.forgetSavedKey()
             bindHistoryContext(nil)
             setUpdateMessage("已断开连接，改用 ZCode 凭据自动读取", dismissAfter: 5)
+            presentPanelForFeedback(trigger: .modalReturn)
             refresh(tokens: true, manual: true)
             return
         }
@@ -7806,21 +8142,32 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         guard response == .alertFirstButtonReturn else { return }
         let key = field.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
         field.stringValue = ""
-        guard !key.isEmpty else { setUpdateMessage("请输入套餐 API Key", dismissAfter: 4); return }
+        guard !key.isEmpty else {
+            setUpdateMessage("请输入套餐 API Key", dismissAfter: 4)
+            presentPanelForFeedback(trigger: .modalReturn)
+            return
+        }
         guard !key.unicodeScalars.contains(where: { CharacterSet.whitespacesAndNewlines.union(.controlCharacters).contains($0) }) else {
-            setUpdateMessage("请只粘贴套餐 API Key", dismissAfter: 4); return
+            setUpdateMessage("请只粘贴套餐 API Key", dismissAfter: 4)
+            presentPanelForFeedback(trigger: .modalReturn)
+            return
         }
         connectingPlan = true
         setUpdateMessage("正在验证套餐…")
+        presentPanelForFeedback(trigger: .modalReturn)
         Fetcher.fetchQuota(apiKey: key, rawKey: true) { [weak self] result in
             DispatchQueue.main.async {
                 guard let self = self else { return }
                 self.connectingPlan = false
                 switch GLMPlanConnection.commit(result, key: key, save: { GLMPlanKeychain.save($0) }) {
                 case .invalid:
-                    self.setUpdateMessage("验证失败，请检查套餐 API Key 和网络后重试", dismissAfter: 8); return
+                    self.setUpdateMessage("验证失败，请检查套餐 API Key 和网络后重试", dismissAfter: 8)
+                    self.presentPanelForFeedback(trigger: .asyncCallback)
+                    return
                 case .saveFailed:
-                    self.setUpdateMessage("无法保存到钥匙串，请解锁或允许访问后重试", dismissAfter: 8); return
+                    self.setUpdateMessage("无法保存到钥匙串，请解锁或允许访问后重试", dismissAfter: 8)
+                    self.presentPanelForFeedback(trigger: .asyncCallback)
+                    return
                 case .connected: break
                 }
                 let changed = self.planCredential != SHA256.hash(data: Data(key.utf8)) || !CredStore.isSavedKeyActive
@@ -7839,6 +8186,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
                 self.lastAttemptAt = Date()
                 self.applyQuota(result)
                 self.setUpdateMessage("套餐已连接，正在刷新", dismissAfter: 5)
+                self.presentPanelForFeedback(trigger: .asyncCallback)
                 self.refresh(tokens: true, manual: true)
             }
         }
@@ -8107,7 +8455,8 @@ func onceMode() {
     for (label, from) in [("today", dayStart), ("7d", now.addingTimeInterval(-7 * 86400)),
                           ("30d", now.addingTimeInterval(-30 * 86400))] {
         group.enter()
-        Fetcher.fetchModelUsage(apiKey: key, from: from, to: now, includeLocal: !CredStore.isSavedKeyActive, rawKey: CredStore.isSavedKeyActive) { r, _, _, err in
+        Fetcher.fetchModelUsage(apiKey: key, from: from, to: now, includeLocal: !CredStore.isSavedKeyActive,
+                                rawKey: CredStore.isSavedKeyActive, parseDaily: false) { r, _, _, err in
             if let r = r {
                 acc.update { current in
                     switch label {
@@ -8594,7 +8943,7 @@ enum GLMOfflineRegression {
             try expect(boundarySeven?.requests == 2 && boundarySeven?.decodeSamples == 2
                        && boundarySeven?.decodeTps == 20 && boundarySeven?.avgTtftMs == 150,
                        "rolling 7-day window lost the previous day's tail")
-            // 11. 一次连接批量读三周期（生产 refreshLocalModelStats 路径）：与逐周期独立 load
+            // 11. 单次 SQL 扫描批量读三周期（生产 refreshLocalModelStats 路径）：与逐周期独立 load
             //     逐字节一致（同库同查询同累计，口径红线）
             let batchedStats = try GLMLocalModelStats.loadAll(now: now, databasePath: statsPath, calendar: calendar)
             let thirtyStats = try GLMLocalModelStats.load(from: now.addingTimeInterval(-30 * 86_400), to: now,
@@ -8602,6 +8951,52 @@ enum GLMOfflineRegression {
             try expect(batchedStats.count == 3 && batchedStats[.today] == todayStats
                        && batchedStats[.sevenDays] == sevenStats && batchedStats[.thirtyDays] == thirtyStats,
                        "single-connection batched stats must match per-period loads byte for byte")
+            // 11b. 跨周期大小写首现不同 + 边界时间戳精确匹配（独立 fixture，证明三累加器互不污染 order/displayName）
+            let multiPeriodPath = root.appendingPathComponent("local-stats-multi-period.sqlite").path
+            var multiPeriodDB: OpaquePointer?
+            try expect(sqlite3_open(multiPeriodPath, &multiPeriodDB) == SQLITE_OK, "cannot create multi-period stats fixture")
+            defer { sqlite3_close(multiPeriodDB) }
+            try expect(sqlite3_exec(multiPeriodDB, """
+                CREATE TABLE model_usage (id INTEGER PRIMARY KEY, started_at INTEGER, model_id TEXT, status TEXT,
+                    cancelled_by_user INTEGER, output_tokens INTEGER, first_token_at INTEGER, completed_at INTEGER,
+                    time_to_first_token_ms INTEGER, input_tokens INTEGER,
+                    cache_read_input_tokens INTEGER, cache_creation_input_tokens INTEGER);
+                """, nil, nil, nil) == SQLITE_OK, "cannot create multi-period stats table")
+            func insertMulti(_ id: Int, _ startedAt: Date, _ model: String, _ output: Int, _ input: Int) throws {
+                let ts = Int64(startedAt.timeIntervalSince1970 * 1000)
+                let sql = """
+                    INSERT INTO model_usage VALUES (\(id), \(ts), '\(model)', 'completed', 0, \(output),
+                        \(ts), \(ts + 1000), 500, \(input), \(input / 2), 0);
+                    """
+                try expect(sqlite3_exec(multiPeriodDB, sql, nil, nil, nil) == SQLITE_OK, "cannot insert multi-period row \(id)")
+            }
+            let sevenStartDay = calendar.startOfDay(for: GLMLocalModelStats.Period.sevenDays.windowStart(now: now, calendar: calendar))
+            let thirtyStartDay = calendar.startOfDay(for: GLMLocalModelStats.Period.thirtyDays.windowStart(now: now, calendar: calendar))
+            // 30d 边界外（-1ms）与边界整点（首现 lowercase "glm-5"）
+            try insertMulti(1, thirtyStartDay.addingTimeInterval(-0.001), "out-of-window", 50, 100)
+            try insertMulti(2, thirtyStartDay, "glm-5", 100, 200)
+            // 7d 边界外（-1ms，仅进 30d）与边界整点（7d 首现 Title Case "Glm-5"）
+            try insertMulti(3, sevenStartDay.addingTimeInterval(-0.001), "edge-30d-only", 60, 120)
+            try insertMulti(4, sevenStartDay, "Glm-5", 200, 400)
+            // today 边界外（-1ms，进 7d/30d）与边界整点（today 首现 UPPER "GLM-5"）
+            try insertMulti(5, todayStart.addingTimeInterval(-0.001), "edge-7d-only", 70, 140)
+            try insertMulti(6, todayStart, "GLM-5", 300, 600)
+            let multiBatch = try GLMLocalModelStats.loadAll(now: now, databasePath: multiPeriodPath, calendar: calendar)
+            let multiToday = try GLMLocalModelStats.load(from: GLMLocalModelStats.Period.today.windowStart(now: now, calendar: calendar), to: now, databasePath: multiPeriodPath, calendar: calendar)
+            let multiSeven = try GLMLocalModelStats.load(from: GLMLocalModelStats.Period.sevenDays.windowStart(now: now, calendar: calendar), to: now, databasePath: multiPeriodPath, calendar: calendar)
+            let multiThirty = try GLMLocalModelStats.load(from: GLMLocalModelStats.Period.thirtyDays.windowStart(now: now, calendar: calendar), to: now, databasePath: multiPeriodPath, calendar: calendar)
+            try expect(multiBatch[.today] == multiToday
+                       && multiBatch[.sevenDays] == multiSeven
+                       && multiBatch[.thirtyDays] == multiThirty,
+                       "single-scan loadAll diverged from independent load on cross-period case/boundary fixture")
+            try expect(multiBatch[.thirtyDays]?.rows.first(where: { $0.name.lowercased() == "glm-5" })?.name == "glm-5"
+                       && multiBatch[.sevenDays]?.rows.first(where: { $0.name.lowercased() == "glm-5" })?.name == "Glm-5"
+                       && multiBatch[.today]?.rows.first(where: { $0.name.lowercased() == "glm-5" })?.name == "GLM-5",
+                       "each period must preserve its own first-seen model displayName casing")
+            try expect(multiBatch[.thirtyDays]?.rows.contains(where: { $0.name == "out-of-window" }) == false
+                       && multiBatch[.sevenDays]?.rows.contains(where: { $0.name == "edge-30d-only" }) == false
+                       && multiBatch[.today]?.rows.contains(where: { $0.name == "edge-7d-only" }) == false,
+                       "period lower-bound timestamps leaked across windows")
             // 8c. 全部模型无缓存活动 → 整体行命中率也为 nil（独立 fixture 库）
             let overallNilPath = root.appendingPathComponent("local-stats-overall-nil.sqlite").path
             var overallNilDB: OpaquePointer?
@@ -9695,12 +10090,15 @@ enum GLMOfflineRegression {
 
             // zai_cn 键族（2026-11-24 ZCode 登录体系迁移）：旧 bigmodel 键缺席时回退 zai_cn，旧文件不回归
             let zaiTokenRecord = ["oauth:zai_cn:access_token": fixtureV1, "oauth:zai_cn:user_info": fixtureInfo]
-            try expect(CredStore.resolvePlanCredential(record: zaiTokenRecord, secret: fixtureSecret).key == "fixture-token", "zai_cn access_token 充当监控 Bearer 凭证")
-            try expect(CredStore.zcodeAccountEmail(record: zaiTokenRecord, secret: fixtureSecret) == "user@example.com", "zai_cn user_info 邮箱可读")
+            // zai_cn 键族（2026-11-24 ZCode 登录体系迁移）：上游 v1.6.3 起定性 zai token 不作
+            // bigmodel monitor/reset 凭证（候选链 api-key > bigmodel 直连 > linked_bigmodel），
+            // 纯 zai_cn 记录报缺失；键族判定（monitorHost）仍保留供 z.ai 平台将来接通
+            try expect(CredStore.resolvePlanCredential(record: zaiTokenRecord, secret: fixtureSecret).error == CredStore.missingPlanMessage, "纯 zai_cn 不作 bigmodel monitor 凭证（上游语义）")
+            try expect(CredStore.zcodeAccountEmail(record: zaiTokenRecord, secret: fixtureSecret) == nil, "zai_cn user_info 不作邮箱源（上游语义）")
             let zaiIdentityRecord = ["oauth:zai_cn:access_token": fixtureV1, "oauth:zai_cn:user_info": identityInfo]
-            try expect(CredStore.oauthHistoryIdentity(record: zaiIdentityRecord, secret: fixtureSecret) == "fixture-acct-1", "zai_cn 身份可证")
+            try expect(CredStore.oauthHistoryIdentity(record: zaiIdentityRecord, secret: fixtureSecret) == nil, "纯 zai_cn 无可证历史身份（上游语义）")
             let zaiReset = CredStore.resolveResetCredential(record: ["zcodejwttoken": fixtureV1, "oauth:zai_cn:access_token": fixtureV1], secret: fixtureSecret)
-            try expect(zaiReset.tokens?.jwt == "fixture-token" && zaiReset.tokens?.maas == "fixture-token", "重置卡凭证走 zai_cn 回退")
+            try expect(zaiReset.tokens == nil, "重置卡凭证不做 zai_cn 回退（上游语义）")
             // 旧键优先：两族并存时 bigmodel 胜出（zai_cn 候选即使损坏也不干扰）
             let bothRecord = ["oauth:bigmodel:access_token": fixtureV1,
                               "oauth:zai_cn:access_token": "enc:v2:os:deadbeefdeadbeefdeadbeef:notbase64!"]
@@ -9786,6 +10184,152 @@ enum GLMOfflineRegression {
             try expect(mixedPlan.key == nil && mixedPlan.error == CredStore.newCredentialMessage, "v2 account silently fell back")
             let preferredLegacy = ["coding-plan:api-key:bigmodel": fixtureV1, "coding-plan:api-key:zai": "enc:v2:os:fixture:opaque"]
             try expect(CredStore.resolvePlanCredential(record: preferredLegacy, secret: fixtureSecret).key == "fixture-token", "lower-priority v2 hid usable legacy API key")
+
+            // ZCode 4.0 zai_cn 关联 BigModel（oauth:linked_bigmodel）全路径离线自测：
+            // 覆盖纯函数解析、enc:v1/enc:v2:os 凭据与重置卡解析、customerId 隔离、错误分类、
+            // 禁止高优先级静默降级、以及不从 oauth:zai_cn:user_info 误读邮箱。
+            func sealV1(_ plain: String) throws -> String {
+                let box = try AES.GCM.seal(Data(plain.utf8), using: fixtureKey)
+                return "enc:v1:" + b64url(Data(box.nonce)) + "." + b64url(box.tag) + "." + b64url(box.ciphertext)
+            }
+            func sealV2OS(_ plain: String) throws -> String {
+                let box = try AES.GCM.seal(Data(plain.utf8), using: SymmetricKey(data: v2Key))
+                return "enc:v2:os:" + CredStore.sha256HexPrefix(v2Key, 24) + ":"
+                    + b64url(Data(box.nonce)) + "." + b64url(box.tag) + "." + b64url(box.ciphertext)
+            }
+            // 纯函数解析边界
+            try expect(GLMLinkedBigModel.parse(#"{"userId":"u1","customerId":" cust-42 ","accessToken":" bm-tok-1 "}"#)
+                       == GLMLinkedBigModelPayload(accessToken: "bm-tok-1", customerId: "cust-42"), "linked_bigmodel parse normal failed")
+            try expect(GLMLinkedBigModel.parse(#"{"userId":"u1","accessToken":"bm-tok-2"}"#)
+                       == GLMLinkedBigModelPayload(accessToken: "bm-tok-2", customerId: nil), "linked_bigmodel missing customerId failed")
+            try expect(GLMLinkedBigModel.parse(#"{"customerId":"   ","accessToken":"bm-tok-3"}"#)
+                       == GLMLinkedBigModelPayload(accessToken: "bm-tok-3", customerId: nil), "linked_bigmodel blank customerId must be nil")
+            try expect(GLMLinkedBigModel.parse(#"{"customerId":"cust-42","accessToken":"   "}"#) == nil, "linked_bigmodel blank accessToken must fail")
+            try expect(GLMLinkedBigModel.parse(#"{"customerId":"cust-42"}"#) == nil, "linked_bigmodel missing accessToken must fail")
+            try expect(GLMLinkedBigModel.parse(#"{"customerId":"cust-42","accessToken":"tok with space"}"#) == nil, "linked_bigmodel inner space accessToken must fail")
+            try expect(GLMLinkedBigModel.parse("{\"customerId\":\"cust-42\",\"accessToken\":\"tok\\nline\"}") == nil, "linked_bigmodel inner newline accessToken must fail")
+            try expect(GLMLinkedBigModel.parse(#"{"customerId":"cust-42","accessToken":12345}"#) == nil, "linked_bigmodel numeric accessToken must fail")
+            try expect(GLMLinkedBigModel.parse(#"{"customerId":12345,"accessToken":"bm-tok-numcust"}"#)
+                       == GLMLinkedBigModelPayload(accessToken: "bm-tok-numcust", customerId: nil), "linked_bigmodel numeric customerId must be ignored")
+            try expect(GLMLinkedBigModel.parse(#"["not-an-object"]"#) == nil, "linked_bigmodel non-object JSON must fail")
+            try expect(GLMLinkedBigModel.parse("not-json") == nil, "linked_bigmodel invalid JSON must fail")
+
+            let linkedJSONWithCust = #"{"userId":"zai-u1","customerId":"cust-linked-1","accessToken":"linked-bm-token"}"#
+            let linkedJSONNoCust = #"{"userId":"zai-u1","accessToken":"linked-bm-token-nocust"}"#
+            let linkedV1 = try sealV1(linkedJSONWithCust)
+            let linkedV1NoCust = try sealV1(linkedJSONNoCust)
+            let linkedV2OS = try sealV2OS(linkedJSONWithCust)
+            let linkedV2InvalidJSON = try sealV2OS("{broken-json")
+            let linkedV2EmptyToken = try sealV2OS(#"{"customerId":"cust-1","accessToken":"  "}"#)
+            let zaiUserInfoV1 = try sealV1(userEmailJSON)
+            let jwtV1 = try sealV1("linked-jwt-token")
+            let jwtV2OS = try sealV2OS("linked-jwt-v2")
+
+            // enc:v1 正常解析 + customerId 同源身份 + 重置卡 + 不误读 zai_cn 邮箱
+            let linkedRecordV1: [String: String] = [
+                GLMLinkedBigModel.credentialKey: linkedV1,
+                "zcodejwttoken": jwtV1,
+                "oauth:zai_cn:access_token": fixtureV1,
+                "oauth:zai_cn:user_info": zaiUserInfoV1
+            ]
+            let linkedTypedV1 = CredStore.resolvePlanCredentialTyped(record: linkedRecordV1, secret: fixtureSecret)
+            try expect(linkedTypedV1.key == "linked-bm-token" && linkedTypedV1.error.isEmpty && linkedTypedV1.mode == .oauth
+                       && linkedTypedV1.isLinkedOAuth && linkedTypedV1.oauthHistoryIdentity == "cust-linked-1", "linked_bigmodel v1 typed resolve failed")
+            try expect(linkedTypedV1.context == GLMQuotaHistoryContext.oauthLinked(customerId: "cust-linked-1"),
+                       "linked_bigmodel customerId partition must use isolated oauthLinked domain")
+            try expect(GLMQuotaHistoryContext.oauthLinked(customerId: "cust-linked-1").partition != GLMQuotaHistoryContext.oauth(userInfoId: "cust-linked-1").partition,
+                       "oauthLinked customerId partition must be isolated from direct oauth userInfoId")
+            try expect(GLMQuotaHistoryContext.oauthLinked(customerId: "cust-linked-1").partition != GLMQuotaHistoryContext.apiKey("cust-linked-1").partition,
+                       "oauthLinked customerId partition must be isolated from apiKey")
+            try expect(CredStore.oauthHistoryIdentity(record: linkedRecordV1, secret: fixtureSecret) == "cust-linked-1",
+                       "oauthHistoryIdentity linked_bigmodel customerId mismatch")
+            let linkedResetV1 = CredStore.resolveResetCredential(record: linkedRecordV1, secret: fixtureSecret)
+            try expect(linkedResetV1.tokens?.jwt == "linked-jwt-token" && linkedResetV1.tokens?.maas == "linked-bm-token" && linkedResetV1.error.isEmpty,
+                       "linked_bigmodel v1 reset credential failed")
+            try expect(linkedTypedV1.context?.mayAttributeReset(planCredential: "linked-bm-token", resetCredential: "linked-bm-token") == true,
+                       "linked_bigmodel same-token reset must be attributable")
+            try expect(linkedTypedV1.context?.mayAttributeReset(planCredential: "linked-bm-token-rotated", resetCredential: "linked-bm-token") == false,
+                       "linked_bigmodel rotated token reset must not be attributable")
+            try expect(GLMQuotaHistoryContext.apiKey("sk-key").mayAttributeReset(planCredential: "sk-key", resetCredential: "linked-bm-token") == false,
+                       "apiKey plan must never attribute linked_bigmodel reset card")
+            try expect(GLMQuotaHistoryContext.apiKey("linked-bm-token").mayAttributeReset(planCredential: "linked-bm-token", resetCredential: "linked-bm-token") == false,
+                       "apiKey mode must never attribute reset even with identical token")
+            try expect(CredStore.zcodeAccountEmail(record: linkedRecordV1, secret: fixtureSecret) == nil,
+                       "zai_cn user_info must never be misread as BigModel email")
+
+            // customerId 缺失时退回本进程会话历史（partition == nil）
+            let linkedTypedNoCust = CredStore.resolvePlanCredentialTyped(record: [GLMLinkedBigModel.credentialKey: linkedV1NoCust], secret: fixtureSecret)
+            try expect(linkedTypedNoCust.key == "linked-bm-token-nocust" && linkedTypedNoCust.mode == .oauth
+                       && linkedTypedNoCust.oauthHistoryIdentity == nil && linkedTypedNoCust.context == .oauth
+                       && linkedTypedNoCust.context?.partition == nil, "linked_bigmodel missing customerId must fall back to session history")
+
+            // enc:v2:os 注入 systemKey 正常解析与重置卡解析
+            let linkedRecordV2: [String: String] = [GLMLinkedBigModel.credentialKey: linkedV2OS, "zcodejwttoken": jwtV2OS]
+            let linkedTypedV2 = CredStore.resolvePlanCredentialTyped(record: linkedRecordV2, systemKey: v2Key)
+            try expect(linkedTypedV2.key == "linked-bm-token" && linkedTypedV2.mode == .oauth && linkedTypedV2.oauthHistoryIdentity == "cust-linked-1",
+                       "linked_bigmodel v2 os typed resolve failed")
+            let linkedResetV2 = CredStore.resolveResetCredential(record: linkedRecordV2, systemKey: v2Key)
+            try expect(linkedResetV2.tokens?.jwt == "linked-jwt-v2" && linkedResetV2.tokens?.maas == "linked-bm-token",
+                       "linked_bigmodel v2 os reset credential failed")
+
+            // 错误分类：enc:v2:env:、enc:v2:os: 未授权、已解锁仍失败、非法 JSON、空 accessToken
+            try expect(CredStore.resolvePlanCredential(record: [GLMLinkedBigModel.credentialKey: "enc:v2:env:fixture:opaque"]).error == CredStore.newCredentialMessage,
+                       "linked_bigmodel v2 env not classified")
+            try expect(CredStore.resolveResetCredential(record: ["zcodejwttoken": jwtV1, GLMLinkedBigModel.credentialKey: "enc:v2:env:fixture:opaque"], secret: fixtureSecret).error == CredStore.newCredentialMessage,
+                       "linked_bigmodel reset v2 env not classified")
+            try expect(CredStore.resolvePlanCredential(record: [GLMLinkedBigModel.credentialKey: "enc:v2:os:fixture:opaque"], systemKey: nil).error == CredStore.v2LockedMessage,
+                       "linked_bigmodel v2 locked not classified")
+            try expect(CredStore.resolvePlanCredential(record: [GLMLinkedBigModel.credentialKey: "enc:v2:os:fixture:opaque"], systemKey: Data()).error == CredStore.newCredentialMessage,
+                       "linked_bigmodel v2 unlocked-but-failed not classified")
+            try expect(CredStore.resolveResetCredential(record: ["zcodejwttoken": jwtV2OS, GLMLinkedBigModel.credentialKey: "enc:v2:os:fixture:opaque"], systemKey: nil).error == CredStore.v2LockedMessage,
+                       "linked_bigmodel reset v2 locked not classified")
+            try expect(CredStore.resolveResetCredential(record: ["zcodejwttoken": jwtV2OS, GLMLinkedBigModel.credentialKey: "enc:v2:os:fixture:opaque"], systemKey: Data()).error == CredStore.newCredentialMessage,
+                       "linked_bigmodel reset v2 unlocked-but-failed not classified")
+            // enc:v2:os 解密成功但 JSON 非法或 accessToken 为空 → missingPlanMessage / 登录凭证不可读（不得误报 v2 锁定/格式升级）
+            try expect(CredStore.resolvePlanCredential(record: [GLMLinkedBigModel.credentialKey: linkedV2InvalidJSON], systemKey: v2Key).error == CredStore.missingPlanMessage,
+                       "linked_bigmodel invalid JSON misclassified")
+            try expect(CredStore.resolvePlanCredential(record: [GLMLinkedBigModel.credentialKey: linkedV2EmptyToken], systemKey: v2Key).error == CredStore.missingPlanMessage,
+                       "linked_bigmodel empty accessToken misclassified")
+            let resetBadJSON = CredStore.resolveResetCredential(record: ["zcodejwttoken": jwtV2OS, GLMLinkedBigModel.credentialKey: linkedV2InvalidJSON], systemKey: v2Key)
+            try expect(resetBadJSON.tokens == nil && resetBadJSON.error != CredStore.v2LockedMessage && resetBadJSON.error != CredStore.newCredentialMessage,
+                       "linked_bigmodel reset invalid JSON misclassified as v2 failure")
+            let resetEmptyTok = CredStore.resolveResetCredential(record: ["zcodejwttoken": jwtV2OS, GLMLinkedBigModel.credentialKey: linkedV2EmptyToken], systemKey: v2Key)
+            try expect(resetEmptyTok.tokens == nil && resetEmptyTok.error != CredStore.v2LockedMessage && resetEmptyTok.error != CredStore.newCredentialMessage,
+                       "linked_bigmodel reset empty accessToken misclassified as v2 failure")
+
+            // 优先级与禁止静默降级：高优先级存在且为 enc:v2: 未授权或 env 时，绝不降级读 oauth:linked_bigmodel
+            let directOverLinked = ["oauth:bigmodel:access_token": fixtureV1, GLMLinkedBigModel.credentialKey: linkedV1]
+            try expect(CredStore.resolvePlanCredential(record: directOverLinked, secret: fixtureSecret).key == "fixture-token",
+                       "oauth:bigmodel:access_token must take priority over linked_bigmodel")
+            let lockedDirectOverLinked = ["oauth:bigmodel:access_token": "enc:v2:os:fixture:opaque", GLMLinkedBigModel.credentialKey: linkedV1]
+            try expect(CredStore.resolvePlanCredential(record: lockedDirectOverLinked, secret: fixtureSecret, systemKey: nil).error == CredStore.v2LockedMessage,
+                       "locked oauth:bigmodel:access_token silently fell back to linked_bigmodel")
+            try expect(CredStore.resolveResetCredential(record: ["zcodejwttoken": jwtV1, "oauth:bigmodel:access_token": "enc:v2:os:fixture:opaque", GLMLinkedBigModel.credentialKey: linkedV1], secret: fixtureSecret, systemKey: nil).error == CredStore.v2LockedMessage,
+                       "locked reset oauth:bigmodel:access_token silently fell back to linked_bigmodel")
+            try expect(CredStore.oauthHistoryIdentity(record: lockedDirectOverLinked, secret: fixtureSecret, systemKey: nil) == nil,
+                       "locked oauth:bigmodel:access_token leaked linked_bigmodel identity")
+            let lockedApiOverLinked = ["coding-plan:api-key:bigmodel": "enc:v2:os:fixture:opaque", GLMLinkedBigModel.credentialKey: linkedV1]
+            try expect(CredStore.resolvePlanCredential(record: lockedApiOverLinked, secret: fixtureSecret, systemKey: nil).error == CredStore.v2LockedMessage,
+                       "locked preferredApiKey silently fell back to linked_bigmodel")
+            let envDirectOverLinked = ["oauth:bigmodel:access_token": "enc:v2:env:fixture:opaque", GLMLinkedBigModel.credentialKey: linkedV1]
+            try expect(CredStore.resolvePlanCredential(record: envDirectOverLinked, secret: fixtureSecret).error == CredStore.newCredentialMessage,
+                       "v2 env oauth:bigmodel:access_token silently fell back to linked_bigmodel")
+            // 高优先级存在损坏 enc:v1: 或纯空白字符串时绝不降级到 oauth:linked_bigmodel
+            try expect(CredStore.resolvePlanCredential(record: ["coding-plan:api-key:bigmodel": "enc:v1:broken", GLMLinkedBigModel.credentialKey: linkedV1], secret: fixtureSecret).error == CredStore.missingPlanMessage,
+                       "corrupted v1 preferredApiKey silently fell back to linked_bigmodel")
+            try expect(CredStore.resolvePlanCredential(record: ["oauth:bigmodel:access_token": "enc:v1:broken", GLMLinkedBigModel.credentialKey: linkedV1], secret: fixtureSecret).error == CredStore.missingPlanMessage,
+                       "corrupted v1 oauth:bigmodel:access_token silently fell back to linked_bigmodel")
+            try expect(CredStore.resolvePlanCredential(record: ["oauth:bigmodel:access_token": "   ", GLMLinkedBigModel.credentialKey: linkedV1], secret: fixtureSecret).error == CredStore.missingPlanMessage,
+                       "whitespace oauth:bigmodel:access_token silently fell back to linked_bigmodel")
+            try expect(CredStore.resolveResetCredential(record: ["zcodejwttoken": jwtV1, "oauth:bigmodel:access_token": "enc:v1:broken", GLMLinkedBigModel.credentialKey: linkedV1], secret: fixtureSecret).tokens == nil,
+                       "corrupted v1 reset oauth:bigmodel:access_token silently fell back to linked_bigmodel")
+            try expect(CredStore.resolveResetCredential(record: ["zcodejwttoken": jwtV1, "oauth:bigmodel:access_token": "   ", GLMLinkedBigModel.credentialKey: linkedV1], secret: fixtureSecret).tokens == nil,
+                       "whitespace reset oauth:bigmodel:access_token silently fell back to linked_bigmodel")
+            // resolveResetCredential 单边 enc:v2:os: 未授权 + 另一边 enc:v1: 正常
+            try expect(CredStore.resolveResetCredential(record: ["zcodejwttoken": "enc:v2:os:fixture:opaque", GLMLinkedBigModel.credentialKey: linkedV1], secret: fixtureSecret, systemKey: nil).error == CredStore.v2LockedMessage,
+                       "reset jwt v2 locked + linked v1 ok must report v2LockedMessage")
+            try expect(CredStore.resolveResetCredential(record: ["zcodejwttoken": jwtV1, GLMLinkedBigModel.credentialKey: "enc:v2:os:fixture:opaque"], secret: fixtureSecret, systemKey: nil).error == CredStore.v2LockedMessage,
+                       "reset jwt v1 ok + linked v2 locked must report v2LockedMessage")
 
             try expect(CredStore.resolveAccountEmail(envValue: "sk-key", credentialKeyCandidates: 0,
                        oauthAccessToken: "token", userInfoJSON: userEmailJSON) == nil,
@@ -9880,13 +10424,95 @@ enum GLMOfflineRegression {
             try expect(offScript.contains("launchctl bootout") && offScript.contains("open -n \"$app\"")
                        && !offScript.contains("bootstrap") && offScript.contains("gui/$(id -u)/$label"),
                        "OFF 方向 helper 缺 bootout 或拉回")
-            // plist 定义与历史版本/update.sh 恢复分支同款：RunAtLoad + KeepAlive 仅非正常退出复活
-            let fixturePlist = GLMLaunchAgent.plistContent(executablePath: "/tmp/fixture/GlmUsage.app/Contents/MacOS/GlmUsage")
-            try expect(fixturePlist.contains("<key>Label</key><string>com.local.glm-usage</string>")
-                       && fixturePlist.contains("<key>RunAtLoad</key><true/>")
-                       && fixturePlist.contains("<key>SuccessfulExit</key><false/>")
-                       && fixturePlist.contains("/tmp/fixture/GlmUsage.app/Contents/MacOS/GlmUsage"),
+            // plist 定义与历史版本/update.sh 恢复分支同款：RunAtLoad + KeepAlive 仅非正常退出复活；
+            // 使用 PropertyListSerialization 结构化生成，路径含 XML 特殊字符亦必须合法可解析。
+            let standardExec = "/tmp/fixture/GlmUsage.app/Contents/MacOS/GlmUsage"
+            let fixturePlist = GLMLaunchAgent.plistContent(executablePath: standardExec)
+            let parsedFixture = try PropertyListSerialization.propertyList(
+                from: Data(fixturePlist.utf8), options: [], format: nil) as? [String: Any]
+            let fixtureKeepAlive = parsedFixture?["KeepAlive"] as? [String: Any]
+            try expect(parsedFixture?["Label"] as? String == GLMLaunchAgent.label
+                       && (parsedFixture?["ProgramArguments"] as? [String]) == [standardExec]
+                       && (parsedFixture?["RunAtLoad"] as? Bool) == true
+                       && (fixtureKeepAlive?["SuccessfulExit"] as? Bool) == false
+                       && fixturePlist.contains("<true/>") && fixturePlist.contains("<false/>"),
                        "LaunchAgent plist 定义漂移")
+            let specialExec = "/tmp/Apps & <Test>/\"Glm\"'s/GlmUsage.app/Contents/MacOS/GlmUsage"
+            let specialPlist = GLMLaunchAgent.plistContent(executablePath: specialExec)
+            let parsedSpecial = try PropertyListSerialization.propertyList(
+                from: Data(specialPlist.utf8), options: [], format: nil) as? [String: Any]
+            try expect((parsedSpecial?["ProgramArguments"] as? [String]) == [specialExec]
+                       && specialPlist.contains("&amp;") && specialPlist.contains("&lt;") && specialPlist.contains("&gt;"),
+                       "LaunchAgent plist 未正确转义路径中的 XML 特殊字符")
+            let specialPlistURL = root.appendingPathComponent("special-agent.plist")
+            try specialPlist.write(to: specialPlistURL, atomically: true, encoding: .utf8)
+            let lintProc = Process()
+            lintProc.executableURL = URL(fileURLWithPath: "/usr/bin/plutil")
+            lintProc.arguments = ["-lint", specialPlistURL.path]
+            lintProc.standardOutput = FileHandle.nullDevice
+            lintProc.standardError = FileHandle.nullDevice
+            try lintProc.run()
+            lintProc.waitUntilExit()
+            try expect(lintProc.terminationStatus == 0, "含特殊字符路径的 LaunchAgent plist 未通过 plutil -lint")
+            // helper 参数构造：传入 /Applications/GlmUsage.app 时 $6（pgrep -x 进程名）必须为 GlmUsage 而非 GlmUsage.app
+            try expect(GLMLaunchAgent.processName(forAppPath: "/Applications/GlmUsage.app") == "GlmUsage"
+                       && GLMLaunchAgent.processName(forAppPath: "/Applications/GlmUsage.app/Contents/MacOS/GlmUsage") == "GlmUsage",
+                       "processName(forAppPath:) 未正确剥离 .app 后缀")
+            let helperArgsDefault = GLMLaunchAgent.helperArguments(
+                direction: .bootstrap, waitingPID: 12345, appPath: "/Applications/GlmUsage.app",
+                plistPath: "/tmp/p.plist", resultLogPath: "/tmp/r.log", maxPolls: 50)
+            try expect(helperArgsDefault.count == 10
+                       && helperArgsDefault[3] == "12345"
+                       && helperArgsDefault[5] == "/Applications/GlmUsage.app"
+                       && helperArgsDefault[7] == GLMLaunchAgent.label
+                       && helperArgsDefault[8] == "GlmUsage"
+                       && helperArgsDefault[9] == "50",
+                       "helperArguments 传入 .app 路径时 $6 必须为真实进程名 GlmUsage")
+            let helperArgsExplicit = GLMLaunchAgent.helperArguments(
+                direction: .bootoutThenOpen, waitingPID: 54321, appPath: "/Applications/GlmUsage.app",
+                processName: "GlmUsage", plistPath: "/tmp/p.plist", resultLogPath: "/tmp/r.log", maxPolls: 25)
+            try expect(helperArgsExplicit[8] == "GlmUsage" && helperArgsExplicit[9] == "25",
+                       "helperArguments 显式进程名与轮询上限未透传")
+            // 并发锁自测：GLMKeychainLock 互斥无死锁 + CredStore.savedKey 并发读写无竞争（先用假值占位，绝不触碰真实 Keychain）
+            var activeKeychainSections = 0
+            var keychainOverlapDetected = false
+            DispatchQueue.concurrentPerform(iterations: 16) { idx in
+                GLMKeychainLock.withUserInteractionAllowed(interactive: idx % 2 == 0) {
+                    activeKeychainSections += 1
+                    if activeKeychainSections > 1 { keychainOverlapDetected = true }
+                    Thread.sleep(forTimeInterval: 0.001)
+                    activeKeychainSections -= 1
+                }
+            }
+            try expect(!keychainOverlapDetected && activeKeychainSections == 0,
+                       "GLMKeychainLock must serialize concurrent interactive/non-interactive sections")
+            do {
+                defer { CredStore.resetSavedKeyCacheForTesting() }
+                CredStore.useSavedKey("fixture-concurrent-key-0")
+                var concurrentNeedsUnlockSeen = false
+                let unlockFlagLock = NSLock()
+                DispatchQueue.concurrentPerform(iterations: 32) { idx in
+                    if idx % 2 == 0 {
+                        CredStore.useSavedKey("fixture-concurrent-key-\(idx)")
+                    } else {
+                        _ = CredStore.isSavedKeyActive
+                        if CredStore.savedKeyNeedsUnlock {
+                            unlockFlagLock.lock(); concurrentNeedsUnlockSeen = true; unlockFlagLock.unlock()
+                        }
+                    }
+                }
+                try expect(!concurrentNeedsUnlockSeen, "CredStore.savedKey concurrent access corrupted state")
+            }
+            // UpdateProgressController 阶段识别：覆盖无 v 前缀 tag 下载行与 2/5..5/5 全阶段
+            try expect(UpdateProgressController.phase(fromLog: "") == nil
+                       && UpdateProgressController.phase(fromLog: "==> 1/5 查找并下载最新可安装 Release\n") == nil
+                       && UpdateProgressController.phase(fromLog: "==> 1/5 查找\n==> 下载 1.2.3（https://example.invalid/GlmUsage.zip）\n") == .downloading
+                       && UpdateProgressController.phase(fromLog: "==> 下载 v2.0.0（https://example.invalid/GlmUsage.zip）\n") == .downloading
+                       && UpdateProgressController.phase(fromLog: "==> 下载 1.2.3\n==> 2/5 校验发布包\n") == .verifying
+                       && UpdateProgressController.phase(fromLog: "==> 2/5\n==> 3/5 在安装位置旁暂存新版本\n") == .staging
+                       && UpdateProgressController.phase(fromLog: "==> 3/5\n==> 4/5 停止并切换版本\n") == .installing
+                       && UpdateProgressController.phase(fromLog: "==> 5/5 启动并检查新版本\n") == .installing,
+                       "UpdateProgressController phase detection broke for unprefixed tags or stages")
             // helper 失败回执：已知标签映射提示、未知内容静默清除、消费即删除
             let receiptPath = root.appendingPathComponent("launch-helper-receipt").path
             try "bootstrap-failed\t2026-11-21 10:00:00\n".write(toFile: receiptPath, atomically: true, encoding: .utf8)
@@ -10038,6 +10664,39 @@ enum GLMOfflineRegression {
             try expect(panelHoverClickOutcome(isShown: true, presentedByHover: false) == .close, "普通常开点击=关闭")
             try expect(panelHoverClickOutcome(isShown: true, presentedByHover: true) == .pin, "hover 打开首次点击=固定常开")
 
+            // 连接设置 / 解锁凭据交互反馈后的面板重展/常开判定矩阵：
+            // - preview 下绝不弹真实 popover；
+            // - 同步模态返回（.modalReturn）：关闭态一律重展，hover 态转 pin，常开态不变；
+            // - 异步网络回调（.asyncCallback）：面板已关且用户已切走（appIsActive == false）不抢焦点打断，
+            //   应用活跃时重展，面板已开且 hover 态转 pin。
+            try expect(panelFeedbackPresentationAction(isPreview: true, isShown: false, presentedByHover: false, trigger: .modalReturn, appIsActive: true) == .none, "preview 关闭态不重展")
+            try expect(panelFeedbackPresentationAction(isPreview: true, isShown: true, presentedByHover: true, trigger: .asyncCallback, appIsActive: true) == .none, "preview hover 态不动")
+            try expect(panelFeedbackPresentationAction(isPreview: false, isShown: false, presentedByHover: false, trigger: .modalReturn, appIsActive: false) == .reopen, "模态弹窗返回后关闭态必须重展")
+            try expect(panelFeedbackPresentationAction(isPreview: false, isShown: false, presentedByHover: true, trigger: .modalReturn, appIsActive: true) == .reopen, "关闭态无论旧标记如何都重展")
+            try expect(panelFeedbackPresentationAction(isPreview: false, isShown: false, presentedByHover: false, trigger: .asyncCallback, appIsActive: false) == .none, "异步回调时用户已切走不得弹窗打断")
+            try expect(panelFeedbackPresentationAction(isPreview: false, isShown: false, presentedByHover: false, trigger: .asyncCallback, appIsActive: true) == .reopen, "异步回调时应用仍活跃且面板关闭应重展")
+            try expect(panelFeedbackPresentationAction(isPreview: false, isShown: true, presentedByHover: true, trigger: .asyncCallback, appIsActive: false) == .pin, "hover 态展示异步反馈须转常开防收起")
+            try expect(panelFeedbackPresentationAction(isPreview: false, isShown: true, presentedByHover: true, trigger: .modalReturn, appIsActive: true) == .pin, "hover 态展示同步反馈须转常开防收起")
+            try expect(panelFeedbackPresentationAction(isPreview: false, isShown: true, presentedByHover: false, trigger: .asyncCallback, appIsActive: true) == .none, "已常开面板保持现状")
+            // 同步断言 PanelHoverController 状态机（直接观察 pendingTransitionForTesting，杜绝异步假阳性）
+            do {
+                var feedbackShown = false
+                var feedbackByHover = false
+                let feedbackHover = PanelHoverController(iconView: nil)
+                feedbackHover.isPanelShown = { feedbackShown }
+                feedbackHover.presentedByHover = { feedbackByHover }
+                feedbackHover.setEnabled(true)
+                feedbackShown = true; feedbackByHover = true
+                feedbackHover.panelExited()
+                try expect(feedbackHover.pendingTransitionForTesting == .hide, "hover 态离开面板必须排起延迟收起")
+                feedbackByHover = false
+                feedbackHover.cancelPending()
+                try expect(feedbackHover.pendingTransitionForTesting == nil, "反馈转常开并取消后待执行收起必须清空")
+                feedbackHover.iconExited()
+                feedbackHover.panelExited()
+                try expect(feedbackHover.pendingTransitionForTesting == nil, "常开态离开图标或面板不得再次排起收起")
+            }
+
             let hoverSuite = "GLMHoverTest.\(UUID().uuidString)"
             let hoverDefaults = UserDefaults(suiteName: hoverSuite)!
             defer { hoverDefaults.removePersistentDomain(forName: hoverSuite) }
@@ -10045,7 +10704,31 @@ enum GLMOfflineRegression {
             hoverDefaults.set(false, forKey: GLMPanelHoverPreference.defaultsKey)
             try expect(!GLMPanelHoverPreference.load(from: hoverDefaults), "悬停偏好写入后须如实读取")
 
-            print("GlmUsage --self-test: PASS (strict quota/remote parsing, Start Plan SQLite/window/model/daily merge, partial windows, independent freshness, card expiry/retention, refresh gate/schedule, serialized callback merge, menubar alignment, update check release version compare/assets, daily timeline/frame/comparison fixtures, reset-card idempotency outcome/persistence, cycle credit budget parse/weights/dynamic walk, panel card layout normalization/migration, panel snapshot equality/quantization/structural classification, status writer atomic/dedup/heartbeat/coalesce, local stats single-connection batch equivalence, launch agent toggle decision matrix/helper script/receipt, panel hover geometry/intent/click-outcome/preference)")
+            // 标准主菜单：确保 .accessory 应用注册 Edit 快捷键且不注册 ⌘Q（避免绕过 GLMPanelRootView）
+            let mainMenu = AppDelegate.makeMainMenu()
+            try expect(mainMenu.items.count == 2, "mainMenu 应包含 App 占位与 Edit 两个顶层项")
+            guard let editSubmenu = mainMenu.items[1].submenu else {
+                try expect(false, "mainMenu 缺少 Edit 子菜单")
+                return 1
+            }
+            let expectedEditItems: [(Selector, String, NSEvent.ModifierFlags)] = [
+                (Selector(("undo:")), "z", .command),
+                (Selector(("redo:")), "z", [.command, .shift]),
+                (#selector(NSText.cut(_:)), "x", .command),
+                (#selector(NSText.copy(_:)), "c", .command),
+                (#selector(NSText.paste(_:)), "v", .command),
+                (#selector(NSText.selectAll(_:)), "a", .command),
+            ]
+            for (action, key, mask) in expectedEditItems {
+                let matched = editSubmenu.items.first { $0.action == action }
+                try expect(matched?.keyEquivalent == key && matched?.keyEquivalentModifierMask == mask,
+                           "mainMenu Edit 项缺失或快捷键不符：\(action)")
+            }
+            let allMenuItems = mainMenu.items.flatMap { [$0] + ($0.submenu?.items ?? []) }
+            try expect(!allMenuItems.contains { $0.keyEquivalent.lowercased() == "q" },
+                       "mainMenu 不得注册 ⌘Q，保留 GLMPanelRootView 面板内精确退出逻辑")
+
+            print("GlmUsage --self-test: PASS (strict quota/remote parsing, Start Plan SQLite/window/model/daily merge, partial windows, independent freshness, card expiry/retention, refresh gate/schedule, serialized callback merge, menubar alignment, update check release version compare/assets, daily timeline/frame/comparison fixtures, reset-card idempotency outcome/persistence, cycle credit budget parse/weights/dynamic walk, panel card layout normalization/migration, panel snapshot equality/quantization/structural classification, status writer atomic/dedup/heartbeat/coalesce, local stats single-connection batch equivalence, launch agent toggle decision matrix/helper script/receipt, panel hover geometry/intent/click-outcome/preference, edit main menu shortcuts)")
             return 0
         } catch {
             fputs("GlmUsage --self-test: FAIL: \(error)\n", stderr)
