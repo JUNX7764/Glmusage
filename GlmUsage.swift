@@ -111,6 +111,8 @@ enum ZCodeSystemKey {
     }
 
     /// 单次 keychain 查询。interactive=true 时允许系统弹授权框（仅用户显式解锁路径）。
+    /// 注意：GLMKeychainLock 不可重入，镜像写入必须在锁外执行（save 内部会再拿锁，
+    /// 持锁嵌套 = 主线程死锁——2026-12-04 实测授权成功即卡死）。
     static func valueData(interactive: Bool) -> Data? {
         var q: [String: Any] = [kSecClass as String: kSecClassGenericPassword,
                                 kSecAttrService as String: service,
@@ -121,15 +123,16 @@ enum ZCodeSystemKey {
             let context = LAContext(); context.interactionNotAllowed = true
             q[kSecUseAuthenticationContext as String] = context
         }
-        return GLMKeychainLock.withUserInteractionAllowed(interactive: interactive) {
+        let text: String? = GLMKeychainLock.withUserInteractionAllowed(interactive: interactive) {
             var result: CFTypeRef?
             guard SecItemCopyMatching(q as CFDictionary, &result) == errSecSuccess,
-                  let raw = result as? Data,
-                  let text = String(data: raw, encoding: .utf8), !text.isEmpty else { return nil }
-            // 成功读取即镜像到自有条目（幂等更新），下次非交互读失败时由 shared() 回退使用
-            GLMPlanKeychain.save(text, account: mirrorAccount)
-            return CredStore.base64urlDecode(text)
+                  let raw = result as? Data else { return nil }
+            return String(data: raw, encoding: .utf8)
         }
+        guard let text, !text.isEmpty else { return nil }
+        // 成功读取即镜像到自有条目（幂等更新，锁外），下次非交互读失败时由 shared() 回退使用
+        GLMPlanKeychain.save(text, account: mirrorAccount)
+        return CredStore.base64urlDecode(text)
     }
 
     /// 后台读取：优先进程内缓存，miss 时 non-interactive 查询（成功才缓存；失败不缓存，
