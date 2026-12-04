@@ -72,14 +72,17 @@ cp "$DIR/scripts/update.sh" "$APP/Contents/Resources/update.sh"
 chmod +x "$APP/Contents/Resources/update.sh"
 
 echo "== 签名 =="
-# 优先用本机稳定身份 local-codesign（自签代码签名证书，密钥在 login keychain）：
-# 钥匙串 ACL 按签名身份判定，证书不变则 app 更新后已授权条目继续可用；
-# ad-hoc 签名的 DR 绑定单次构建 cdhash，每次编译都会使钥匙串授权失效（2026-11-11 实测）。
-# 证书缺失（新机器/CI）时回退 ad-hoc，构建永不因此失败。
-if security find-identity -v -p codesigning 2>/dev/null | grep -q 'local-codesign'; then
+# 优先用本机稳定代码签名身份（钥匙串 ACL 按签名身份判定，证书不变则 app 更新后
+# 已授权条目继续可用；ad-hoc 签名的 DR 绑定单次构建 cdhash，每次编译都会使钥匙串
+# 授权失效——2026-11-11 与 2026-12-04 两次实测）。优先 HealthWork Dev（本机现成证书），
+# 其次 local-codesign 自签证书；证书缺失（新机器/CI）时回退 ad-hoc，构建永不因此失败。
+SIG_HASH="2927C277BECDEE2879080782419654AEC432CF29"
+if security find-identity -v -p codesigning 2>/dev/null | grep -q "$SIG_HASH"; then
+  codesign --force --deep --sign "$SIG_HASH" "$APP"
+elif security find-identity -v -p codesigning 2>/dev/null | grep -q 'local-codesign'; then
   codesign --force --deep --sign "local-codesign" "$APP"
 else
-  echo "   (未找到 local-codesign 证书，回退 ad-hoc；更新后需重新授权钥匙串)"
+  echo "   (未找到稳定签名证书，回退 ad-hoc；更新后需重新授权钥匙串)"
   codesign --force --deep --sign - "$APP"
 fi
 codesign --verify --deep --strict "$APP"

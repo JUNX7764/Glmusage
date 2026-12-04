@@ -22,6 +22,7 @@ struct GLMPanelSnapshot: Equatable {
         var modelExpandedWindows: Set<Int> = []
         var mcpExpanded = true
         var dailyExpanded = true
+        var cycleExpanded = true
         var historyExpanded = true
         var speedExpanded = true
         var cacheExpanded = true
@@ -130,6 +131,17 @@ struct GLMPanelSnapshot: Equatable {
         var pendingNote = false
     }
 
+    // MARK: 本周期额度分配卡
+
+    /// budget 整体入快照：GLMCycleBudget/GLMCycleDay 全 Equatable 值，重算确定性
+    /// （同一天 + 同一份数据 ⇒ 相等），满足「快照相等 ⇔ 渲染相等」。
+    struct CycleCard: Equatable {
+        var budget: GLMCycleBudget?
+        var hasData = false
+        var pendingNote = false
+        var selectedIndex: Int?
+    }
+
     // MARK: 额度周期回顾卡
 
     struct HistoryCard: Equatable {
@@ -167,6 +179,7 @@ struct GLMPanelSnapshot: Equatable {
     var resetCards = ResetCardsCard()
     var usage = UsageCard()
     var daily = DailyCard()
+    var cycle = CycleCard()
     var history = HistoryCard()
     var mcp = MCPCard()
     var speed = StatsCard()
@@ -202,6 +215,7 @@ struct GLMPanelSnapshot: Equatable {
         case .resetCards: return resetCards != other.resetCards
         case .usage: return usage != other.usage
         case .daily: return daily != other.daily
+        case .cycle: return cycle != other.cycle
         case .history: return history != other.history
         case .mcp: return mcp != other.mcp
         case .speed: return speed != other.speed
