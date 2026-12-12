@@ -1,0 +1,171 @@
+import Cocoa
+
+extension AppDelegate {
+    func installPreviewData() {
+        if CommandLine.arguments.contains("--preview-quota-history") {
+            let stateName = CommandLine.arguments.first(where: { $0.hasPrefix("--preview-quota-history-state=") }).map { String($0.dropFirst("--preview-quota-history-state=".count)) } ?? "long"
+            var history = GLMQuotaCycleState()
+            let count = stateName == "empty" ? 0 : stateName == "short" ? 1 : 13
+            let base = Date(timeIntervalSince1970: 1_799_000_000)
+            for i in 0..<count {
+                let at = base.addingTimeInterval(Double(i) * 604800)
+                let remaining = i == 0 ? 0.0 : i == 5 ? 1900.0 : Double(10000 - ((i * 733) % 10000))
+                let observation = GLMQuotaObservation(requestStartedAt: at, observedAt: at.addingTimeInterval(1),
+                    limitCredits: 10000, reportedUsedCredits: 10000 - remaining,
+                    remainingCredits: remaining, resetAt: at.addingTimeInterval(604800), planLevel: "PRO")
+                var record = GLMQuotaCycleRecord(observation, startKind: i == 0 ? .firstObserved : .observedTransition)
+                if i == count - 1 { history.current = record }
+                else {
+                    record.end = [.natural, .redeemed, .unknownChange, .gap, .specificationChanged][i % 5]
+                    history.closed.append(record)
+                }
+            }
+            if stateName == "long", let current = history.current {
+                let last = current.lastObservation
+                let candidate = GLMQuotaObservation(requestStartedAt: last.observedAt.addingTimeInterval(10), observedAt: last.observedAt.addingTimeInterval(11), limitCredits: last.limitCredits, reportedUsedCredits: 1000, remainingCredits: 9000, resetAt: last.resetAt.addingTimeInterval(1000), planLevel: last.planLevel)
+                history.pending = GLMQuotaCycleCandidate(baselineID: current.id, first: candidate, reason: .unknownChange)
+            }
+            historySnapshot = GLMQuotaCycleSnapshot(state: history, isVolatile: stateName == "volatile", isProtected: stateName == "protected", isUnsaved: stateName == "unsaved")
+        }
+        let now = Date()
+        let newZCode = CommandLine.arguments.contains("--preview-new-zcode")
+        let empty = CommandLine.arguments.contains("--preview-empty")
+        usage.level = "Pro"
+        usage.subscription = SubscriptionInfo(name: "GLM Coding Pro", expireDate: now.addingTimeInterval(31_536_000))
+        usage.fiveHour = LimitEntry(label: "5 小时窗口", isFiveHour: true, limit: 2000, used: 640, remaining: 1360, usedRatio: 0.32, reset: now.addingTimeInterval(7200))
+        usage.week = LimitEntry(label: "7 天额度", isFiveHour: false, limit: 10000, used: 2700, remaining: 7300, usedRatio: 0.27, reset: now.addingTimeInterval(259200))
+        let stats = ModelUsage(totalTokens: 1840000, totalCalls: 142, byModel: [("glm-4.7", 1200000), ("glm-4.5-air", 640000)])
+        usage.tokensToday = stats; usage.tokens7d = stats; usage.tokens30d = stats
+        usage.tools30d = ToolUsage(networkSearch: 36, webRead: 18)
+        usage.resetCards = ResetCards(fiveHour: [now.addingTimeInterval(864000)], week: [now.addingTimeInterval(1728000)])
+        fiveHourLastOK = now; weekLastOK = now; tokensTodayLastOK = now; tokens7dLastOK = now; tokens30dLastOK = now; toolsLastOK = now; fiveHourCardsLastOK = now; weekCardsLastOK = now
+        dailyLastOK = now   // 预览每日桶视为新鲜，避免误显「待更新」
+        subscriptionLastOK = now
+        if CommandLine.arguments.contains("--preview-quota-alignment") {
+            // usedRatio 0 → 剩余 100% + 时间未知，即百分比列最宽展示值（曾因列宽 40pt 把 "100%" 折成两行）
+            usage.fiveHour = LimitEntry(label: "5 小时窗口", isFiveHour: true, limit: 2000, used: 0, remaining: 2000, usedRatio: 0, reset: nil)
+            usage.subscription = SubscriptionInfo(name: "GLM Coding Pro", expireDate: Date(timeIntervalSince1970: 1_820_000_000))
+            subscriptionLastOK = now
+        }
+        if empty {
+            usage.tokensToday = nil
+            usage.tokens7d = ModelUsage(totalTokens: 0, totalCalls: 0, byModel: [])
+        }
+        if newZCode {
+            usage.subscription = nil; usage.level = nil; subscriptionLastOK = nil
+            if empty {
+                usage = UsageData()
+                fiveHourLastOK = nil; weekLastOK = nil; fiveHourCardsLastOK = nil; weekCardsLastOK = nil
+                tokensTodayLastOK = nil; tokens7dLastOK = nil; tokens30dLastOK = nil; toolsLastOK = nil
+            }
+            let error = CredStore.newCredentialMessage
+            usage.quotaError = error; usage.fiveHourError = error; usage.weekError = error
+            usage.fiveHourCardsError = error; usage.weekCardsError = error; usage.resetCardsError = error
+            usage.tokensTodayError = error; usage.tokens7dError = error; usage.tokens30dError = error
+            usage.dailyTokensError = error; usage.toolsError = error; usage.subscriptionError = error
+        }
+        if CommandLine.arguments.contains("--preview-errors") {
+            usage.week = nil; usage.weekError = "模拟网络错误：无法获取额度"
+            usage.tokensTodayError = "模拟服务端错误，保留上次结果"
+            usage.toolsError = "模拟 MCP 认证失败"
+            usage.fiveHourCardsError = "模拟登录过期"
+        }
+        if CommandLine.arguments.contains("--preview-long") {
+            expandedModelWindows.insert(0)
+            usage.tokensToday = ModelUsage(totalTokens: 9000000, totalCalls: 500, byModel: (1...30).map { ("glm-very-long-model-name-\($0)", Double($0 * 10000)) })
+            // 头部长套餐名：验证 badge 截断不挤压标题（280/336 截图矩阵用）
+            usage.subscription = SubscriptionInfo(
+                name: "GLM Coding Plan Max 年度订阅超长套餐名称示例用于截断验证",
+                expireDate: now.addingTimeInterval(31_536_000))
+            subscriptionLastOK = now
+        }
+        // 更新进度行预览：updating 为下载中 62%；updating-install 为安装重启阶段（含重启预告）
+        if CommandLine.arguments.contains("--preview-updating-install") {
+            UpdateProgressController.shared.simulateForPreview(phase: .installing, fraction: 100)
+        } else if CommandLine.arguments.contains("--preview-updating") {
+            UpdateProgressController.shared.simulateForPreview(phase: .downloading, fraction: 62)
+        }
+        // 每日用量预览：合成 30 个自然日桶（今日部分累计进图，与生产 frame 规则一致）。
+        // 预览仅展示目标体验；生产数据来自真实接口（Gate 已于 2026-11-06 验收）。
+        usage.dailyTokens = (newZCode && empty) || CommandLine.arguments.contains("--preview-daily-unavailable")
+            ? nil : previewDailyBuckets()
+        // 头部邮箱预览（假数据；生产邮箱只来自现有凭据库且不可得即隐藏）
+        if CommandLine.arguments.contains("--preview-email") {
+            usage.accountEmailIsZCode = CommandLine.arguments.contains("--preview-email-zcode")
+            usage.accountEmail = CommandLine.arguments.contains("--preview-email-long")
+                ? "long-username.glm.account@example-mail.cn" : "preview@example.com"
+        }
+        // 模型速度/缓存命中预览：直接构造快照（绝不读真实库）；数值对齐计划文档 2026-11-15 实测基线，
+        // 行文案由生产 speedStat/cacheStat 生成，供 GUI 回归断言精确匹配。
+        func statsOverall(_ rows: [GLMLocalModelStats.ModelRow]) -> GLMLocalModelStats.ModelRow {
+            let input = rows.reduce(0.0) { $0 + $1.inputTokens }
+            let cacheRead = rows.reduce(0.0) { $0 + $1.cacheReadTokens }
+            let hasActivity = rows.contains { $0.cacheHitRate != nil }
+            return GLMLocalModelStats.ModelRow(name: "整体", requests: rows.reduce(0) { $0 + $1.requests },
+                decodeSamples: 0, decodeTps: nil, avgTtftMs: nil, outputTokens: 0,
+                inputTokens: input, cacheReadTokens: cacheRead,
+                cacheHitRate: hasActivity && input > 0 ? cacheRead / input : nil)
+        }
+        let stats7dRows: [GLMLocalModelStats.ModelRow] = [
+            .init(name: "glm-5.3-flashx", requests: 519, decodeSamples: 503, decodeTps: 153.2, avgTtftMs: 2300,
+                  outputTokens: 9_000_000, inputTokens: 97_000_000, cacheReadTokens: 94_180_000,
+                  cacheHitRate: 94_180_000.0 / 97_000_000.0),
+            .init(name: "GLM-5.3-Flash", requests: 2354, decodeSamples: 1712, decodeTps: 58.1, avgTtftMs: 3900,
+                  outputTokens: 8_000_000, inputTokens: 328_400_000, cacheReadTokens: 316_300_000,
+                  cacheHitRate: 316_300_000.0 / 328_400_000.0),
+            .init(name: "k3.1-pro", requests: 519, decodeSamples: 203, decodeTps: 39.7, avgTtftMs: 8700,
+                  outputTokens: 4_000_000, inputTokens: 84_000_000, cacheReadTokens: 82_000_000,
+                  cacheHitRate: 82_000_000.0 / 84_000_000.0),
+            .init(name: "claude-sonnet-5-5", requests: 300, decodeSamples: 280, decodeTps: 130.6, avgTtftMs: 6400,
+                  outputTokens: 3_000_000, inputTokens: 31_800_000, cacheReadTokens: 24_200_000,
+                  cacheHitRate: 24_200_000.0 / 31_800_000.0),
+            .init(name: "deepseek-flash", requests: 13, decodeSamples: 9, decodeTps: 45.0, avgTtftMs: 5200,
+                  outputTokens: 300_000, inputTokens: 284_000, cacheReadTokens: 0, cacheHitRate: nil)
+        ]
+        let stats7d = GLMLocalModelStats.Snapshot(rows: stats7dRows, overall: statsOverall(stats7dRows))
+        let statsTodayRows: [GLMLocalModelStats.ModelRow] = [
+            .init(name: "GLM-5.3-Flash", requests: 40, decodeSamples: 31, decodeTps: 61.4, avgTtftMs: 3600,
+                  outputTokens: 600_000, inputTokens: 5_200_000, cacheReadTokens: 5_000_000,
+                  cacheHitRate: 5_000_000.0 / 5_200_000.0)
+        ]
+        localModelStats = [
+            .today: .init(rows: statsTodayRows, overall: statsOverall(statsTodayRows)),
+            .sevenDays: stats7d,
+            .thirtyDays: stats7d
+        ]
+        if empty {
+            localModelStats = [:]
+            localModelStatsError = nil
+        }
+        if CommandLine.arguments.contains("--preview-errors") {
+            localModelStatsError = "模拟本机数据读取失败"
+        }
+    }
+
+    /// 合成每日桶（仅预览/离线测试）：确定性伪随机高度 + 固定零日/缺日位点，
+    /// 窗口与生产一致（今日-29 ... 今日，含今日部分累计），
+    /// 交互测试依赖位点稳定，改位点必须同步 --preview-daily-test 的断言
+    private func previewDailyBuckets() -> [GLMDayBucket] {
+        let cal = Calendar.current
+        let todayStart = cal.startOfDay(for: Date())
+        var buckets: [GLMDayBucket] = []
+        for index in 0..<30 {
+            guard let day = cal.date(byAdding: .day, value: index - 29, to: todayStart) else { continue }
+            var tokens: Double? = 900_000 + Double((index * 137_917) % 1_400_000)
+            if index == 10 || index == 24 { tokens = 0 }                       // 有记录的零日
+            if index == 29 { tokens = 2_000_000 }                              // 今日（部分累计，较昨日当前项）
+            if index == 28 { tokens = 1_000_000 }                              // 昨日（较昨日基准）
+            if CommandLine.arguments.contains("--preview-daily-gaps"), index == 3 || index == 4 || index == 17 {
+                tokens = nil                                                   // 缺失日（缺口）
+            }
+            if CommandLine.arguments.contains("--preview-daily-insufficient"), index < 25 {
+                tokens = nil                                                   // 仅近 5 日有记录 → 较前 7 天数据不足
+            }
+            if CommandLine.arguments.contains("--preview-daily-basezero") {
+                if index == 28 { tokens = 0 }                                  // 基期 0 → 「新增 N」
+            }
+            buckets.append(GLMDayBucket(day: day, tokens: tokens))
+        }
+        return buckets
+    }
+}

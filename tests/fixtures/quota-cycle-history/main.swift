@@ -270,6 +270,14 @@ case "historyPaging":
     check(browser.visibleRange(records) == 19..<25, "latest page")
     browser.pageOlder(records)
     check(browser.visibleRange(records) == 13..<19, "previous page")
+    check(browser.selectedCycleID == records[18].id, "older page must show its own last cycle")
+    var mixed = browser
+    mixed.move(-1, records: records)
+    check(mixed.selectedCycleID == records[17].id, "arrow keys follow the visible selection")
+    mixed.pageNewer(records)
+    check(mixed.selectedCycleID == records[19].id, "newer page must select its first cycle")
+    mixed.select(records[0].id)
+    check(mixed.visibleSelection(records) == 24 && mixed.visibleSelection([]) == nil, "off-page or empty selection")
     let anchor = records[18].id
     var appended = records
     appended.append(GLMQuotaCycleRecord(sample(3000, 8000), startKind: .firstObserved))
@@ -289,6 +297,8 @@ case "historyPaging":
         check(range.count <= 6 && range.upperBound == count, "page bounds")
     }
     var keyboard = GLMQuotaHistoryBrowser()
+    keyboard.move(1, records: thirteen)
+    check(keyboard.selectedCycleID == thirteen.last?.id, "right at latest keeps default selection")
     keyboard.select(thirteen[7].id)
     keyboard.move(-1, records: thirteen)
     check(keyboard.visibleRange(thirteen) == 1..<7 && keyboard.selectedCycleID == thirteen[6].id, "keyboard left advances a whole page")

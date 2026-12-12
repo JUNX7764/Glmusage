@@ -1,0 +1,133 @@
+import Foundation
+
+// MARK: - 入口（支持 --once 命令行自检）
+
+func onceMode() {
+    let credential = CredStore.loadPlanCredential()
+    guard let key = credential.key else {
+        print("\(credential.error)；可在 ZCode 的「使用统计」查看，或通过 GLM_API_KEY 提供 API Key"); exit(1)
+    }
+    let group = DispatchGroup()
+    // 与 App 主路径同款：网络回调来自不同线程，全部经加锁 accumulator 合并，
+    // 避免 --once 里多线程直接写同一 struct（wait 超时后边写边读的撕裂窗口）
+    let acc = RefreshAccumulator()
+    group.enter()
+    Fetcher.fetchQuota(apiKey: key, rawKey: CredStore.isSavedKeyActive) { r in
+        acc.update { current in
+            current.fiveHour = r.fiveHour; current.week = r.week
+            current.level = r.level; current.quotaError = r.quotaError
+            current.fiveHourError = r.fiveHourError; current.weekError = r.weekError
+            current.fiveHourWarning = r.fiveHourWarning; current.weekWarning = r.weekWarning
+        }
+        group.leave()
+    }
+    let now = Date()
+    let dayStart = Calendar.current.startOfDay(for: now)
+    let savedConnection = CredStore.isSavedKeyActive
+    let preload = GLMStartPlanPreload.forRefresh(now: now, savedConnection: savedConnection)
+    for (label, from) in [("today", dayStart), ("7d", now.addingTimeInterval(-7 * 86400)),
+                          ("30d", now.addingTimeInterval(-30 * 86400))] {
+        group.enter()
+        Fetcher.fetchModelUsage(apiKey: key, from: from, to: now, rawKey: savedConnection,
+                                parseDaily: false, preloadedLocal: preload) { r, _, _, err in
+            if let r = r {
+                acc.update { current in
+                    switch label {
+                    case "today": current.tokensToday = r
+                    case "7d": current.tokens7d = r
+                    default: current.tokens30d = r
+                    }
+                }
+            } else { print("tokens \(label) error: \(err ?? "?")") }
+            group.leave()
+        }
+    }
+    group.enter()
+    Fetcher.fetchToolUsage(apiKey: key, from: now.addingTimeInterval(-30 * 86400), to: now, rawKey: CredStore.isSavedKeyActive) { r, _ in
+        if let r = r { acc.update { $0.tools30d = r } }
+        group.leave()
+    }
+    // 重置卡（额度重置卡）+ 套餐到期：与 token 统计同批拉取（登录态 token 与连接 key 相互独立）
+    let resetCredential = CredStore.loadResetCredential()
+    if let (jwt, maas) = resetCredential.tokens {
+        group.enter()
+        Fetcher.fetchResetCards(jwt: jwt, maas: maas) { r in
+            acc.update { current in
+                current.resetCards = ResetCards(fiveHour: r.fiveHour, week: r.week)
+                current.fiveHourCardsError = r.fiveHourError
+                current.weekCardsError = r.weekError
+                current.resetCardsError = [r.fiveHourError, r.weekError].compactMap { $0 }.joined(separator: "; ")
+            }
+            group.leave()
+        }
+    } else {
+        acc.update { current in
+            let error = resetCredential.error
+            current.fiveHourCardsError = error
+            current.weekCardsError = error
+            current.resetCardsError = error
+        }
+    }
+    group.enter()
+    Fetcher.fetchSubscription(apiKey: key) { r, err in
+        acc.update { current in
+            current.subscription = r
+            current.subscriptionSucceeded = err == nil
+            current.subscriptionError = err
+        }
+        group.leave()
+    }
+    _ = group.wait(timeout: .now() + 25)
+    let data = acc.snapshot()
+    let quotaOK: Date? = (data.fiveHour != nil || data.week != nil) ? Date() : nil
+    let tokensOK: Date? = (data.tokensToday != nil || data.tokens7d != nil || data.tokens30d != nil) ? Date() : nil
+
+    func line(_ e: LimitEntry?) -> String {
+        guard let e = e else { return "--" }
+        var s = "remaining=\(Fmt.pctLong(e.usedRemainingRatio)) used=\(Fmt.credits(e.used))/\(Fmt.credits(e.limit))"
+        s += " reset=\(e.reset.map { Fmt.dayTime($0) } ?? "未知")"
+        return s
+    }
+    let pk = Peak.evaluate()
+    print("menubar: 5H \(Fmt.pct(data.fiveHour?.usedRemainingRatio)) / 7D \(Fmt.pct(data.week?.usedRemainingRatio))")
+    print("peak: \(pk.line)")
+    print("level: \(data.level ?? "?")")
+    print("5h  \(line(data.fiveHour))")
+    print("7d  \(line(data.week))")
+    for (label, s) in [("today", data.tokensToday), ("7d", data.tokens7d), ("30d", data.tokens30d)] {
+        if let s = s {
+            let models = s.byModel.map { "\($0.name)=\(Fmt.tokens($0.tokens))" }.joined(separator: " ")
+            print("tokens \(label): total=\(Fmt.tokens(s.totalTokens)) calls=\(Fmt.count(s.totalCalls)) \(models)")
+        }
+    }
+    if let t = data.tools30d {
+        print("tools 30d: search=\(Fmt.count(t.networkSearch)) webRead=\(Fmt.count(t.webRead))")
+    }
+    if let c = data.resetCards {
+        let f5Cards = c.fiveHour ?? []
+        let weekCards = c.week ?? []
+        var s = "cards: 5h x\(f5Cards.count)"
+        let f5 = f5Cards.sorted().map { Fmt.fullTime.string(from: $0) }.joined(separator: ", ")
+        if !f5.isEmpty { s += " [\(f5)]" }
+        s += " week x\(weekCards.count)"
+        let wk = weekCards.sorted().map { Fmt.fullTime.string(from: $0) }.joined(separator: ", ")
+        if !wk.isEmpty { s += " [\(wk)]" }
+        print(s)
+    }
+    if let e = data.fiveHourCardsError { print("5h cards error: \(e)") }
+    if let e = data.weekCardsError { print("week cards error: \(e)") }
+    if let sub = data.subscription {
+        var s = "subscription: \(sub.name)"
+        if let exp = sub.expireDate { s += " expire=\(Fmt.fullSec.string(from: exp))" }
+        print(s)
+    }
+    if data.subscriptionSucceeded && data.subscription == nil { print("subscription: no valid subscription") }
+    if let e = data.subscriptionError { print("subscription error: \(e)") }
+    if let e = data.fiveHourError { print("5h quota: \(e)") }
+    if let e = data.weekError { print("7d quota: \(e)") }
+    if let w = data.fiveHourWarning { print("5h quota warning: \(w)") }
+    if let w = data.weekWarning { print("7d quota warning: \(w)") }
+    if let e = data.quotaError { print("quota error: \(e)") }
+    print("lastOK: quota=\(Fmt.lastOK(quotaOK)) tokens=\(Fmt.lastOK(tokensOK))")
+    exit(0)
+}

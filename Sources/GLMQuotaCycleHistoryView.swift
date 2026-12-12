@@ -120,7 +120,6 @@ final class GLMQuotaHistoryCanvas: NSView {
 final class GLMQuotaHistorySectionView: NSStackView {
     let canvas = GLMQuotaHistoryCanvas()
     private let firstLine = NSTextField(labelWithString: "")
-    private let secondLine = NSTextField(labelWithString: "")
     private var records: [GLMQuotaCycleRecord]
     private var browser: GLMQuotaHistoryBrowser
     private let changed: (GLMQuotaHistoryBrowser, Bool) -> Void
@@ -134,6 +133,16 @@ final class GLMQuotaHistorySectionView: NSStackView {
         self.records = records; self.browser = browser; self.changed = changed
         super.init(frame: .zero)
         orientation = .vertical; alignment = .leading; spacing = 3; translatesAutoresizingMaskIntoConstraints = false
+        guard let selected = browser.visibleSelection(records) else {
+            for text in ["从首次成功读取周额度后开始记录", status ?? "历史按套餐连接保存，更换 Key 不自动合并"] {
+                let line = NSTextField(wrappingLabelWithString: text)
+                line.font = .systemFont(ofSize: 10)
+                line.textColor = .secondaryLabelColor
+                addArrangedSubview(line)
+                line.widthAnchor.constraint(equalTo: widthAnchor).isActive = true
+            }
+            return
+        }
         let range = browser.visibleRange(records)
         let controls = NSStackView(); controls.orientation = .horizontal; controls.alignment = .centerY; controls.spacing = 5
         let legend = NSTextField(labelWithString: "已用 / 距上限"); legend.font = .systemFont(ofSize: 10); legend.textColor = .secondaryLabelColor
@@ -159,29 +168,31 @@ final class GLMQuotaHistorySectionView: NSStackView {
             controls.addArrangedSubview(b)
         }
         addArrangedSubview(controls); controls.widthAnchor.constraint(equalTo: widthAnchor).isActive = true; controls.heightAnchor.constraint(equalToConstant: 22).isActive = true
-        canvas.records = Array(records[range]); canvas.selected = browser.selectedCycleID ?? records.last?.id; canvas.accent = accent
+        canvas.records = Array(records[range]); canvas.selected = records[selected].id; canvas.accent = accent
         canvas.setAccessibilityElement(true); canvas.setAccessibilityRole(.group)
         canvas.setAccessibilityLabel("额度周期回顾，使用左右方向键选择")
         canvas.translatesAutoresizingMaskIntoConstraints = false
         addArrangedSubview(canvas); canvas.widthAnchor.constraint(equalTo: widthAnchor).isActive = true; canvas.heightAnchor.constraint(equalToConstant: GLMQuotaHistoryGeometry.canvasHeight).isActive = true
         // Per-cycle percentages live under each date; keep only the period/status footer.
         // Exact credit readings remain available in the tooltip and accessibility value.
-        for line in (records.isEmpty ? [firstLine, secondLine] : [firstLine]) {
-            line.font = .systemFont(ofSize: 10); line.textColor = .secondaryLabelColor; line.lineBreakMode = .byTruncatingTail
-            addArrangedSubview(line); line.widthAnchor.constraint(equalTo: widthAnchor).isActive = true; line.heightAnchor.constraint(equalToConstant: 14).isActive = true
+        firstLine.font = .systemFont(ofSize: 10)
+        firstLine.textColor = .secondaryLabelColor
+        firstLine.lineBreakMode = .byTruncatingTail
+        addArrangedSubview(firstLine)
+        firstLine.widthAnchor.constraint(equalTo: widthAnchor).isActive = true
+        firstLine.heightAnchor.constraint(equalToConstant: 14).isActive = true
+        show(canvas.selected, pending: pending, status: status)
+        canvas.onHover = { [weak self] id in
+            guard let self else { return }
+            self.show(id ?? self.canvas.selected, pending: pending, status: status)
         }
-        if records.isEmpty {
-            firstLine.stringValue = "从首次成功读取周额度后开始记录"; secondLine.stringValue = status ?? "历史按套餐连接保存；更换 Key 不自动合并"
-        } else {
-            show(browser.selectedCycleID ?? records.last?.id, pending: pending, status: status)
-        }
-        canvas.onHover = { [weak self] id in guard let self else { return }; self.show(id ?? self.browser.selectedCycleID ?? self.records.last?.id, pending: pending, status: status) }
         canvas.onClick = { [weak self] id in guard let self else { return }; self.browser.select(id); self.show(id, pending: pending, status: status); self.changed(self.browser, false) }
         canvas.onArrow = { [weak self] direction in
             guard let self else { return }
             let oldRange = self.browser.visibleRange(self.records)
             self.browser.move(direction, records: self.records)
             let changedPage = oldRange != self.browser.visibleRange(self.records)
+            self.canvas.hover = nil
             self.canvas.selected = self.browser.selectedCycleID
             self.canvas.needsDisplay = true
             self.show(self.browser.selectedCycleID, pending: pending, status: status)
@@ -192,16 +203,14 @@ final class GLMQuotaHistorySectionView: NSStackView {
     private func show(_ id: UUID?, pending: Bool, status: String?) {
         guard let record = records.first(where: { $0.id == id }) else { return }
         let lines = GLMQuotaCycleDetails.lines(record)
-        firstLine.stringValue = lines.0; secondLine.stringValue = lines.1
+        firstLine.stringValue = lines.0
         let suffix = [pending && record.end == nil ? "窗口变化待确认" : nil, status].compactMap { $0 }.joined(separator: " · ")
         if !suffix.isEmpty { firstLine.stringValue = suffix + " · " + lines.0 }
         firstLine.toolTip = lines.0 + " · " + lines.1 + " · " + GLMQuotaCycleDetails.startExplanation(record)
             + " · 历史按套餐连接保存，更换 Key 不自动合并" + (suffix.isEmpty ? "" : " · " + suffix)
-        secondLine.toolTip = lines.1 + (suffix.isEmpty ? "" : " · " + suffix)
-        canvas.setAccessibilityLabel("额度周期回顾")
         let observationTime = "最后成功观测：" + Self.observationTimeFormatter.string(from: record.lastObservation.observedAt)
         firstLine.toolTip = (firstLine.toolTip ?? "") + " · " + observationTime
-        secondLine.toolTip = (secondLine.toolTip ?? "") + " · " + observationTime
+        canvas.toolTip = firstLine.toolTip
         canvas.setAccessibilityValue(lines.0 + "，" + lines.1 + "，" + GLMQuotaCycleDetails.startExplanation(record)
             + "，" + observationTime + (suffix.isEmpty ? "" : "，" + suffix))
     }

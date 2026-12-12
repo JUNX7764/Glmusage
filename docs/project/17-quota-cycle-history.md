@@ -18,9 +18,9 @@
 
 API Key 使用域隔离 SHA-256 的 64 位分区，路径为 `~/Library/Application Support/GlmUsage/quota-history/<partition>/history-v1.json`。更换 Key 不合并。OAuth 回退仅在 user_info 与 access_token 同源可证（纯 OAuth 回退、无 api-key 候选、两者均解密成功）且 user_info 含非空服务端账号 id 时，按该 id 的域隔离 SHA-256 分区持久化；分区名与 JSON 均不含 id、邮箱或 token，token 轮换不改变分区，账号切换得到独立分区（与 API Key 同款隔离）；身份不可证时退回仅保留进程内历史。JSON 不包含 API Key、OAuth token、邮箱或原幂等 key；历史文件不写入 status.json。根目录及分区目录权限 0700，文件 0600；同目录独占临时文件写完后原子替换。已有损坏文件或未来 schema 保留并保护，不用新状态覆盖；普通写失败则继续使用内存并显示未保存，后续尝试可恢复。首次、数值和候选/操作变化立即保存，纯时间推进最多每五分钟一次心跳；心跳同时更新界面里的观测时刻（OAuth 临时模式也更新），不会因余额不变而永久显示首样本时间。
 
-源码入口：`Sources/GLMQuotaCycleHistory.swift`、`GLMQuotaCycleContext.swift`、`GLMQuotaCycleStore.swift`、`GLMQuotaCycleCoordinator.swift`、`GLMQuotaCycleHistoryView.swift`。额度适配与现有用卡协议接线位于 `GlmUsage.swift`。纯模型回归运行 `python3 -m unittest discover -s tests -p 'quota_cycle_history_test.py' -v`；GUI 假数据入口和完整回归命令见 `docs/DEVELOPMENT.md`。
+源码入口：`Sources/GLMQuotaCycleHistory.swift`、`GLMQuotaCycleContext.swift`、`GLMQuotaCycleStore.swift`、`GLMQuotaCycleCoordinator.swift`、`GLMQuotaCycleHistoryView.swift`。额度适配与现有用卡协议接线位于 `Sources/GLMRefreshPolicy.swift`、`GLMRefresh.swift` 和 `GLMResetActions.swift`。防重记录中的账号校验仅用于决定是否允许重试，不能用来恢复历史归因。纯模型回归运行 `python3 -m unittest discover -s tests -p 'quota_cycle_history_test.py' -v`；GUI 假数据入口和完整回归命令见 `docs/DEVELOPMENT.md`。
 
-刷新重建保留历史图键盘焦点与选择；翻页边界禁用，按钮提供「更早的周期」「更新的周期」等辅助功能标签。当前轮待确认仅显示在当前轮详情，不附加到已结束轮次。柱组不使用实线或虚线描边，当前/固定选择/临时悬停仅用柱体区域的浅绿色圆角底色提示，日期与百分比置于底色下方；数据过期时界面说明余额为最后观测。2026-11-13 的补充复核见 `docs/verification/2026-11-13-quota-cycle-history-review.md`。
+无记录时只显示说明，隐藏空图和分页。翻至上一页选中该页最后一轮，翻至下一页选中该页第一轮。方向键接续当前页选中项，悬停在柱图上可查看精确积分。刷新重建保留历史图键盘焦点和仍在可见页的选择。翻页边界禁用，按钮提供「更早的周期」「更新的周期」等辅助功能标签。当前轮待确认仅显示在当前轮详情，不附加到已结束轮次。柱组不使用实线或虚线描边，当前/固定选择/临时悬停仅用柱体区域的浅绿色圆角底色提示，日期与百分比置于底色下方；数据过期时界面说明余额为最后观测。2026-11-13 的补充复核见 `docs/verification/2026-11-13-quota-cycle-history-review.md`。
 
 ## 已知限制（如实标注）
 

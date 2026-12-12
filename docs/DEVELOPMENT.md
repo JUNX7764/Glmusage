@@ -1,7 +1,7 @@
 # GlmUsage 开发与维护
 
 > **当前工程事实源**。构建、测试、发布、接口或权限行为变化时，应在同一个提交中更新本文。
-> 最后核对：2026-11-26。
+> 最后核对：2026-12-12。
 
 ## 文档入口与效力
 
@@ -24,20 +24,24 @@
 ./build.sh
 ```
 
-`build.sh` 重建项目内的 `GlmUsage.app`，优先使用本机 `local-codesign` 身份，缺失时回退 ad-hoc，再验证签名。脚本复制入口到临时 `main.swift`，与 `Sources/` 中的周期回顾模块一起编译；临时目录由脚本清理。
+`build.sh` 重建项目内的 `GlmUsage.app`，优先使用本机 `local-codesign` 身份，缺失时回退 ad-hoc，再验证签名。脚本将入口符号链接到临时 `main.swift`，与根目录和 `Sources/` 中其余 Swift 文件一起编译。脚本负责清理临时目录。
 
 ## 原理与数据边界
 
 - **凭据**：优先使用 `GLM_API_KEY`，其次使用用户在 GlmUsage 面板中连接的套餐 API Key，最后回退到 ZCode `~/.zcode/v2/credentials.json` 中支持的凭据（按 `coding-plan` API Key > `oauth:bigmodel:access_token` > `oauth:linked_bigmodel` 顺序，高优先级存在但不可用时绝不静默降级）。`enc:v1` 可使用 `ZCODE_CREDENTIAL_SECRET` 参与密钥派生；`enc:v2:os` 依赖系统钥匙串授权，`enc:v2:env` 不支持。`oauth:linked_bigmodel`（ZCode 4.0 `zai_cn` 关联 BigModel）解密后解析 `accessToken` 与可选 `customerId`（用于周额度历史账号域隔离，不写日志或 `status.json`，也不从 `oauth:zai_cn:user_info` 误读邮箱）。用户主动连接时先查询额度验证，成功后存入 GlmUsage 的 macOS 钥匙串条目；模态连接/解锁弹窗结束后若面板已关闭会自动重展并保持常开，确保底部结果提示可见。重置卡使用 ZCode 双 token（`zcodejwttoken` 与 BigModel `access_token` / 回退 `oauth:linked_bigmodel` 的 `accessToken`）；可读取已授权的 `enc:v2:os` 登录态。API Key 与 OAuth token 不写入仓库、日志或诊断状态。
 - **连接入口**：底部不再显示「套餐设置」，顶部「GLM 用量」是无边框、可键盘访问的连接设置入口，悬停提供提示。已知凭据缺失/格式不支持、HTTP 401/403 或钥匙串未授权时显示「修复连接」；锁定优先解锁对应来源，其他凭据问题进入备用设置，HTTP 5xx/超时继续自动重试而不引导填 Key。启动不再在1.5秒后主动调用交互式解锁；启动与定时刷新仅non-interactive读取，系统授权仅由用户显式点击触发，既有已保存来源不自动删除或切换。
+- **连接切换**：断开手动连接时，钥匙串删除成功或条目已不存在才回退到自动读取。切换连接时清除原连接的用量、额度、卡片和成功时间。暂时读不到凭据时保留既有用量，恢复后再核对归属。同一已确认 OAuth 账号续期可以沿用缓存。周额度刷新失败时，即使已显示「修复连接」，底栏仍显示失败。
+- **钥匙串兼容**  后台设置 LAContext 禁止交互。旧文件钥匙串继续使用独立的进程级开关适配器，串行执行。获取或禁用开关失败时停止查询，恢复失败后在下次操作前先恢复。离线测试只注入模拟开关。
+- **卡片布局**  MCP 工具、模型速度、缓存命中首次默认收起。旧版已保存布局缺少 expandedDetails 时沿用展开状态，隐藏和排序保持不变。恢复默认时清空这三张卡的展开偏好。
 - **额度与用量**：通过智谱监控接口查询 5 小时、7 天额度、模型 Token / 调用数和 MCP 工具次数。
 - **额度周期回顾**：只采集独立额度刷新通道中无警告、带有效 reset 的新鲜周额度；周期、证据、连接分区和存储边界见 `docs/project/17-quota-cycle-history.md`。
 - **Start Plan 用量**：只读 `~/.zcode/cli/db/db.sqlite` 的 `model_usage`，按请求时间将国内 Start Plan 的 Token 与调用数补入今天、近 7 天、近 30 天、模型明细和每日趋势。同名模型忽略大小写合并，保留官方显示名。使用 `provider_total_tokens`，缺失时回退 `computed_total_tokens`，缓存输入已计入总数；仅纳入已结束且 Token 大于零的请求，实际重试的额外消耗保留。使用系统 SQLite3，无第三方依赖。
-- **补统计边界**：赠送余额接口只提供额度桶累计值，不能用于拆分历史周期。补统计覆盖本机已记录的请求，其他设备的赠送用量不可得。缺少数据库或旧版无请求表时沿用服务端统计；现有表读取失败则保留上次完整合并值并提示待更新。手动连接或环境变量提供 API Key 时使用该 Key 的服务端统计，避免混入其他 ZCode 账号的本机用量。预览与自检使用假数据。
+- **补统计边界**：赠送余额接口只提供额度桶累计值，不能用于拆分历史周期。补统计覆盖本机已记录的请求，其他设备的赠送用量不可得。缺少数据库、旧版无请求表时沿用服务端统计。三个窗口共用一次只读查询，等三个请求结束后同批提交。本机读取失败或等待超过 15 秒，保留完整旧值、模型明细、每日桶及成功时间，显示待更新。首次失败不填零。单个服务端窗口失败仍单独保留旧值。手动连接或环境变量提供 API Key 时使用该 Key 的服务端统计，避免混入其他 ZCode 账号的本机用量。预览与自检使用假数据。
 - **订阅**：通过 `/api/biz/subscription/list` 获取有效套餐与到期时间；明确无有效订阅时清除旧套餐数据，普通失败保留旧值并提示。
-- **重置卡**：通过 ZCode `/api/v1/coding-plan/reset/status` 查询 5 小时卡和周卡。手动使用走 `/reset/use`，必须由用户点击并二次确认；结果未知时按卡类型复用原幂等 key，禁止生成新请求盲目重试。
+- **重置卡**：通过 ZCode `/api/v1/coding-plan/reset/status` 查询 5 小时卡和周卡。手动使用走 `/reset/use`，必须由用户点击并二次确认；只有 code 为 0 且 data.used 为 JSON 布尔值 true 才确认成功。卡片列表绑定 ZCode 登录态，确认前后检查账号。发送前加锁并原子保存未决请求，失败即停止。非 HTTP 200、缺失状态或成功数据不完整时保留原请求。同一卡型未决记录超过七天、旧记录缺少归属或账号不符时阻止发送。直接登录和关联账号分别按同源标识做域隔离散列，身份未知时仅允许原进程同会话重试。历史归因单独校验。
 - **Peak**：按 Asia/Shanghai 计算工作日高峰、周末和活动时段。活动日期修改后必须运行 `--peak-test`。
 - **开机自启**：偏好记录 = `~/Library/LaunchAgents/com.local.glm-usage.plist` 的存在与否，入口为面板页头 ⚙ 设置菜单（item 状态反映 plist 实况，点击即翻转）。**默认开启**（2026-11-22）：仅当用户从未显式选择（UserDefaults `login.explicitChoiceRecorded` 缺失）且无 plist 时，启动静默写入偏好——不 bootstrap（当前实例已在运行，bootstrap 会拉起第二实例叠位），下次登录由 launchd 接管、更新时由 update.sh 接管；任何显式 toggle 落盘都会记录选择标记，此后启动不再自动写，显式关闭过的用户永不被静默重新开启。切换时 App 只读探测（`launchctl print` + plist 存在性，决策矩阵见 `Sources/GLMLaunchAgent.swift`）；需要立即生效的两种结果弹三键确认（立即重启并生效 / 仅保存偏好 / ESC 取消），受控重启固定为「写/删 plist → 派生 detach helper → App 正常 exit(0) → helper 等进程消失并以 `pgrep -x` 按真实可执行进程名防双实例守卫后 bootstrap（ON）或 bootout+`open -n`（OFF）」，App 内绝不直接 bootstrap/bootout 自己；helper 失败写固定回执文件，下次启动提示一次后清除。已加载任务指向其他副本（身份不匹配）时只落盘偏好并报错，绝不碰别人的 job。
+- **自启保存失败**：偏好写入或移除失败时显示提示，不记为已保存，不派生重启助手。
 - **更新脚本接管规则**：`scripts/update.sh` 的 bootout 判定保持「已加载且身份匹配」；替换后的启动判定为 plist 偏好存在或原 job 已加载 → bootstrap（回滚同规则），两者皆无 → `open -n`。曾加载但偏好缺失的遗留状态按 App 同款定义恢复 plist 保守保留托管语义；plist 指向其他副本一律中止。
 - **刷新**：额度每 10 秒，慢项每 5 分钟；系统休眠唤醒后延迟 2.5 秒自动补刷一次全量数据（走既有 `RefreshGate` 去重）；失败保留旧值与原成功时间，并显示错误或过期状态。
 
@@ -46,6 +50,8 @@
 面板连接和环境变量 `GLM_API_KEY` 均使用[个人或团队编程套餐对应的 API Key](https://docs.bigmodel.cn/cn/coding-plan/extension/coding-tool-helper)。`GLM_API_KEY` 由 GlmUsage 启动进程的环境提供。面板连接使用本机钥匙串，钥匙串要求重新授权时可在面板重新连接。
 
 ## 调试与自检
+
+`--preview` 或任意 `--preview-*` 参数均进入离线预览，不能与联网的 `--once` 混用。以下原生 GUI 回归需逐个执行，每次退出后间隔至少 5 秒。键盘回归必须取得窗口焦点。
 
 ```bash
 # 离线自检：临时目录和假数据，不读真实 ZCode 凭据、不联网
@@ -95,6 +101,9 @@ bash -n build.sh scripts/update.sh scripts/release.sh
 # 合成事件驱动（测试内断开真实 tracking，不受真实光标扰动）；与其他 GUI 测试错开 ≥5s
 ./GlmUsage.app/Contents/MacOS/GlmUsage --preview-hover-test
 
+# 更新确认框的滚动、取消、预览安装与背景切换
+./GlmUsage.app/Contents/MacOS/GlmUsage --preview-update-test
+
 # 更新流程预览（进度行原位展示；不执行真实更新）
 ./GlmUsage.app/Contents/MacOS/GlmUsage --preview-updating
 ./GlmUsage.app/Contents/MacOS/GlmUsage --preview-updating-install
@@ -114,10 +123,18 @@ bash -n build.sh scripts/update.sh scripts/release.sh
 
 | 文件 | 说明 |
 |---|---|
-| `GlmUsage.swift` | 应用入口、数据层、刷新调度与面板组装 |
+| `GlmUsage.swift` | 唯一应用入口、命令行模式分派 |
+| `Sources/GLMAppDelegate.swift`、`GLMRefresh*.swift` | 生命周期、状态与刷新调度 |
+| `Sources/GLMCredentials.swift`、`GLMKeychainLegacy.swift`、`GLMFetcher.swift` | 凭据、登录钥匙串兼容层与网络请求 |
+| `Sources/GLMReset*.swift`、`GLMPendingResetStore.swift` | 用卡确认、账号校验和防重记录 |
+| `Sources/GLMPanel*.swift`、`GLMDailyChart.swift` | 面板快照、组装、组件和每日图 |
+| `Sources/GLMOfflineRegression.swift`、`GLMPreview*.swift` | 离线自检、假数据与原生交互回归 |
+| `Sources/GLMUsageModels.swift`、`GLMStartPlan*.swift` | 统计模型、SQLite 只读查询、共享预加载和失败测试 |
+| `Sources/GLMPeak.swift`、`GLMUpdates.swift`、`GLMOnceMode.swift` | 峰谷、更新与单次联网模式 |
 | `PanelCustomization.swift` | 面板卡片布局模型（`GLMPanelLayout`）与卡片设置视图（`GLMCardSettingsView`） |
 | `Sources/GLMQuotaCycle*.swift` | 周额度历史的模型、上下文、存储、协调器与原生视图 |
-| `Sources/GLMLaunchAgent.swift` | 开机自启开关的决策矩阵、只读探测、受控重启 helper 与失败回执 |
+| `Sources/GLMPreviewMode.swift` | 离线预览与弹出面板测试的启动参数识别 |
+| `Sources/GLMLaunchAgent.swift` | 开机自启开关的决策矩阵、只读探测、偏好保存、受控重启 helper 与失败回执 |
 | `Sources/GLMLinkedBigModel.swift` | ZCode 4.0 `oauth:linked_bigmodel` JSON 负载的纯函数解析 |
 | `Sources/GLMPanelVisuals.swift`、`Sources/GLMAnimatedTokenValue.swift`、`Sources/GLMDeltaChip.swift` | 绘图几何、每日 Token 数值过渡和比较值胶囊 |
 | `tests/ui_refinements_test.py` | 独立 Swift 视觉几何、数值过渡、胶囊和图标离线夹具 |
@@ -153,4 +170,4 @@ bash -n build.sh scripts/update.sh scripts/release.sh
 
 面板背景从页头「⚙ → 背景样式」进入，默认纯色；液态玻璃需 macOS 26+，旧系统回退经典毛玻璃，系统开启降低透明度时显示纯色。九张内容卡（含额度周期回顾、模型速度与缓存命中）的独立显隐与顺序从「⚙ → 卡片显示与排序…」进入，布局保存在本机，可恢复默认。`--preview --preview-background=solid|classicMaterial|liquidGlass` 可使用假数据预览；`--preview --preview-update-notes` 预览更新确认，不执行真实更新。版本说明来自所选可安装 Release，确认前不下载。
 
-手动套餐连接时，如 ZCode 登录资料可在后台读取且含有效邮箱，标题直接显示该邮箱；此邮箱不证明与套餐 API Key 属于同一账号。读取失败时隐藏，不保留该来源的旧邮箱；不新增网络请求。
+手动套餐连接时，如 ZCode 登录资料可在后台读取且含有效邮箱，标题显示该邮箱，悬停及辅助功能提示其来源。此邮箱可能与套餐 API Key 属于不同账号。读取失败时隐藏，不保留该来源的旧邮箱；不新增网络请求。

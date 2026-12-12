@@ -16,17 +16,12 @@ struct GLMPanelSnapshot: Equatable {
 
     // MARK: 结构层（任一变化 → 整棵重建）
 
-    /// 展开收起与周期切换：行数结构变化，全量重建语义
+    /// 仅保存未由布局和统计卡持有的展开状态。
     struct Structure: Equatable {
         var tokenExpanded = true
         var modelExpandedWindows: Set<Int> = []
-        var mcpExpanded = true
         var dailyExpanded = true
         var historyExpanded = true
-        var speedExpanded = true
-        var cacheExpanded = true
-        var speedPeriod = GLMLocalModelStats.Period.sevenDays
-        var cachePeriod = GLMLocalModelStats.Period.sevenDays
     }
 
     struct Confirmation: Equatable {
@@ -47,11 +42,12 @@ struct GLMPanelSnapshot: Equatable {
     var planTier: GLMPlanTier = .unknown
     var planPillTooltip: String?
     var accountEmail: String?
-    var lastAttemptText = ""
+    var accountEmailIsZCode = false
     var updateMessage: String?
     // 底栏单行化（2026-11-22）：quotaLastOKText = 主额度（7 天窗口）成功时间展示文案，
     // 空串 = 无数据（底栏显示「—」）；refreshInFlight 仅手动刷新在飞为 true，
-    // 自动 10s 轮询不置位。失败信号复用 quota.week.errorLine（含「最后成功」原文）。
+    // 自动 10s 轮询不置位。修复连接时也要显示失败信号。
+    var quotaFailure: String?
     var quotaLastOKText = ""
     var refreshInFlight = false
 
@@ -117,6 +113,7 @@ struct GLMPanelSnapshot: Equatable {
             var staleLine: String?
             var lastOKLine: String?
         }
+        var pendingLine: String?
         var today = Window()
         var sevenDays = Window()
         var thirtyDays = Window()
@@ -192,6 +189,8 @@ struct GLMPanelSnapshot: Equatable {
             || updateButtonVisible != other.updateButtonVisible
             || recoveryAction != other.recoveryAction
             || structure != other.structure
+            || speed.period != other.speed.period
+            || cache.period != other.cache.period
     }
 
     /// 指定卡的内容子快照是否变化（逐卡增量更新单位）

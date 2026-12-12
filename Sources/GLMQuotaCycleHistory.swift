@@ -229,30 +229,36 @@ struct GLMQuotaHistoryBrowser: Equatable {
         let upper = pageAnchorID.flatMap { id in records.firstIndex { $0.id == id }.map { $0 + 1 } } ?? records.count
         return max(0, upper - pageSize)..<upper
     }
+    // 翻页、追加新记录或裁剪旧记录后，详情与方向键必须从可见柱子出发。
+    func visibleSelection(_ records: [GLMQuotaCycleRecord]) -> Int? {
+        let range = visibleRange(records)
+        return range.first { records[$0].id == selectedCycleID } ?? range.last
+    }
     mutating func pageOlder(_ records: [GLMQuotaCycleRecord]) {
         let range = visibleRange(records)
         let loadedStart = max(0, records.count - loadedLimit)
         guard range.lowerBound > loadedStart else { return }
         pageAnchorID = records[range.lowerBound - 1].id
+        selectedCycleID = pageAnchorID
     }
     mutating func pageNewer(_ records: [GLMQuotaCycleRecord]) {
         let upper = visibleRange(records).upperBound
+        guard upper < records.count else { return }
         let next = min(records.count, upper + pageSize)
         pageAnchorID = next == records.count ? nil : records[next - 1].id
+        selectedCycleID = records[upper].id
     }
     mutating func loadEarlier() { loadedLimit += 12 }
     mutating func select(_ id: UUID) { selectedCycleID = id }
     mutating func move(_ direction: Int, records: [GLMQuotaCycleRecord]) {
-        guard !records.isEmpty else { return }
-        let current = selectedCycleID.flatMap { id in records.firstIndex { $0.id == id } } ?? records.count - 1
-        let target = min(records.count - 1, max(max(0, records.count - loadedLimit), current + (direction < 0 ? -1 : 1)))
-        selectedCycleID = records[target].id
+        guard let current = visibleSelection(records) else { return }
+        // 到达首尾时翻页会直接返回，仍需保留当前可见选择（包括初始默认选中的最新一轮）。
+        selectedCycleID = records[current].id
+        let target = current + (direction < 0 ? -1 : 1)
         let range = visibleRange(records)
-        if target < range.lowerBound { pageAnchorID = records[range.lowerBound - 1].id }
-        else if target >= range.upperBound {
-            let upper = min(records.count, range.upperBound + pageSize)
-            pageAnchorID = upper == records.count ? nil : records[upper - 1].id
-        }
+        if target < range.lowerBound { pageOlder(records) }
+        else if target >= range.upperBound { pageNewer(records) }
+        else { selectedCycleID = records[target].id }
     }
 }
 

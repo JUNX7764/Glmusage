@@ -27,6 +27,7 @@ struct GLMPanelLayout: Equatable {
     private struct Stored: Codable {
         let order: [String]
         let hidden: [String]
+        let expandedDetails: [String]?
     }
 
     static let defaultsKey = "panelCardLayout.v1"
@@ -34,6 +35,14 @@ struct GLMPanelLayout: Equatable {
 
     private(set) var order: [GLMPanelCardID]
     private(set) var hidden: Set<GLMPanelCardID>
+
+    private static let detailCards: Set<GLMPanelCardID> = [.mcp, .speed, .cache]
+    private(set) var expandedDetails: Set<GLMPanelCardID> = []
+
+    mutating func toggleDetail(_ id: GLMPanelCardID) {
+        guard Self.detailCards.contains(id) else { return }
+        if !expandedDetails.insert(id).inserted { expandedDetails.remove(id) }
+    }
 
     var visibleOrder: [GLMPanelCardID] { order.filter { !hidden.contains($0) } }
 
@@ -76,13 +85,19 @@ struct GLMPanelLayout: Equatable {
 
     static func decode(_ data: Data?) -> Self {
         guard let data, let stored = try? JSONDecoder().decode(Stored.self, from: data) else { return .default }
-        return normalized(order: stored.order.compactMap(GLMPanelCardID.init),
-                          hidden: Set(stored.hidden.compactMap(GLMPanelCardID.init)))
+        var layout = normalized(order: stored.order.compactMap(GLMPanelCardID.init),
+                                hidden: Set(stored.hidden.compactMap(GLMPanelCardID.init)))
+        // 旧版已保存的布局保持原有展开状态。新用户和恢复默认从折叠状态开始。
+        layout.expandedDetails = stored.expandedDetails.map {
+            Self.detailCards.intersection($0.compactMap(GLMPanelCardID.init))
+        } ?? Self.detailCards
+        return layout
     }
 
     func encoded() throws -> Data {
         let stored = Stored(order: order.map(\.rawValue),
-                            hidden: GLMPanelCardID.allCases.filter { hidden.contains($0) }.map(\.rawValue))
+                            hidden: GLMPanelCardID.allCases.filter { hidden.contains($0) }.map(\.rawValue),
+                            expandedDetails: GLMPanelCardID.allCases.filter { expandedDetails.contains($0) }.map(\.rawValue))
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys]
         return try encoder.encode(stored)

@@ -6,7 +6,12 @@ GlmUsage 是 macOS 13+、Apple Silicon 的 GLM Coding Plan 原生 AppKit 菜单�
 
 | 入口 | 职责 |
 |---|---|
-| `GlmUsage.swift` | CredStore、Fetcher、Peak、更新、AppDelegate 与原生面板组装、离线自检 |
+| `GlmUsage.swift` | 唯一应用入口、命令行模式分派 |
+| `Sources/GLMAppDelegate.swift`、`GLMRefresh*.swift` | 生命周期、状态与刷新调度 |
+| `Sources/GLMCredentials.swift`、`GLMKeychainLegacy.swift`、`GLMFetcher.swift` | 凭据、登录钥匙串兼容层与网络请求 |
+| `Sources/GLMReset*.swift`、`GLMPendingResetStore.swift` | 用卡确认、账号校验和防重记录 |
+| `Sources/GLMPanel*.swift`、`GLMDailyChart.swift` | 面板快照、组装、组件和每日图 |
+| `Sources/GLMOfflineRegression.swift`、`GLMPreview*.swift` | 离线自检、假数据与原生交互回归 |
 | `PanelCustomization.swift` | 面板卡片布局模型与卡片设置视图（显隐、排序、恢复默认） |
 | `Sources/GLMQuotaCycle*.swift` | 周额度历史：观测、连接分区、版本化存储、协调器与原生视图 |
 | `build.sh`、`scripts/update.sh`、`scripts/release.sh` | 本地打包、就地更新、发布 |
@@ -35,7 +40,7 @@ codesign --verify --deep --strict GlmUsage.app
 - 凭据文件只读；启动/后台钥匙串读取 non-interactive，不自动弹授权框，交互解锁仅由用户点击修复/连接设置触发。Key、token、认证头、原幂等 key 不进代码、提交、日志或诊断状态。preview/自检使用假数据、临时根，不读真实凭据/pending/history，不初始化真实历史仓库。
 - 手动套餐 API Key 与 ZCode 登录态/邮箱不一定同账号。历史 API Key 按连接隔离、更换 Key 不自动合并；OAuth 回退历史仅在 user_info 同源身份可证时按账号 id 域隔离持久化，否则仅本进程记录；未证实同身份的用卡不得标主动重置，归因证明不落盘（载入即未归属）。
 - 额度独立10s刷新，慢项5min，手动全量；失败保留旧值与原成功时间。历史只收本次有效无 warning 的 fresh.week，不拿合并缓存当新样本，不从 Token/赠送用量反推积分，不补假周期或漏周零柱。
-- 重置卡消费仅用户点击并二次确认，preview 禁用，绝不自动触发；成功严格 code==0 且 data.used==true；结果未知复用原幂等 key，成功后保留既有3秒补刷。5小时卡不能结束周额度历史。
+- 重置卡消费仅用户点击并二次确认，preview 禁用，绝不自动触发；成功严格 code==0 且 data.used==true；发送前原子保存防重记录，结果未知仅同账号有效期内复用原幂等 key，无法确认则阻止发送，成功后保留既有3秒补刷。5小时卡不能结束周额度历史。
 - Peak 固定 Asia/Shanghai，高峰工作日14:00–18:00全价、其余/周末5折；修改活动日期必跑 peak-test，不二次对接口积分打折。
 - 重要系统配置、凭据写入、真实用卡、安装/重载、公开发布与危险 Git 操作须获相应授权。不得混淆 worktree 构建与用户已安装 App，不结束用户生产进程。更新器只处理目标 tag/目标 App 及其实际 LaunchAgent，禁止按名称模糊 kill；面板更新进度原位展示，不弹独立窗口、不抢焦点。
 - 多个 usage app 部署/重载须错开≥5s，避免菜单栏图标叠位；KeepAlive 使用 SuccessfulExit=false，正常退出不保活、崩溃保活有节流。具体操作与旧问题证据按需读取专题，不在此扩写。

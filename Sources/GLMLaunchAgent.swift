@@ -22,7 +22,7 @@ enum GLMLaunchAgent {
 
     static let label = "com.local.glm-usage"
 
-    /// 偏好记录路径（生产 LaunchAgent plist；本模块自身绝不写它，写入由 App 开关路径执行）
+    /// 偏好记录路径（生产 LaunchAgent plist，仅由 App 偏好路径指定）
     static var plistPath: String { NSHomeDirectory() + "/Library/LaunchAgents/\(label).plist" }
 
     /// 「用户做过显式选择」标记（UserDefaults，Bool=true）。plist 不存在有歧义
@@ -33,6 +33,25 @@ enum GLMLaunchAgent {
     /// 选择且当前无 plist 时自动写入偏好。显式关闭过的用户永远不被静默重新开启。
     static func shouldAutoEnableOnLaunch(preview: Bool, explicitChoiceRecorded: Bool, plistExists: Bool) -> Bool {
         !preview && !explicitChoiceRecorded && !plistExists
+    }
+
+    /// 调用方必须确认偏好已落盘，才能提示成功或退出并交接给 helper。
+    static func savePreference(enabled: Bool, executablePath: String?, at file: URL) throws {
+        let manager = FileManager.default
+        if enabled {
+            guard let executablePath, !executablePath.isEmpty else { throw CocoaError(.fileNoSuchFile) }
+            try manager.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try plistContent(executablePath: executablePath).write(to: file, atomically: true, encoding: .utf8)
+        } else {
+            do {
+                guard try file.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile == true else {
+                    throw CocoaError(.fileWriteUnknown)
+                }
+                try manager.removeItem(at: file)
+            } catch CocoaError.fileNoSuchFile, CocoaError.fileReadNoSuchFile {
+                // 已不存在，目标偏好已经生效。
+            }
+        }
     }
 
     // MARK: 决策矩阵
