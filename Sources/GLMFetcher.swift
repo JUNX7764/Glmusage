@@ -106,7 +106,7 @@ enum Fetcher {
             return result
         }
         result.level = data["level"] as? String
-        guard let limits = data["limits"] as? [[String: Any]] else {
+        guard let limits = data["limits"] as? [Any] else {
             result.fiveHourError = "missing or invalid limits"
             result.weekError = "missing or invalid limits"
             result.quotaError = "missing or invalid limits"
@@ -115,7 +115,9 @@ enum Fetcher {
 
         var sawFive = false
         var sawWeek = false
-        for row in limits {
+        // 逐行校验：非对象行无法归属窗口，不能让它抹掉同批有效的 5H / 7D。
+        // 未找到有效窗口时仍由下方独立报错，沿用旧值，不补零。
+        for case let row as [String: Any] in limits {
             let type = row["type"] as? String ?? ""
             let unit = GLMNumber.integer(row["unit"])
             let number = GLMNumber.integer(row["number"])
