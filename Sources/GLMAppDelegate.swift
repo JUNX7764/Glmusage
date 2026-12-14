@@ -714,6 +714,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             applyBackgroundStyle()
             popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
             if popover.isShown {
+                // 打开时避免 AppKit 默认聚焦标题按钮，按 Tab 后再进入控件。
+                panelController.view.window?.makeFirstResponder(nil)
                 installClickMonitors()
                 panelHoverController?.installPanelTrackingIfNeeded()
             }

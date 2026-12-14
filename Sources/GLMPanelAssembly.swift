@@ -231,6 +231,8 @@ extension AppDelegate {
     /// 动态 key view 链：按 panelLayout.visibleOrder 在当前树中定位「板块标题 → 柱图」
     /// 并按可见顺序显式连接（逐卡替换后同样调用，链里不留旧视图）。
     private func wirePanelFocusChain(_ s: GLMPanelSnapshot) {
+        // 先让 AppKit 把新装入的标题等控件接回 Tab 顺序，再按卡片布局连接自定义控件。
+        panelController.view.window?.recalculateKeyViewLoop()
         var chain: [NSView] = []
         for id in s.layout.visibleOrder {
             guard let card = panelCardView(id) else { continue }

@@ -222,6 +222,9 @@ extension AppDelegate {
         wait(0.5)
         expectShown(true, "dwell-opens")
         guard panelPresentedByHover else { fail("hover-open must mark presentedByHover") }
+        guard let window = panelController.view.window, window.firstResponder === window else {
+            fail("hover-open focused a control")
+        }
 
         // 2. 图标→面板跨桥区：先排 hide 后被面板 enter 取消，保持打开
         pointAt(panelRect.midX, panelRect.midY)
@@ -1131,6 +1134,11 @@ extension AppDelegate {
         guard popover.isShown, let window = panelController.view.window, window.isKeyWindow else {
             fail("opening/key-window")
         }
+        guard window.firstResponder === window else {
+            fail("unexpected initial focus: \(String(describing: window.firstResponder))")
+        }
+        buildPanel()
+        guard window.firstResponder === window else { fail("rebuild focused a control") }
         func findView<T: NSView>(_ root: NSView, _ type: T.Type) -> T? {
             if let match = root as? T { return match }
             for child in root.subviews {
@@ -1250,6 +1258,11 @@ extension AppDelegate {
         typealias Step = () -> Void
         var steps: [Step] = []
         steps.append {
+            guard let title = self.findPanelView(self.panelController.view, identifier: "GLMConnectionTitle"),
+                  title.canBecomeKeyView, title.focusRingType == .default else { fail("connection title inaccessible") }
+            sendKey(48, characters: "\t")
+            guard window.firstResponder === title else { fail("first Tab did not focus connection title") }
+            print("GLM_DAILY_TEST title focus on Tab: PASS")
             // 键盘可达性：不点击、不强设 first responder，模拟 Full Keyboard Access 下
             // Tab 沿 key view loop 走到柱图（面板已显式接线「用量情况」→ 柱图 → 「MCP 工具」）
             var reached = canvas === window.firstResponder
