@@ -52,13 +52,20 @@ enum GLMStartPlanRegression {
             let absent = try GLMStartPlanUsage.load(from: before, to: now,
                                                      databasePath: fixture.appendingPathComponent("absent.sqlite").path)
             try expect(absent.records.isEmpty, "a genuinely missing database must remain optional")
+            // 速度和缓存卡与 Start Plan 共用同一路径；读不到目录不能当作没有用量。
+            func expectStatsReadFailure(_ path: String) throws {
+                let single = try? GLMLocalModelStats.load(from: before, to: now, databasePath: path)
+                let batch = try? GLMLocalModelStats.loadAll(now: now, databasePath: path)
+                try expect(batch == nil, "unreadable stats path replaced all periods with empty snapshots")
+                try expect(single == nil, "unreadable stats path produced an empty snapshot")
+            }
             let notDirectory = fixture.appendingPathComponent("not-a-directory")
             try Data().write(to: notDirectory)
+            let invalidPath = notDirectory.appendingPathComponent("db.sqlite").path
+            try expectStatsReadFailure(invalidPath)
             var rejected = false
-            do {
-                _ = try GLMStartPlanUsage.load(from: before, to: now,
-                                               databasePath: notDirectory.appendingPathComponent("db.sqlite").path)
-            } catch { rejected = true }
+            do { _ = try GLMStartPlanUsage.load(from: before, to: now, databasePath: invalidPath) }
+            catch { rejected = true }
             try expect(rejected, "path errors other than ENOENT must not become empty usage")
             let lockedDirectory = fixture.appendingPathComponent("unsearchable", isDirectory: true)
             try FileManager.default.createDirectory(at: lockedDirectory, withIntermediateDirectories: true)
@@ -67,6 +74,7 @@ enum GLMStartPlanRegression {
             let inaccessible = lockedDirectory.appendingPathComponent("db.sqlite").path
             var info = stat()
             if lstat(inaccessible, &info) != 0 && errno == EACCES {
+                try expectStatsReadFailure(inaccessible)
                 var denied = false
                 do { _ = try GLMStartPlanUsage.load(from: before, to: now, databasePath: inaccessible) }
                 catch { denied = true }
