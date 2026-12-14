@@ -904,6 +904,64 @@ extension AppDelegate {
         exit(0)
     }
 
+    /// 原生弹层里的剩余比例与重置卡提示。不模拟真实用卡，也不需要键盘焦点。
+    func testPreviewQuotaResetPresentation() {
+        func fail(_ message: String) -> Never {
+            fputs("GLM quota/reset presentation test: FAIL \(message)\n", stderr)
+            exit(1)
+        }
+        func views(_ root: NSView) -> [NSView] { [root] + root.subviews.flatMap(views) }
+        func labels(_ id: GLMPanelCardID) -> [String] {
+            guard let card = panelCardView(id) else { fail("missing \(id) card") }
+            return views(card).compactMap { ($0 as? NSTextField)?.stringValue }
+        }
+        guard preview, popover.isShown, panelController.view.window != nil else { fail("offline popover not shown") }
+        let amounts = labels(.quota)
+        guard amounts.contains("剩余额度"), amounts.contains("剩余 82%"), amounts.contains("剩余 32%"),
+              amounts.contains("│ 剩余时间"), amounts.contains(where: { $0.contains("比匀速多 22 个百分点") }),
+              amounts.contains(where: { $0.contains("比匀速少 18 个百分点") }),
+              let quota = panelCardView(.quota),
+              views(quota).contains(where: { $0.accessibilityLabel() == "5 小时 剩余 82%" }),
+              views(quota).contains(where: { $0.accessibilityLabel() == "7 天 剩余 32%" }) else {
+            fail("remaining amounts and pace must be visible and readable without hovering: \(amounts)")
+        }
+        guard labels(.resetCards).contains(GLMPanelSnapshot.ResetCardsCard.accountNotice) else {
+            fail("missing account warning before reset")
+        }
+
+        // 模拟已保存原请求、回调结果未知及临时提示到期，不发送请求、不读写真实记录。
+        resetCardSession = "fixture-A"
+        resetUseIdentity = ("fixture-A", "account:fixture")
+        pendingResetKeys[ResetCardType.week.rawValue] = .init(key: "fixture", createdAt: Date(), owner: "account:fixture")
+        resetTypeInFlight = .week
+        updateUI()
+        guard labels(.resetCards).contains("周重置卡 · 正在处理…") else { fail("missing in-flight status") }
+        popover.performClose(nil)
+        guard !popover.isShown else { fail("popover did not close") }
+
+        resetTypeInFlight = nil
+        setUpdateMessage("周重置卡使用结果待确认")
+        setUpdateMessage(nil)
+        togglePanel()
+        guard popover.isShown, panelController.view.window != nil else { fail("popover did not reopen") }
+        guard labels(.quota).contains("剩余 32%"), labels(.quota).contains("剩余 82%"),
+              labels(.resetCards).contains("周重置卡 · 待核对：请先在 ZCode 核对余量。"),
+              updateMessage == nil else { fail("unknown reset result was lost or altered quotas after reopening") }
+
+        bindResetCardSession("fixture-B")
+        guard labels(.resetCards).contains("周重置卡 · 待核对：有未决记录，请在 ZCode 检查账号和余量。"),
+              pendingResetKeys[ResetCardType.week.rawValue] != nil else {
+            fail("account switch must not attribute or discard an existing pending record")
+        }
+        pendingResetKeys.removeValue(forKey: ResetCardType.week.rawValue)   // 模拟明确结果且记录清理成功。
+        updateUI()
+        guard !labels(.resetCards).contains(where: { $0.contains("待核对") }) else {
+            fail("resolved request still shows a pending state")
+        }
+        print("GLM quota/reset presentation test: PASS")
+        exit(0)
+    }
+
     // 面板增量渲染回归（L1：无变化跳过 + 关闭期标脏；假数据 + 隔离预览，绝不读真实凭据）。
     // 断言重建计数器：旧实现每轮 updateUI 无条件整棵拆建、面板关着也拆建，
     // 以下「显示中无变化不重建」「关闭期变化不拆建只标脏」两条在旧实现下必然失败。
@@ -956,7 +1014,7 @@ extension AppDelegate {
         for id in GLMPanelCardID.allCases where id != .quota {
             guard (panelCardRefreshCounts[id] ?? 0) == (baselineCounts[id] ?? 0) else { fail("quota value change touched card \(id)") }
         }
-        guard texts(panelController.view).contains(where: { $0 == "45%" }) else { fail("fresh percent missing after quota refresh") }
+        guard texts(panelController.view).contains(where: { $0 == "剩余 45%" }) else { fail("fresh percent missing after quota refresh") }
         do {
             panelController.view.layoutSubtreeIfNeeded()
             guard let card = panelCardView(.quota) else { fail("missing quota card") }
@@ -967,7 +1025,7 @@ extension AppDelegate {
                 let frame = $0.convert($0.bounds, to: card)
                 return abs(frame.minX - GLMPanelCard.contentInset) < 1 && abs(frame.width - width) < 1 && frame.height == 14
             }),
-                  bars.contains(where: { $0.toolTip?.hasPrefix("剩余 45%，匀速参考 ") == true }) else {
+                  bars.contains(where: { $0.toolTip?.hasPrefix("剩余 45%，剩余时间 ") == true }) else {
                 fail("quota bar geometry or hint \(bars.map { $0.bounds })")
             }
             let saved = usage
@@ -982,13 +1040,13 @@ extension AppDelegate {
             updateUI()
             guard let staleCard = panelCardView(.quota) else { fail("missing stale quota card") }
             let staleBars = allViews(staleCard).compactMap { $0 as? GLMQuotaBar }
-            guard !texts(staleCard).contains("│ 匀速参考"), staleBars.count == 2,
+            guard !texts(staleCard).contains("│ 剩余时间"), staleBars.count == 2,
                   staleBars.allSatisfy({ $0.toolTip?.contains("参考暂不可用") == true })
             else { fail("invalid and stale markers still visible") }
             usage = saved
             weekLastOK = lastOK
             updateUI()
-            guard let recovered = panelCardView(.quota), texts(recovered).contains("│ 匀速参考") else {
+            guard let recovered = panelCardView(.quota), texts(recovered).contains("│ 剩余时间") else {
                 fail("missing recovered legend")
             }
         }
@@ -1045,7 +1103,7 @@ extension AppDelegate {
         togglePanel()
         waitOpen()
         guard panelRebuildCount == baseline + 1 else { fail("dirty open did not rebuild") }
-        guard texts(panelController.view).contains(where: { $0 == "100%" }) else { fail("dirty open did not show fresh value") }
+        guard texts(panelController.view).contains(where: { $0 == "剩余 100%" }) else { fail("dirty open did not show fresh value") }
         guard !panelDirty else { fail("dirty flag not cleared after rebuild") }
         // D. 展开/收起：结构性变化必须立即整棵重排（force 路径），全部可见卡计数 +1
         let beforeToggle = panelRebuildCount

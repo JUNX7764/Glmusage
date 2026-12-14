@@ -1026,13 +1026,24 @@ enum GLMOfflineRegression {
                 entry.reset = nil
                 try expect(Window.pace(for: entry, now: now, fresh: true) == nil, "missing reset must hide pace")
                 var window = Window(percentText: "82%", barFill: 164, pacePermille: 600)
-                try expect(window.barHint == "剩余 82%，匀速参考 60%，比参考多 22 个百分点", "slow consumption")
+                try expect(window.remainingPercentText == "剩余 82%"
+                           && window.paceComparisonText == "比匀速多 22 个百分点"
+                           && window.barHint == "剩余 82%，剩余时间 60%，比匀速多 22 个百分点", "slow consumption")
                 window.percentText = "32%"
-                try expect(window.barHint.hasSuffix("比参考少 28 个百分点"), "fast consumption")
+                window.pacePermille = 500
+                try expect(window.remainingPercentText == "剩余 32%"
+                           && window.paceComparisonText == "比匀速少 18 个百分点"
+                           && window.barHint.hasSuffix("比匀速少 18 个百分点"), "fast consumption")
+                window.pacePermille = 600
                 window.percentText = "60%"
-                try expect(window.barHint.hasSuffix("与参考持平"), "matched consumption")
+                try expect(window.barHint.hasSuffix("与匀速持平"), "matched consumption")
                 window.percentText = "<1%"
-                try expect(window.barHint == "剩余 <1%，匀速参考 60%", "sub-percent hint precision")
+                try expect(window.barHint == "剩余 <1%，剩余时间 60%"
+                           && window.paceComparisonText == nil, "sub-percent hint precision")
+                window.pacePermille = nil
+                window.percentText = "32%"
+                try expect(window.remainingPercentText == "剩余 32%" && window.paceComparisonText == nil,
+                           "hidden reference must not hide remaining balance or imply a pace")
                 dataSnapshot.quota.week.pacePermille = 500
                 try expect(baseSnapshot.cardDiffers(from: dataSnapshot, id: .quota) &&
                            !baseSnapshot.containsStructuralChange(to: dataSnapshot), "pace change updates quota card only")
@@ -1044,6 +1055,23 @@ enum GLMOfflineRegression {
             dataSnapshot.peak.isPeak = true
             try expect(baseSnapshot.cardDiffers(from: dataSnapshot, id: .peak), "peak flip captured")
             dataSnapshot = baseSnapshot
+            do {
+                typealias Card = GLMPanelSnapshot.ResetCardsCard
+                let sending = Card.pendingLine(for: .fiveHour, sending: true, cleanupFailed: false, decision: .retry)
+                let unknown = Card.pendingLine(for: .fiveHour, sending: false, cleanupFailed: false, decision: .retry)
+                let unverified = Card.pendingLine(for: .week, sending: false, cleanupFailed: false, decision: nil)
+                let cleanup = Card.pendingLine(for: .week, sending: false, cleanupFailed: true, decision: .retry)
+                try expect(sending == "5 小时重置卡 · 正在处理…" && unknown.contains("5 小时重置卡 · 待核对")
+                           && unverified.contains("周重置卡 · 待核对") && unverified.contains("账号和余量")
+                           && cleanup.contains("防重记录未清理") && !cleanup.contains("待核对"),
+                           "reset presentation lost in-flight, unknown, unverified or cleanup states")
+                dataSnapshot.resetCards.requestLines = [unknown]
+                try expect(baseSnapshot.cardDiffers(from: dataSnapshot, id: .resetCards)
+                           && !baseSnapshot.cardDiffers(from: dataSnapshot, id: .quota)
+                           && !baseSnapshot.containsStructuralChange(to: dataSnapshot),
+                           "pending reset must update only the reset card, not simulate a quota change")
+                dataSnapshot = baseSnapshot
+            }
             dataSnapshot.resetCards.rows = [.init(name: "5 小时卡", detail: "明天 08:00 过期", warning: false)]
             try expect(baseSnapshot.cardDiffers(from: dataSnapshot, id: .resetCards), "reset card rows captured")
             dataSnapshot = baseSnapshot

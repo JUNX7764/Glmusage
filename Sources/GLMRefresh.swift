@@ -13,6 +13,7 @@ extension AppDelegate {
     func bindResetCardSession(_ session: String) {
         guard resetCardSession != session else { return }
         resetCardSession = session
+        resetUseIdentity = nil
         usage.resetCards = nil
         usage.fiveHourCardsError = nil; usage.weekCardsError = nil; usage.resetCardsError = nil
         fiveHourCardsLastOK = nil; weekCardsLastOK = nil

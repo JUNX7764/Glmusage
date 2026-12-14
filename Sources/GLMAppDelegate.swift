@@ -24,7 +24,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     private var appAppearanceObs: NSKeyValueObservation?
     // 重置卡使用：进行中防重入；结果未知（网络/5xx）时按类型保留同一幂等 key，重试不重复扣卡
     var resetCardSession: String?
-    var resetUseInFlight = false
+    var resetTypeInFlight: ResetCardType?
+    var resetUseInFlight: Bool { resetTypeInFlight != nil }
+    // 只给面板区分可核对的未决请求，不用于授权；切换登录态后不沿用。
+    var resetUseIdentity: (session: String, owner: String)?
+    var resetCleanupFailures: Set<ResetCardType> = []
     var pendingResetKeys: [String: GLMPendingResetStore.Entry] = [:]
     var historyResetAttempts: [String: (token: GLMQuotaCaptureToken, baseline: UUID?, attributable: Bool)] = [:]
     // 自诊断与幂等 key 持久化目录（与 status.json 同目录；key 文件不含任何凭据）
@@ -114,6 +118,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         planConnectionGeneration &+= 1
         planDisplayOwner = nil
         resetCardSession = nil
+        resetUseIdentity = nil
         usage = UsageData()
         fiveHourLastOK = nil; weekLastOK = nil
         tokensTodayLastOK = nil; tokens7dLastOK = nil; tokens30dLastOK = nil
@@ -311,6 +316,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
                     }
                     if CommandLine.arguments.contains("--preview-perf-test") {
                         DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { self.testPreviewPanelPerf() }
+                    }
+                    if CommandLine.arguments.contains("--preview-quota-reset-test") {
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { self.testPreviewQuotaResetPresentation() }
                     }
                     if CommandLine.arguments.contains("--preview-hover-test") {
                         // 必须用 Timer 而非 dispatch 调度：本块处于 didFinishLaunching 的主队列

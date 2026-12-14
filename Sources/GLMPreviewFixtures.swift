@@ -41,7 +41,8 @@ extension AppDelegate {
         fiveHourLastOK = now; weekLastOK = now; tokensTodayLastOK = now; tokens7dLastOK = now; tokens30dLastOK = now; toolsLastOK = now; fiveHourCardsLastOK = now; weekCardsLastOK = now
         dailyLastOK = now   // 预览每日桶视为新鲜，避免误显「待更新」
         subscriptionLastOK = now
-        if CommandLine.arguments.contains("--preview-quota-pace") {
+        if CommandLine.arguments.contains("--preview-quota-pace")
+            || CommandLine.arguments.contains("--preview-quota-reset-test") {
             // 同一张卡呈现比匀速多、少两种状态。
             usage.fiveHour = LimitEntry(label: "5 小时窗口", isFiveHour: true, limit: 10000, used: 1800,
                                         remaining: 8200, usedRatio: 0.18, reset: now.addingTimeInterval(10800))
