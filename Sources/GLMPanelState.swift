@@ -38,12 +38,13 @@ extension AppDelegate {
         s.refreshInFlight = manualRefreshInFlight
         // 额度卡
         func quotaWindow(_ entry: LimitEntry?, _ error: String?, _ warning: String?, _ last: Date?, _ stale: Bool) -> GLMPanelSnapshot.QuotaCard.Window {
-            let ratio = entry?.usedRemainingRatio
             var window = GLMPanelSnapshot.QuotaCard.Window()
-            window.percentText = Fmt.pct(ratio)
-            window.bandPercent = ratio.map { GLMPanelSnapshot.quantizedRatio($0).band } ?? -1
-            window.barFill = ratio.map { GLMPanelSnapshot.quantizedRatio($0).fill }
             if let entry {
+                let ratio = entry.usedRemainingRatio
+                let levels = GLMPanelSnapshot.quantizedRatio(ratio)
+                window.percentText = Fmt.pct(ratio)
+                window.bandPercent = levels.band
+                window.barFill = levels.fill
                 window.remainingLine = "剩余 \(Fmt.credits(entry.remaining)) / \(Fmt.credits(entry.limit)) credits"
                 window.pacePermille = GLMPanelSnapshot.QuotaCard.Window.pace(
                     for: entry, now: now, fresh: !stale && error == nil && warning == nil)

@@ -347,7 +347,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
                     view.layoutSubtreeIfNeeded()
                     var region = view.bounds
                     if CommandLine.arguments.contains("--preview-quota-only"),
-                       let card = self?.findPanelView(view, identifier: "GLMPanelCard.quota") {
+                       let card = self?.panelCardView(.quota) {
                         region = card.convert(card.bounds, to: view).insetBy(dx: -16, dy: -8).intersection(view.bounds)
                     }
                     if let image = view.bitmapImageRepForCachingDisplay(in: region), image.pixelsWide > 0 {

@@ -224,15 +224,16 @@ extension AppDelegate {
         return nil
     }
 
+    func panelCardView(_ id: GLMPanelCardID) -> GLMPanelCard? {
+        panelRoot.arrangedSubviews.first { $0.identifier?.rawValue == "GLMPanelCard.\(id.rawValue)" } as? GLMPanelCard
+    }
+
     /// 动态 key view 链：按 panelLayout.visibleOrder 在当前树中定位「板块标题 → 柱图」
     /// 并按可见顺序显式连接（逐卡替换后同样调用，链里不留旧视图）。
     private func wirePanelFocusChain(_ s: GLMPanelSnapshot) {
         var chain: [NSView] = []
-        func cardView(_ id: GLMPanelCardID) -> NSView? {
-            panelRoot.arrangedSubviews.first { $0.identifier?.rawValue == "GLMPanelCard.\(id.rawValue)" }
-        }
         for id in s.layout.visibleOrder {
-            guard let card = cardView(id) else { continue }
+            guard let card = panelCardView(id) else { continue }
             switch id {
             case .usage:
                 if let toggle = findPanelView(card, identifier: "GLMRole.usage.section") { chain.append(toggle) }
@@ -374,9 +375,13 @@ extension AppDelegate {
     private func makeQuotaCard(_ s: GLMPanelSnapshot) -> GLMPanelCard {
         let card = GLMPanelCard()
         card.content.spacing = 8
-        let quotaHead = panelRow()
-        quotaHead.spacing = 6
-        quotaHead.heightAnchor.constraint(equalToConstant: 24).isActive = true
+        func headingRow() -> NSStackView {
+            let row = panelRow()
+            row.spacing = 6
+            row.heightAnchor.constraint(equalToConstant: 24).isActive = true
+            return row
+        }
+        let quotaHead = headingRow()
         quotaHead.addArrangedSubview(panelSymbol("stopwatch"))
         quotaHead.addArrangedSubview(panelLabel("用量进度", size: 12, bold: true))
         quotaHead.addArrangedSubview(panelSpacer())
@@ -397,9 +402,7 @@ extension AppDelegate {
                 view.widthAnchor.constraint(equalTo: group.widthAnchor).isActive = true
             }
 
-            let heading = panelRow()
-            heading.spacing = 6
-            heading.heightAnchor.constraint(equalToConstant: 24).isActive = true
+            let heading = headingRow()
             let title = panelLabel(name, size: 12, bold: true)
             title.setContentCompressionResistancePriority(.required, for: .horizontal)
             heading.addArrangedSubview(title)
@@ -419,8 +422,7 @@ extension AppDelegate {
             addToGroup(heading)
             addToGroup(GLMQuotaBar(window: w))
 
-            if let line = w.remainingLine { addToGroup(panelLabel(line, color: .secondaryLabelColor)) }
-            else { addToGroup(panelLabel("暂无数据", color: .secondaryLabelColor)) }
+            addToGroup(panelLabel(w.remainingLine ?? "暂无数据", color: .secondaryLabelColor))
             if let line = w.lastOKLine { addToGroup(panelLabel(line, color: .secondaryLabelColor)) }
             else if let line = w.errorLine { addToGroup(panelLabel(line, color: .systemRed)) }
             if let line = w.warningLine { addToGroup(panelLabel(line, color: .systemOrange)) }
