@@ -383,11 +383,12 @@ extension AppDelegate {
         }
         let quotaHead = headingRow()
         quotaHead.addArrangedSubview(panelSymbol("stopwatch"))
-        quotaHead.addArrangedSubview(panelLabel("用量进度", size: 12, bold: true))
+        quotaHead.addArrangedSubview(panelLabel("剩余额度", size: 12, bold: true))
         quotaHead.addArrangedSubview(panelSpacer())
         if s.quota.fiveHour.pacePermille != nil || s.quota.week.pacePermille != nil {
-            let legend = panelLabel("│ 匀速参考", size: 10, color: .secondaryLabelColor)
-            legend.toolTip = "竖线表示按时间匀速使用时应剩的额度"
+            let legend = panelLabel("│ 剩余时间", size: 10, color: .secondaryLabelColor)
+            legend.toolTip = "竖线表示本周期剩余时间的比例，作为匀速使用的参考"
+            legend.setAccessibilityLabel("竖线表示本周期剩余时间的比例")
             quotaHead.addArrangedSubview(legend)
         }
         addCardContent(quotaHead, to: card)
@@ -407,7 +408,8 @@ extension AppDelegate {
             title.setContentCompressionResistancePriority(.required, for: .horizontal)
             heading.addArrangedSubview(title)
             let ratio: Double? = w.bandPercent >= 0 ? Double(w.bandPercent) / 100 : nil
-            let pct = panelLabel(w.percentText, size: 14, bold: true, color: GLMRemainingColor.color(ratio))
+            let pct = panelLabel(w.remainingPercentText, size: 14, bold: true, color: GLMRemainingColor.color(ratio))
+            pct.setAccessibilityLabel("\(name) \(w.remainingPercentText)")
             pct.font = .monospacedDigitSystemFont(ofSize: 14, weight: .semibold)
             pct.setContentCompressionResistancePriority(.required, for: .horizontal)
             heading.addArrangedSubview(pct)
@@ -422,7 +424,8 @@ extension AppDelegate {
             addToGroup(heading)
             addToGroup(GLMQuotaBar(window: w))
 
-            addToGroup(panelLabel(w.remainingLine ?? "暂无数据", color: .secondaryLabelColor))
+            let details = [w.remainingLine ?? "暂无数据", w.paceComparisonText].compactMap { $0 }.joined(separator: " · ")
+            addToGroup(panelLabel(details, color: .secondaryLabelColor))
             if let line = w.lastOKLine { addToGroup(panelLabel(line, color: .secondaryLabelColor)) }
             else if let line = w.errorLine { addToGroup(panelLabel(line, color: .systemRed)) }
             if let line = w.warningLine { addToGroup(panelLabel(line, color: .systemOrange)) }
@@ -493,13 +496,16 @@ extension AppDelegate {
         resetBtn.contentTintColor = .secondaryLabelColor
         resetBtn.heightAnchor.constraint(equalToConstant: 20).isActive = true
         resetBtn.identifier = NSUserInterfaceItemIdentifier("GLMRole.reset.use")
-        resetBtn.isEnabled = s.resetCards.useButtonEnabled
-        let disabledReason = preview ? "预览模式下无法使用重置卡" : "重置卡使用中"
-        resetBtn.toolTip = s.resetCards.useButtonEnabled ? "使用一张重置卡，立即重置对应额度窗口" : disabledReason
-        resetBtn.setAccessibilityLabel(s.resetCards.useButtonEnabled ? "使用重置卡" : disabledReason)
+        resetBtn.isEnabled = s.resetCards.useBlockedReason == nil
+        resetBtn.toolTip = s.resetCards.useBlockedReason ?? "使用一张重置卡，立即重置对应额度窗口"
+        resetBtn.setAccessibilityLabel(s.resetCards.useBlockedReason ?? "使用重置卡")
         cardHead.addArrangedSubview(panelSpacer())
         if !s.resetCards.loginUnsupported { cardHead.addArrangedSubview(resetBtn) }
         card.content.addArrangedSubview(cardHead); cardHead.widthAnchor.constraint(equalTo: card.content.widthAnchor).isActive = true
+        addCardContent(panelLabel(GLMPanelSnapshot.ResetCardsCard.accountNotice, color: .secondaryLabelColor), to: card)
+        for line in s.resetCards.requestLines {
+            addCardContent(panelLabel(line, color: .systemOrange), to: card)
+        }
         if s.resetCards.loginUnsupported {
             addCardContent(panelLabel(s.resetCards.emptyText ?? "请在 ZCode 的「使用统计 → 编程套餐」查看和使用", color: .secondaryLabelColor), to: card)
         } else if let empty = s.resetCards.emptyText {

@@ -51,7 +51,7 @@ struct GLMPanelSnapshot: Equatable {
     var quotaLastOKText = ""
     var refreshInFlight = false
 
-    // MARK: 额度卡（用量进度）
+    // MARK: 额度卡（剩余额度）
 
     struct QuotaCard: Equatable {
         struct Window: Equatable {
@@ -74,17 +74,25 @@ struct GLMPanelSnapshot: Equatable {
                 return Int((seconds / duration * 1000).rounded())
             }
 
+            var remainingPercentText: String { "剩余 \(percentText)" }
+
+            private var referencePercent: Int? {
+                guard barFill != nil, let pacePermille else { return nil }
+                return (pacePermille + 5) / 10
+            }
+
+            var paceComparisonText: String? {
+                // 和主行精度一致；<1% 不当作 0% 或 1% 比较。
+                guard let referencePercent, let percent = Int(percentText.dropLast()) else { return nil }
+                let difference = percent - referencePercent
+                if difference == 0 { return "与匀速持平" }
+                return "比匀速\(difference > 0 ? "多" : "少") \(abs(difference)) 个百分点"
+            }
+
             var barHint: String {
                 guard barFill != nil else { return "剩余额度未知" }
-                let remaining = "剩余 \(percentText)"
-                guard let pacePermille else { return remaining + "，匀速参考暂不可用" }
-                let reference = (pacePermille + 5) / 10
-                let hint = remaining + "，匀速参考 \(reference)%"
-                // 与主行显示精度一致，<1% 不能当作 0% 或 1% 比较。
-                guard let percent = Int(percentText.dropLast()) else { return hint }
-                let difference = percent - reference
-                if difference == 0 { return hint + "，与参考持平" }
-                return hint + "，比参考\(difference > 0 ? "多" : "少") \(abs(difference)) 个百分点"
+                guard let referencePercent else { return remainingPercentText + "，匀速参考暂不可用" }
+                return remainingPercentText + "，剩余时间 \(referencePercent)%" + (paceComparisonText.map { "，" + $0 } ?? "")
             }
         }
         var fiveHour = Window()
@@ -116,8 +124,21 @@ struct GLMPanelSnapshot: Equatable {
         var countText: String?
         var emptyText: String?                // 登录态不支持 / 暂无数据 的整行文案
         var rows: [Row] = []
+        static let accountNotice = "使用当前 ZCode 账号的卡，可能与套餐账号不同。"
+
+        /// 保留已有防重记录对应的可见提示；不把无法核对归属的记录当成当前账号的操作。
+        static func pendingLine(for type: ResetCardType, sending: Bool, cleanupFailed: Bool,
+                                decision: GLMPendingResetStore.Decision?) -> String {
+            let name = type.displayName
+            if sending { return "\(name) · 正在处理…" }
+            if cleanupFailed { return "\(name) · 防重记录未清理，请在 ZCode 核对。" }
+            if decision == .retry { return "\(name) · 待核对：请先在 ZCode 核对余量。" }
+            return "\(name) · 待核对：有未决记录，请在 ZCode 检查账号和余量。"
+        }
+
         var errorLines: [String] = []
-        var useButtonEnabled = true
+        var requestLines: [String] = []
+        var useBlockedReason: String?
     }
 
     // MARK: 用量情况卡

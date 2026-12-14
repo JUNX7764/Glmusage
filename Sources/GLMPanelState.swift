@@ -79,7 +79,24 @@ extension AppDelegate {
                        nextLabel: peakInfo.nextLabel, nextTime: peakInfo.nextTime)
         // 重置卡卡
         s.resetCards.loginUnsupported = resetLoginUnsupported
-        s.resetCards.useButtonEnabled = !preview && !resetUseInFlight
+        if preview { s.resetCards.useBlockedReason = "预览模式下无法使用重置卡" }
+        else if resetUseInFlight { s.resetCards.useBlockedReason = "重置卡使用中" }
+        else if ![usage.resetCards?.fiveHour, usage.resetCards?.week].contains(where: {
+            $0?.contains(where: { $0 > now }) == true
+        }) {
+            s.resetCards.useBlockedReason = usage.resetCards?.availableCount(now: now) == 0
+                ? "暂无可用重置卡" : "暂未取得可用重置卡"
+        }
+        for type in ResetCardType.allCases {
+            guard let entry = pendingResetKeys[type.rawValue] else { continue }
+            let decision = resetUseIdentity.flatMap { identity -> GLMPendingResetStore.Decision? in
+                guard identity.session == resetCardSession, usage.resetCardsError == nil else { return nil }
+                return GLMPendingResetStore.decision(entry, owner: identity.owner, volatileSessionMatches:
+                    GLMResetIdentity.matchesVolatile(key: entry.key, session: identity.session), now: now)
+            }
+            s.resetCards.requestLines.append(GLMPanelSnapshot.ResetCardsCard.pendingLine(for: type,
+                sending: resetTypeInFlight == type, cleanupFailed: resetCleanupFailures.contains(type), decision: decision))
+        }
         if !resetLoginUnsupported {
             if let count = usage.resetCards?.availableCount(now: now), count > 0 { s.resetCards.countText = "×\(count)" }
             if let c = usage.resetCards {

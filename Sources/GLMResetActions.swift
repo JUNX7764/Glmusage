@@ -53,6 +53,18 @@ extension AppDelegate {
         beginUseReset(type)
     }
 
+    private func allowResetDecision(_ decision: GLMPendingResetStore.Decision) -> Bool {
+        let error: String
+        switch decision {
+        case .expired: error = "该重置卡存在超过 7 天的未决请求"
+        case .unattributed: error = "该重置卡存在无法确认账号的未决请求"
+        case .differentOwner: error = "该重置卡有其他账号的未决请求"
+        case .create, .retry: return true
+        }
+        setUpdateMessage("\(error)，请前往 ZCode 核对余量或使用；本次未发送。", dismissAfter: 10)
+        return false
+    }
+
     /// 使用一张重置卡：二次确认 → 写接口 → 刷新对账；绝不自动触发
     private func beginUseReset(_ type: ResetCardType) {
         guard !resetUseInFlight else { return }
@@ -74,16 +86,30 @@ extension AppDelegate {
         guard let nearest = available.min() else {
             setUpdateMessage("\(type.displayName)：暂无可用", dismissAfter: 4); return
         }
+        resetUseIdentity = (session, owner)
+        func decision(for entry: GLMPendingResetStore.Entry?) -> GLMPendingResetStore.Decision {
+            let volatileMatches = entry.map { GLMResetIdentity.matchesVolatile(key: $0.key, session: session) } ?? false
+            return GLMPendingResetStore.decision(entry, owner: owner, volatileSessionMatches: volatileMatches)
+        }
+        let shownDecision = decision(for: pendingResetKeys[type.rawValue])
+        guard allowResetDecision(shownDecision) else { return }
+
         // 仅直接 OAuth token 的 user_info 与本次 maas token 同源；关联账号不猜邮箱。
         let confirmation = GLMResetConfirmation(jwt: jwt, maas: maas,
                                                 email: CredStore.zcodeAccountEmail(record: record))
         NSApp.activate(ignoringOtherApps: true)
         let alert = NSAlert()
-        alert.messageText = "使用一张\(type.displayName)？"
+        let retrying = shownDecision == .retry
+        alert.messageText = retrying ? "重试\(type.displayName)的原请求？" : "使用一张\(type.displayName)？"
         alert.informativeText = "\(confirmation.accountDescription)\n该账号可能与面板套餐账号不同。\n剩余 \(available.count) 张，最近一张 \(Fmt.expires(nearest)) 到期。\n使用后立即重置对应额度窗口，操作不可撤销。"
         alert.alertStyle = .warning
-        alert.addButton(withTitle: "使用")
-        alert.addButton(withTitle: "取消")
+        let useButton = alert.addButton(withTitle: retrying ? "已核对，重试原请求" : "使用")
+        let cancelButton = alert.addButton(withTitle: "取消")
+        if retrying {
+            alert.informativeText += "\n请先在 ZCode 核对余量。重试会沿用原请求。"
+            useButton.keyEquivalent = ""
+            cancelButton.keyEquivalent = "\r"
+        }
         guard alert.runModal() == .alertFirstButtonReturn else { return }
 
         // 持锁覆盖读取、发送和结果清理，避免多个进程各生成一个 key。
@@ -115,21 +141,16 @@ extension AppDelegate {
             refresh(tokens: true, manual: true)
             setUpdateMessage("ZCode 登录状态已变化，请刷新后重新确认；本次未发送。", dismissAfter: 8); return
         }
-        let previous = entries[type.rawValue]
-        let volatileMatches = previous.map { GLMResetIdentity.matchesVolatile(key: $0.key, session: session) } ?? false
-        let decision = GLMPendingResetStore.decision(previous, owner: owner,
-                                                     volatileSessionMatches: volatileMatches)
-        switch decision {
-        case .expired:
-            setUpdateMessage("该重置卡存在超过 7 天的未决请求，请前往 ZCode 核对余量或使用；本次未发送。", dismissAfter: 10); return
-        case .unattributed:
-            setUpdateMessage("该重置卡存在无法确认账号的未决请求，请前往 ZCode 核对余量或使用；本次未发送。", dismissAfter: 10); return
-        case .differentOwner:
-            setUpdateMessage("该重置卡有其他账号的未决请求，请前往 ZCode 核对余量或使用；本次未发送。", dismissAfter: 10); return
-        case .create, .retry: break
+        pendingResetKeys = entries
+        let checkedDecision = decision(for: entries[type.rawValue])
+        guard allowResetDecision(checkedDecision) else { return }
+        // 确认框打开期间若出现未决请求，不把用户对「使用一张」的确认当作对重试的确认。
+        guard checkedDecision == shownDecision else {
+            setUpdateMessage("发现未决重置卡请求，请先在 ZCode 核对；本次未发送。", dismissAfter: 8)
+            return
         }
         var prepared = entries
-        let isNew = decision == .create
+        let isNew = checkedDecision == .create
         if isNew { prepared[type.rawValue] = .init(key: UUID().uuidString, createdAt: Date(), owner: owner) }
         guard let entry = prepared[type.rawValue] else { return }
         do { try GLMPendingResetStore.saveChecked(prepared, dir: Self.supportDir) }
@@ -150,8 +171,8 @@ extension AppDelegate {
             refresh(tokens: true, manual: true)
             setUpdateMessage("ZCode 登录状态已变化，请刷新后重新确认；本次未发送。", dismissAfter: 8); return
         }
-        resetUseInFlight = true
-        setUpdateMessage("正在使用\(type.displayName)…")
+        resetTypeInFlight = type
+        setUpdateMessage(nil)   // 进行中/待核对状态直接显示在卡片，不依赖底栏消息。
         presentPanelForFeedback(trigger: .modalReturn)
         let key = entry.key
         let livePlan = CredStore.loadPlanCredentialTyped()
@@ -175,7 +196,7 @@ extension AppDelegate {
         Fetcher.useResetCard(jwt: jwt, maas: maas, resetType: type, idempotencyKey: key) { [weak self] outcome in
             DispatchQueue.main.async {
                 guard let self = self else { return }
-                self.resetUseInFlight = false
+                self.resetTypeInFlight = nil
                 if let attempt {
                     let current = CredStore.loadPlanCredentialTyped()
                     self.bindPlanCredential(current)
@@ -193,23 +214,24 @@ extension AppDelegate {
                     do {
                         try GLMPendingResetStore.saveChecked(remaining, dir: Self.supportDir)
                         self.pendingResetKeys = remaining
+                        self.resetCleanupFailures.remove(type)
                         GLMResetIdentity.forgetVolatile(key: key)
                     } catch {
                         // 保留原 key：清理失败时下一次必须继续复用，不能换 key。
                         cleanupFailed = true
+                        self.resetCleanupFailures.insert(type)
                     }
                 }
                 if outcome.used {
                     self.setUpdateMessage(cleanupFailed
                         ? "已使用\(type.displayName)，但防重记录清理失败；请检查记录文件。"
                         : "已使用\(type.displayName) ✓", dismissAfter: cleanupFailed ? 8 : 3)
+                } else if cleanupFailed {
+                    self.setUpdateMessage("\(type.displayName)请求未完成，防重记录清理失败；请检查记录文件。", dismissAfter: 8)
+                } else if outcome.retryable {
+                    self.setUpdateMessage(nil)   // 结果未知：保留防重记录，卡片持续显示「待核对」。
                 } else {
-                    let message = cleanupFailed
-                        ? "\(type.displayName)请求未完成，防重记录清理失败；请检查记录文件。"
-                        : outcome.retryable
-                            ? "\(type.displayName)使用结果待确认，请先核对余量。重试时会沿用原请求。"
-                            : "使用\(type.displayName)失败：\(outcome.error ?? "未知错误")"
-                    self.setUpdateMessage(message, dismissAfter: 8)
+                    self.setUpdateMessage("使用\(type.displayName)失败：\(outcome.error ?? "未知错误")", dismissAfter: 8)
                 }
                 // 捕获锁直到异步回调完成，随后在闭包释放时解锁。
                 withExtendedLifetime(lock) {}

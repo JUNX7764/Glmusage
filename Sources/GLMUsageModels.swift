@@ -609,7 +609,7 @@ struct ResetCards {
 }
 
 /// 重置卡类型（服务器 reset_type 取值）
-enum ResetCardType: String {
+enum ResetCardType: String, CaseIterable {
     case fiveHour = "FIVE_HOUR"
     case week = "WEEK"
     var displayName: String { self == .fiveHour ? "5 小时重置卡" : "周重置卡" }
