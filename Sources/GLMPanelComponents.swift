@@ -243,18 +243,42 @@ final class GLMPeakBadge: NSView {
 
 final class GLMQuotaBar: NSView {
     private static let barHeight: CGFloat = 8
-    let remaining: Double?
-    init(_ remaining: Double?) { self.remaining = remaining; super.init(frame: .zero); translatesAutoresizingMaskIntoConstraints = false; heightAnchor.constraint(equalToConstant: Self.barHeight).isActive = true }
+    private let remaining: Double?
+    private let pace: CGFloat?
+
+    init(window: GLMPanelSnapshot.QuotaCard.Window) {
+        remaining = window.barFill.map { Double($0) / 200 }
+        pace = window.pacePermille.map { CGFloat($0) / 1000 }
+        super.init(frame: .zero)
+        translatesAutoresizingMaskIntoConstraints = false
+        heightAnchor.constraint(equalToConstant: 14).isActive = true
+        let hint = window.barHint
+        toolTip = hint
+        setAccessibilityElement(true)
+        setAccessibilityRole(.image)
+        setAccessibilityLabel(hint)
+    }
     required init?(coder: NSCoder) { fatalError() }
+
     override func draw(_ dirtyRect: NSRect) {
         let radius = Self.barHeight / 2
+        let track = NSRect(x: 0, y: bounds.midY - radius, width: bounds.width, height: Self.barHeight)
         NSColor.labelColor.withAlphaComponent(0.12).setFill()
-        NSBezierPath(roundedRect: bounds, xRadius: radius, yRadius: radius).fill()
-        if let remaining = remaining {
+        NSBezierPath(roundedRect: track, xRadius: radius, yRadius: radius).fill()
+        if let remaining, remaining > 0 {
             GLMRemainingColor.color(remaining).setFill()
-            let fill = NSRect(x: 0, y: 0, width: bounds.width * CGFloat(max(0, min(1, remaining))), height: bounds.height)
+            var fill = track
+            fill.size.width *= CGFloat(min(1, remaining))
             NSBezierPath(roundedRect: fill, xRadius: radius, yRadius: radius).fill()
         }
+        // 窗口背景色描边把竖线与同色填充分开。两端将整根竖线收在轨道宽度内。
+        guard let pace, bounds.width >= 4 else { return }
+        let x = min(max(0, (bounds.width * pace - 2).rounded()), bounds.width - 4)
+        let marker = NSRect(x: x, y: bounds.minY, width: 4, height: bounds.height)
+        NSColor.windowBackgroundColor.setFill()
+        NSBezierPath(roundedRect: marker, xRadius: 1, yRadius: 1).fill()
+        NSColor.labelColor.setFill()
+        marker.insetBy(dx: 1, dy: 1).fill()
     }
     override func viewDidChangeEffectiveAppearance() { super.viewDidChangeEffectiveAppearance(); needsDisplay = true }
 }

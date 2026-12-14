@@ -41,6 +41,13 @@ extension AppDelegate {
         fiveHourLastOK = now; weekLastOK = now; tokensTodayLastOK = now; tokens7dLastOK = now; tokens30dLastOK = now; toolsLastOK = now; fiveHourCardsLastOK = now; weekCardsLastOK = now
         dailyLastOK = now   // 预览每日桶视为新鲜，避免误显「待更新」
         subscriptionLastOK = now
+        if CommandLine.arguments.contains("--preview-quota-pace") {
+            // 同一张卡呈现比匀速多、少两种状态。
+            usage.fiveHour = LimitEntry(label: "5 小时窗口", isFiveHour: true, limit: 10000, used: 1800,
+                                        remaining: 8200, usedRatio: 0.18, reset: now.addingTimeInterval(10800))
+            usage.week = LimitEntry(label: "7 天额度", isFiveHour: false, limit: 50000, used: 34000,
+                                    remaining: 16000, usedRatio: 0.68, reset: now.addingTimeInterval(302400))
+        }
         if CommandLine.arguments.contains("--preview-quota-alignment") {
             // usedRatio 0 → 剩余 100% + 时间未知，即百分比列最宽展示值（曾因列宽 40pt 把 "100%" 折成两行）
             usage.fiveHour = LimitEntry(label: "5 小时窗口", isFiveHour: true, limit: 2000, used: 0, remaining: 2000, usedRatio: 0, reset: nil)

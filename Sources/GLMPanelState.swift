@@ -43,8 +43,14 @@ extension AppDelegate {
             window.percentText = Fmt.pct(ratio)
             window.bandPercent = ratio.map { GLMPanelSnapshot.quantizedRatio($0).band } ?? -1
             window.barFill = ratio.map { GLMPanelSnapshot.quantizedRatio($0).fill }
-            window.resetText = entry?.reset.map { Fmt.weekDayTime($0) } ?? "时间未知"
-            if let e = entry { window.remainingLine = "剩余 \(Fmt.credits(e.remaining)) / \(Fmt.credits(e.limit)) credits" }
+            if let entry {
+                window.remainingLine = "剩余 \(Fmt.credits(entry.remaining)) / \(Fmt.credits(entry.limit)) credits"
+                window.pacePermille = GLMPanelSnapshot.QuotaCard.Window.pace(
+                    for: entry, now: now, fresh: !stale && error == nil && warning == nil)
+                if let reset = entry.reset {
+                    window.resetText = reset > now ? Fmt.weekDayTime(reset) + " 重置" : "等待重置确认"
+                }
+            }
             if needsPlanConnection && error == usage.quotaError {
                 if let last { window.lastOKLine = "上次更新 \(Fmt.lastOK(last))" }
             } else if let e = error {

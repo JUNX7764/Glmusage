@@ -97,6 +97,11 @@ bash -n build.sh scripts/update.sh scripts/release.sh
 # 焦点在被替换卡内恢复、结构变化立即重排（其他 GUI 测试错开 ≥5s）
 ./GlmUsage.app/Contents/MacOS/GlmUsage --preview-perf-test
 
+# 用量进度示例（5 小时比参考多 22 个百分点，7 天少 18 个百分点）
+# 可加 --preview-dark 或 --preview-narrow，--preview-quota-only 只截取用量卡。
+# --preview-quota-alignment 可验证 100% 和时间未知。
+./GlmUsage.app/Contents/MacOS/GlmUsage --preview-quota-pace --preview-screenshot .tmp/glm-quota-pace.png
+
 # 悬停显示状态面板：驻留打开/桥区保持/延迟收起/点击 pin/菜单开关时序回归。
 # 合成事件驱动（测试内断开真实 tracking，不受真实光标扰动）；与其他 GUI 测试错开 ≥5s
 ./GlmUsage.app/Contents/MacOS/GlmUsage --preview-hover-test

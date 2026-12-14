@@ -957,6 +957,40 @@ extension AppDelegate {
             guard (panelCardRefreshCounts[id] ?? 0) == (baselineCounts[id] ?? 0) else { fail("quota value change touched card \(id)") }
         }
         guard texts(panelController.view).contains(where: { $0 == "45%" }) else { fail("fresh percent missing after quota refresh") }
+        do {
+            panelController.view.layoutSubtreeIfNeeded()
+            guard let card = findPanelView(panelRoot, identifier: "GLMPanelCard.quota") as? GLMPanelCard else {
+                fail("missing quota card")
+            }
+            let bars = allViews(card).compactMap { $0 as? GLMQuotaBar }
+            // AppKit 会根据其余卡片的最小宽度调整面板，按实际内容区检查两端对齐。
+            let width = card.bounds.width - 2 * GLMPanelCard.contentInset
+            guard bars.count == 2, width >= 220, bars.allSatisfy({
+                let frame = $0.convert($0.bounds, to: card)
+                return abs(frame.minX - GLMPanelCard.contentInset) < 1 && abs(frame.width - width) < 1 && frame.height == 14
+            }),
+                  bars.contains(where: { $0.toolTip?.hasPrefix("剩余 45%，匀速参考 ") == true }) else {
+                fail("quota bar geometry or hint \(bars.map { $0.bounds })")
+            }
+            let saved = usage
+            let lastOK = weekLastOK
+            usage.fiveHourError = "模拟刷新失败"
+            let partial = currentPanelSnapshot().quota
+            guard partial.fiveHour.pacePermille == nil, partial.fiveHour.percentText == "45%",
+                  partial.week.pacePermille != nil else { fail("failed window must hide only its own marker") }
+            usage.fiveHourError = nil
+            usage.fiveHourWarning = "模拟数据异常"
+            weekLastOK = Date().addingTimeInterval(-quotaStaleAfter - 1)
+            updateUI()
+            guard !texts(panelController.view).contains("│ 匀速参考"),
+                  allViews(panelController.view).compactMap({ $0 as? GLMQuotaBar }).filter({
+                      $0.toolTip?.contains("参考暂不可用") == true
+                  }).count == 2 else { fail("invalid and stale markers still visible") }
+            usage = saved
+            weekLastOK = lastOK
+            updateUI()
+            guard texts(panelController.view).contains("│ 匀速参考") else { fail("missing recovered legend") }
+        }
         assertNoHoverResidue("after quota card replace")
         // 本机读失败时区分首次空态、保留完整旧值和恢复成功，三窗相同错误只展示一条。
         do {

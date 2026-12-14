@@ -1011,6 +1011,33 @@ enum GLMOfflineRegression {
             }
             // 每张卡与头/底字段的变化都必须被快照捕获（抽查代表字段）
             var dataSnapshot = baseSnapshot
+            do {
+                typealias Window = GLMPanelSnapshot.QuotaCard.Window
+                var entry = fakeWeek
+                for (isFiveHour, duration) in [(true, 18_000.0), (false, 604_800.0)] {
+                    entry.isFiveHour = isFiveHour
+                    for (seconds, expected) in [(duration, 1000), (duration / 2, 500), (1, 0),
+                                                (0, nil), (-1, nil), (duration + 1, nil)] as [(Double, Int?)] {
+                        entry.reset = now.addingTimeInterval(seconds)
+                        try expect(Window.pace(for: entry, now: now, fresh: true) == expected, "quota pace boundary \(seconds)")
+                        try expect(Window.pace(for: entry, now: now, fresh: false) == nil, "untrusted pace")
+                    }
+                }
+                entry.reset = nil
+                try expect(Window.pace(for: entry, now: now, fresh: true) == nil, "missing reset must hide pace")
+                var window = Window(percentText: "82%", barFill: 164, pacePermille: 600)
+                try expect(window.barHint == "剩余 82%，匀速参考 60%，比参考多 22 个百分点", "slow consumption")
+                window.percentText = "32%"
+                try expect(window.barHint.hasSuffix("比参考少 28 个百分点"), "fast consumption")
+                window.percentText = "60%"
+                try expect(window.barHint.hasSuffix("与参考持平"), "matched consumption")
+                window.percentText = "<1%"
+                try expect(window.barHint == "剩余 <1%，匀速参考 60%", "sub-percent hint precision")
+                dataSnapshot.quota.week.pacePermille = 500
+                try expect(baseSnapshot.cardDiffers(from: dataSnapshot, id: .quota) &&
+                           !baseSnapshot.containsStructuralChange(to: dataSnapshot), "pace change updates quota card only")
+                dataSnapshot = baseSnapshot
+            }
             dataSnapshot.quota.fiveHour.percentText = "42%"
             try expect(baseSnapshot != dataSnapshot && baseSnapshot.cardDiffers(from: dataSnapshot, id: .quota), "quota percent change captured")
             dataSnapshot = baseSnapshot

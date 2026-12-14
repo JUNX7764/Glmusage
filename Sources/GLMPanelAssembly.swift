@@ -373,16 +373,18 @@ extension AppDelegate {
 
     private func makeQuotaCard(_ s: GLMPanelSnapshot) -> GLMPanelCard {
         let card = GLMPanelCard()
-        card.content.spacing = 6
-        // 卡片标题行（CodexUsage 同款布局、自家绿色系）：图标+标题居左，「重置时间」列头居右
+        card.content.spacing = 8
         let quotaHead = panelRow()
         quotaHead.spacing = 6
+        quotaHead.heightAnchor.constraint(equalToConstant: 24).isActive = true
         quotaHead.addArrangedSubview(panelSymbol("stopwatch"))
         quotaHead.addArrangedSubview(panelLabel("用量进度", size: 12, bold: true))
         quotaHead.addArrangedSubview(panelSpacer())
-        let resetHeading = panelLabel("重置时间", size: 10, color: .secondaryLabelColor)
-        resetHeading.alignment = .right
-        quotaHead.addArrangedSubview(resetHeading)
+        if s.quota.fiveHour.pacePermille != nil || s.quota.week.pacePermille != nil {
+            let legend = panelLabel("│ 匀速参考", size: 10, color: .secondaryLabelColor)
+            legend.toolTip = "竖线表示按时间匀速使用时应剩的额度"
+            quotaHead.addArrangedSubview(legend)
+        }
         addCardContent(quotaHead, to: card)
 
         func quota(_ name: String, _ w: GLMPanelSnapshot.QuotaCard.Window) {
@@ -395,34 +397,28 @@ extension AppDelegate {
                 view.widthAnchor.constraint(equalTo: group.widthAnchor).isActive = true
             }
 
-            // 周期、百分比、进度条与重置时间共用一行，避免为进度条额外占用一行高度。
             let heading = panelRow()
-            heading.spacing = 4
-            let title = panelLabel(name, size: 11, bold: true)
-            title.widthAnchor.constraint(equalToConstant: 36).isActive = true
+            heading.spacing = 6
+            heading.heightAnchor.constraint(equalToConstant: 24).isActive = true
+            let title = panelLabel(name, size: 12, bold: true)
+            title.setContentCompressionResistancePriority(.required, for: .horizontal)
             heading.addArrangedSubview(title)
-            // 颜色档与进度条填充由同一量化判别值反解（band = 取整百分比、fill = 0.5% 档位）
             let ratio: Double? = w.bandPercent >= 0 ? Double(w.bandPercent) / 100 : nil
             let pct = panelLabel(w.percentText, size: 14, bold: true, color: GLMRemainingColor.color(ratio))
             pct.font = .monospacedDigitSystemFont(ofSize: 14, weight: .semibold)
-            // 列宽按最宽展示值 "100%" 的实测渲染宽（40.89pt）取整，40pt 会折成 "100"/"%" 两行
-            pct.widthAnchor.constraint(equalToConstant: 46).isActive = true
+            pct.setContentCompressionResistancePriority(.required, for: .horizontal)
             heading.addArrangedSubview(pct)
-            let bar = GLMQuotaBar(w.barFill.map { Double($0) / 200 })
-            bar.widthAnchor.constraint(greaterThanOrEqualToConstant: 20).isActive = true
-            heading.addArrangedSubview(bar)
-            // 重置时间与「5 小时」标签同字号（11pt，实测最长 "12-06 周六 13:46" 95.1pt）
-            let reset = panelLabel(w.resetText, size: 11, bold: true)
-            reset.font = .monospacedDigitSystemFont(ofSize: 11, weight: .semibold)
+            heading.addArrangedSubview(panelSpacer())
+            let reset = panelLabel(w.resetText, size: 12, color: .secondaryLabelColor)
+            reset.font = .monospacedDigitSystemFont(ofSize: 12, weight: .regular)
             reset.alignment = .right
             reset.lineBreakMode = .byTruncatingTail
             reset.maximumNumberOfLines = 1
-            reset.widthAnchor.constraint(equalToConstant: 100).isActive = true
-            reset.setContentCompressionResistancePriority(.required, for: .horizontal)
+            reset.toolTip = w.resetText
             heading.addArrangedSubview(reset)
             addToGroup(heading)
+            addToGroup(GLMQuotaBar(window: w))
 
-            // 余量和所有异常文本独占卡片全宽，不参与右侧时间列的宽度竞争。
             if let line = w.remainingLine { addToGroup(panelLabel(line, color: .secondaryLabelColor)) }
             else { addToGroup(panelLabel("暂无数据", color: .secondaryLabelColor)) }
             if let line = w.lastOKLine { addToGroup(panelLabel(line, color: .secondaryLabelColor)) }
@@ -432,9 +428,6 @@ extension AppDelegate {
             addCardContent(group, to: card)
         }
         quota("5 小时", s.quota.fiveHour)
-        if let fiveHourGroup = card.content.arrangedSubviews.last {
-            card.content.setCustomSpacing(10, after: fiveHourGroup)
-        }
         quota("7 天", s.quota.week)
         if s.quota.subscriptionLine != nil || s.quota.subscriptionErrorLine != nil || s.quota.subscriptionStaleLine != nil {
             addCardContent(panelSeparator(), to: card)

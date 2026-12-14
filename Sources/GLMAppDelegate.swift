@@ -345,8 +345,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
                         fputs("GLM preview screenshot: FAIL no preview window\n", stderr); exit(1)
                     }
                     view.layoutSubtreeIfNeeded()
-                    if let image = view.bitmapImageRepForCachingDisplay(in: view.bounds), image.pixelsWide > 0 {
-                        view.cacheDisplay(in: view.bounds, to: image)
+                    var region = view.bounds
+                    if CommandLine.arguments.contains("--preview-quota-only"),
+                       let card = self?.findPanelView(view, identifier: "GLMPanelCard.quota") {
+                        region = card.convert(card.bounds, to: view).insetBy(dx: -16, dy: -8).intersection(view.bounds)
+                    }
+                    if let image = view.bitmapImageRepForCachingDisplay(in: region), image.pixelsWide > 0 {
+                        view.cacheDisplay(in: region, to: image)
                         if let data = image.representation(using: .png, properties: [:]), !data.isEmpty {
                             do { try data.write(to: URL(fileURLWithPath: shotPath), options: .atomic); print("GLM preview screenshot: wrote \(shotPath)"); exit(0) }
                             catch { fputs("GLM preview screenshot: FAIL write \(error)\n", stderr); exit(1) }

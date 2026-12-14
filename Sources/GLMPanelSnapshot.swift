@@ -4,7 +4,7 @@ import Foundation
 //
 // 口径（2026-11-21 面板性能加固）：
 // - 快照字段 = buildPanel 实际渲染的最终展示值：原始 Date 一律先转成展示字符串
-//   （Fmt 系列，分钟粒度），连续比例量化为档位（进度条 0.5%、颜色带取整百分比），
+//   （Fmt 系列，分钟粒度），连续比例量化为档位（进度条 0.5%、参考线 0.1%、颜色带取整百分比），
 //   保证「快照相等 ⇔ 渲染内容相等」。分钟粒度意味着 lastOK/重置时间等至多每分钟
 //   产生一次可感知差异，不会让 10s 刷新把快照每轮都打脏。
 // - 全部显式字段 + Equatable；禁止 String(reflecting:) 深比较。
@@ -58,12 +58,34 @@ struct GLMPanelSnapshot: Equatable {
             var percentText = "--"
             var bandPercent = -1              // 颜色档判别值：Int((remaining*100).rounded())，与 GLMRemainingColor.color 同判据
             var barFill: Int?                 // 进度条填充 0…200（0.5% 量化）；nil = 无数据不画
+            var pacePermille: Int?            // 剩余时间占整个窗口的千分比
             var resetText = "时间未知"
             var remainingLine: String?        // nil = 「暂无数据」
             var errorLine: String?
             var warningLine: String?
             var staleLine: String?
             var lastOKLine: String?           // 连接恢复期的「上次更新」
+
+            /// 只依据本窗口的官方重置时间。峰谷折扣已体现在剩余积分中。
+            static func pace(for entry: LimitEntry, now: Date, fresh: Bool) -> Int? {
+                let duration: TimeInterval = entry.isFiveHour ? 18_000 : 604_800
+                guard fresh, let seconds = entry.reset?.timeIntervalSince(now),
+                      seconds > 0, seconds <= duration else { return nil }
+                return Int((seconds / duration * 1000).rounded())
+            }
+
+            var barHint: String {
+                guard barFill != nil else { return "剩余额度未知" }
+                let remaining = "剩余 \(percentText)"
+                guard let pacePermille else { return remaining + "，匀速参考暂不可用" }
+                let reference = (pacePermille + 5) / 10
+                let hint = remaining + "，匀速参考 \(reference)%"
+                // 与主行显示精度一致，<1% 不能当作 0% 或 1% 比较。
+                guard let percent = Int(percentText.dropLast()) else { return hint }
+                let difference = percent - reference
+                if difference == 0 { return hint + "，与参考持平" }
+                return hint + "，比参考\(difference > 0 ? "多" : "少") \(abs(difference)) 个百分点"
+            }
         }
         var fiveHour = Window()
         var week = Window()
