@@ -116,7 +116,8 @@ extension AppDelegate {
             guard remaining > 0, remaining <= kind.duration else { return nil }
             let ratio = entry.usedRemainingRatio
             guard ratio.isFinite, (0...1).contains(ratio) else { return nil }
-            return .init(remainingPercent: Int((ratio * 100).rounded()), resetAt: reset)
+            // 与菜单栏、额度卡共用显示精度，不能把仍有余额的 <1% 四舍五入成 0% / 1%。
+            return .init(percentText: Fmt.pct(ratio), resetAt: reset)
         }
         return .init(connection: planConnectionGeneration,
             fiveHour: window(usage.fiveHour, usage.fiveHourError, usage.fiveHourWarning, fiveHourLastOK, .fiveHour),
