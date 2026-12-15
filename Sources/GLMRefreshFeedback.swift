@@ -64,7 +64,7 @@ struct GLMManualRefreshState {
 
 /// 回执比较只接受已验证的官方额度展示读数；不从 Token 或赠送量反推。
 struct GLMRefreshQuotaWindow: Equatable {
-    let remainingPercent: Int
+    let percentText: String
     let resetAt: Date
 }
 
@@ -84,12 +84,12 @@ struct GLMRefreshReceipt: Equatable {
               let oldFive = before.fiveHour, let newFive = after.fiveHour,
               let oldWeek = before.week, let newWeek = after.week else { return nil }
         var changes: [GLMRefreshReceipt] = []
-        if oldFive.remainingPercent != newFive.remainingPercent {
-            changes.append(.init(text: "5H \(oldFive.remainingPercent)% → \(newFive.remainingPercent)%",
+        if oldFive.percentText != newFive.percentText {
+            changes.append(.init(text: "5H \(oldFive.percentText) → \(newFive.percentText)",
                                  changedWindow: "5H"))
         }
-        if oldWeek.remainingPercent != newWeek.remainingPercent {
-            changes.append(.init(text: "7D \(oldWeek.remainingPercent)% → \(newWeek.remainingPercent)%",
+        if oldWeek.percentText != newWeek.percentText {
+            changes.append(.init(text: "7D \(oldWeek.percentText) → \(newWeek.percentText)",
                                  changedWindow: "7D"))
         }
         if changes.count == 1 { return changes[0] }

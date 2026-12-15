@@ -74,10 +74,10 @@ enum GLMOfflineRegression {
                        "invalidated manual callback remained effective")
 
             let receiptReset = now.addingTimeInterval(3_600)
-            func receiptBaseline(_ connection: UInt64, _ five: Int?, _ week: Int?) -> GLMRefreshQuotaBaseline {
+            func receiptBaseline(_ connection: UInt64, _ five: Double?, _ week: Double?) -> GLMRefreshQuotaBaseline {
                 GLMRefreshQuotaBaseline(connection: connection,
-                    fiveHour: five.map { GLMRefreshQuotaWindow(remainingPercent: $0, resetAt: receiptReset) },
-                    week: week.map { GLMRefreshQuotaWindow(remainingPercent: $0, resetAt: receiptReset) })
+                    fiveHour: five.map { GLMRefreshQuotaWindow(percentText: Fmt.pct($0 / 100), resetAt: receiptReset) },
+                    week: week.map { GLMRefreshQuotaWindow(percentText: Fmt.pct($0 / 100), resetAt: receiptReset) })
             }
             let receiptBefore = receiptBaseline(3, 80, 60)
             try expect(GLMRefreshReceipt.comparing(before: receiptBefore,
@@ -97,6 +97,14 @@ enum GLMOfflineRegression {
                        && GLMRefreshReceipt.comparing(before: receiptBefore,
                        after: receiptBaseline(3, 75, 60), hasFailures: true) == nil,
                        "receipt must require same connection, valid windows and no failures")
+            let tiny = receiptBaseline(3, 0.2, 0.9)
+            try expect(GLMRefreshReceipt.comparing(before: tiny,
+                       after: receiptBaseline(3, 0, 0.9), hasFailures: false)?.text == "5H <1% → 0%"
+                       && GLMRefreshReceipt.comparing(before: tiny,
+                       after: receiptBaseline(3, 0.2, 0), hasFailures: false)?.text == "7D <1% → 0%"
+                       && GLMRefreshReceipt.comparing(before: tiny,
+                       after: receiptBaseline(3, 0.8, 0.9), hasFailures: false)?.text == "额度无变化",
+                       "refresh receipts must distinguish <1% from 0% without inventing changes within <1%")
             let sensitiveFailure = GLMRefreshFailureItem(category: "5H 额度",
                 error: "Authorization: Bearer fixture-secret", lastSuccess: "12:00")
             let ordinaryFailure = GLMRefreshFailureItem(category: "MCP", error: "模拟失败", lastSuccess: nil)

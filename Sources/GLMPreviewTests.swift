@@ -214,6 +214,22 @@ extension AppDelegate {
               updatedAt().stringValue == "5H 68% → 50%" else { fail("single-window receipt: \(updatedAt().stringValue)") }
         print("GLM_REFRESH_TEST delayed-busy-dual-channel-change-receipt: ok")
 
+        // 同一显示档内不虚报 1% → 0%，余额真的耗尽时必须与额度卡一样显示 <1% → 0%。
+        for (remaining, expected) in [(16.0, "5H 50% → <1%"), (4.0, "额度无变化"), (0.0, "5H <1% → 0%")] {
+            guard let token = beginManualRefresh(), var entry = usage.fiveHour else { fail("tiny balance fixture") }
+            entry.remaining = remaining
+            entry.used = entry.limit - remaining
+            entry.usedRatio = entry.used / entry.limit
+            usage.fiveHour = entry
+            completeManualChannel(.quota, token: token)
+            completeManualChannel(.slow, token: token)
+            guard updatedAt().stringValue == expected,
+                  currentPanelSnapshot().quota.fiveHour.percentText == (remaining > 0 ? "<1%" : "0%")
+            else { fail("tiny balance receipt: \(updatedAt().stringValue)") }
+        }
+        usage.fiveHour = changedFive
+        print("GLM_REFRESH_TEST sub-percent-to-zero: ok")
+
         // 3. 多项失败不给成功回执；footer 汇总完整脱敏详情，各卡保留旧值/旧成功时间。
         if !panelLayout.expandedDetails.contains(.speed) { panelLayout.toggleDetail(.speed) }
         rebuildPanel(force: true)

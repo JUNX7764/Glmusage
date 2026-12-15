@@ -105,7 +105,7 @@ bash -n build.sh scripts/update.sh scripts/release.sh
 # 三种有效材质 × 明暗真实 AppKit 位图、系统回退、逐卡 L2、高度/滚动/焦点稳定
 ./GlmUsage.app/Contents/MacOS/GlmUsage --preview-material-test
 
-# 手动刷新：立即禁点、200ms 延迟 spinner、双通道结算、额度回执、失败汇总与脱敏、旧 token、超时
+# 手动刷新：立即禁点、200ms 延迟 spinner、双通道结算、与额度卡同精度的回执（区分 <1% 与 0%）、失败汇总与脱敏、旧 token、超时
 ./GlmUsage.app/Contents/MacOS/GlmUsage --preview-refresh-test
 
 # 用量进度示例（5 小时节余 22 个百分点，7 天超前消耗 18 个百分点）
