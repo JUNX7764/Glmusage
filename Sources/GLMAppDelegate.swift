@@ -229,6 +229,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         hoverAccountMaskEnabled = preview ? true : GLMHoverPrivacyPreference.load()
         // 恢复上次「结果未知」遗留的幂等 key：跨重启防重复扣卡
         if !preview {
+            AnonymousStats.activeAtLaunch()
             pendingResetKeys = GLMPendingResetStore.load(dir: Self.supportDir)
             historyCoordinator = GLMQuotaCycleCoordinator(root: URL(fileURLWithPath: Self.supportDir, isDirectory: true).appendingPathComponent("quota-history", isDirectory: true)) { [weak self] snapshot in
                 guard let self = self else { return }
@@ -1340,6 +1341,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         guard let confirmation = updateConfirmation else { return }
         updateConfirmation = nil
         if preview { buildPanel(); return }
+        AnonymousStats.updateConfirmed()
         guard confirmation.tag == UpdateChecker.shared.targetTag, confirmation.notes == UpdateChecker.shared.releaseNotes, UpdateChecker.shared.available else {
             setUpdateMessage("版本信息已变化，请重新查看更新说明", dismissAfter: 8); buildPanel(); return
         }
