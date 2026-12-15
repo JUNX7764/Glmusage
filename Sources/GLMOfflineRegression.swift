@@ -30,6 +30,84 @@ enum GLMOfflineRegression {
                        "popover tests must start offline and auto-open")
             try expect(!GLMPreviewMode(arguments: ["--once"]).enabled && GLMPreviewMode(arguments: [], previewBundle: true).enabled,
                        "production and preview bundle modes")
+            let refreshPreview = GLMPreviewMode(arguments: ["--preview-refresh-test"])
+            try expect(refreshPreview.enabled && refreshPreview.testingPopover && refreshPreview.autoOpen,
+                       "refresh preview must be an offline auto-open popover test")
+
+            let interactionSuite = "GLMInteractionTest.\(UUID().uuidString)"
+            let interactionDefaults = UserDefaults(suiteName: interactionSuite)!
+            defer { interactionDefaults.removePersistentDomain(forName: interactionSuite) }
+            try expect(GLMPanelHoverPreference.load(from: interactionDefaults)
+                       && GLMHoverPrivacyPreference.load(from: interactionDefaults),
+                       "hover and privacy preferences must both default on")
+            interactionDefaults.set(false, forKey: GLMHoverPrivacyPreference.defaultsKey)
+            try expect(!GLMHoverPrivacyPreference.load(from: interactionDefaults)
+                       && GLMPanelHoverPreference.load(from: interactionDefaults),
+                       "privacy preference must be independent of hover activation")
+            interactionDefaults.set(false, forKey: GLMPanelHoverPreference.defaultsKey)
+            try expect(!GLMPanelHoverPreference.load(from: interactionDefaults)
+                       && !GLMHoverPrivacyPreference.load(from: interactionDefaults),
+                       "hover preference round trip")
+
+            var manualState = GLMManualRefreshState()
+            let manualFirst = manualState.begin()
+            try expect(manualState.isActive && !manualState.showsBusy && manualState.pending == [.quota, .slow],
+                       "manual refresh must lock immediately without an immediate spinner")
+            try expect(manualState.revealBusy(token: manualFirst)
+                       && !manualState.complete(.quota, token: manualFirst) && manualState.isActive,
+                       "busy delay or dual-channel completion")
+            try expect(!manualState.complete(.slow, token: manualFirst + 100)
+                       && manualState.complete(.slow, token: manualFirst)
+                       && !manualState.isActive && !manualState.showsBusy,
+                       "stale completion or dual-channel release")
+            let manualSecond = manualState.begin()
+            try expect(!manualState.revealBusy(token: manualFirst)
+                       && !manualState.timeout(token: manualFirst)
+                       && manualState.activeToken == manualSecond,
+                       "old busy/timeout task touched the replacement session")
+            try expect(manualState.timeout(token: manualSecond) && !manualState.isActive
+                       && manualState.pending.isEmpty && !manualState.showsBusy,
+                       "timeout must only release state")
+            let manualThird = manualState.begin()
+            manualState.invalidate()
+            try expect(!manualState.complete(.quota, token: manualThird) && !manualState.isActive,
+                       "invalidated manual callback remained effective")
+
+            let receiptReset = now.addingTimeInterval(3_600)
+            func receiptBaseline(_ connection: UInt64, _ five: Int?, _ week: Int?) -> GLMRefreshQuotaBaseline {
+                GLMRefreshQuotaBaseline(connection: connection,
+                    fiveHour: five.map { GLMRefreshQuotaWindow(remainingPercent: $0, resetAt: receiptReset) },
+                    week: week.map { GLMRefreshQuotaWindow(remainingPercent: $0, resetAt: receiptReset) })
+            }
+            let receiptBefore = receiptBaseline(3, 80, 60)
+            try expect(GLMRefreshReceipt.comparing(before: receiptBefore,
+                       after: receiptBaseline(3, 75, 60), hasFailures: false)?.text == "5H 80% → 75%"
+                       && GLMRefreshReceipt.comparing(before: receiptBefore,
+                       after: receiptBaseline(3, 80, 55), hasFailures: false)?.text == "7D 60% → 55%",
+                       "single-window refresh receipts")
+            try expect(GLMRefreshReceipt.comparing(before: receiptBefore, after: receiptBefore,
+                       hasFailures: false)?.text == "额度无变化"
+                       && GLMRefreshReceipt.comparing(before: receiptBefore,
+                       after: receiptBaseline(3, 75, 55), hasFailures: false)?.text == "额度已更新",
+                       "unchanged and multi-window receipts")
+            try expect(GLMRefreshReceipt.comparing(before: receiptBefore,
+                       after: receiptBaseline(4, 75, 60), hasFailures: false) == nil
+                       && GLMRefreshReceipt.comparing(before: receiptBefore,
+                       after: receiptBaseline(3, nil, 60), hasFailures: false) == nil
+                       && GLMRefreshReceipt.comparing(before: receiptBefore,
+                       after: receiptBaseline(3, 75, 60), hasFailures: true) == nil,
+                       "receipt must require same connection, valid windows and no failures")
+            let sensitiveFailure = GLMRefreshFailureItem(category: "5H 额度",
+                error: "Authorization: Bearer fixture-secret", lastSuccess: "12:00")
+            let ordinaryFailure = GLMRefreshFailureItem(category: "MCP", error: "模拟失败", lastSuccess: nil)
+            let failureSummary = GLMRefreshFailureSummary(items: [sensitiveFailure, sensitiveFailure, ordinaryFailure])
+            try expect(failureSummary?.items.count == 2
+                       && failureSummary?.details.contains("敏感详情已隐藏") == true
+                       && failureSummary?.details.contains("fixture-secret") == false
+                       && failureSummary?.details.contains("Bearer") == false
+                       && failureSummary?.details.contains("最后成功 从未") == true
+                       && GLMRefreshFailureSummary(items: [ordinaryFailure]) == nil,
+                       "failure summary deduplication, sanitization and single-item boundary")
 
             try expect(GLMHistoryAdapter.operationResult(.init(used: true, error: nil, retryable: false)) == .confirmedUsed &&
                        GLMHistoryAdapter.operationResult(.init(used: false, error: nil, retryable: true)) == .unknown &&
@@ -941,12 +1019,58 @@ enum GLMOfflineRegression {
             try expect(UpdateCheck.displayNotes("  ") == "本版本暂未提供详细更新说明", "empty notes fallback")
             try expect(UpdateCheck.displayNotes("## 新增\n- **功能**") == "新增\n• 功能", "notes formatting")
             try expect(GLMPanelBackgroundStyle.parse(nil) == .solid && GLMPanelBackgroundStyle.parse("bad") == .solid, "background default")
-            try expect(GLMPanelBackgroundStyle.liquidGlass.effective(liquidSupported: false, reduceTransparency: false) == .classicMaterial, "background legacy fallback")
-            try expect(GLMPanelBackgroundStyle.liquidGlass.effective(liquidSupported: true, reduceTransparency: true) == .solid, "background transparency fallback")
+            for requested in GLMPanelBackgroundStyle.allCases {
+                try expect(GLMPanelBackgroundStyle.parse(requested.rawValue) == requested, "background preference round-trip")
+                for supported in [false, true] {
+                    let normal = requested.effective(liquidSupported: supported, reduceTransparency: false)
+                    let expected = supported || requested != .liquidGlass ? requested : .classicMaterial
+                    try expect(normal == expected, "background legacy fallback \(requested), support=\(supported)")
+                    try expect(requested.effective(liquidSupported: supported, reduceTransparency: true) == .solid,
+                               "background transparency fallback \(requested)")
+                }
+            }
+            for (name, dark) in [(NSAppearance.Name.aqua, false), (.darkAqua, true)] {
+                let resolved = GLMPanelMaterial.resolve(requested: .liquidGlass, liquidSupported: true,
+                    reduceTransparency: false, increasedContrast: true, appearance: NSAppearance(named: name)!)
+                try expect(resolved.style == .liquidGlass && resolved.dark == dark && resolved.increasedContrast,
+                           "resolved material appearance/contrast")
+            }
+            let solidMaterial = GLMPanelMaterial.solid
+            try expect(!solidMaterial.usesGlass && solidMaterial.foreground(.secondaryLabelColor) == .secondaryLabelColor,
+                       "solid material changed original foreground")
+            let veil = GLMPanelMaterialVeil(frame: NSRect(x: 0, y: 0, width: 330, height: 480))
+            for style in [GLMPanelBackgroundStyle.classicMaterial, .liquidGlass] {
+                let standard = GLMPanelMaterial(style: style, dark: false, increasedContrast: false)
+                let strong = GLMPanelMaterial(style: style, dark: false, increasedContrast: true)
+                try expect(strong.foreground(.secondaryLabelColor) == .labelColor,
+                           "high contrast left secondary text muted for \(style)")
+                let primary = standard.foreground(.labelColor)
+                let secondary = standard.foreground(.secondaryLabelColor)
+                for name in [NSAppearance.Name.aqua, .darkAqua] {
+                    var ordered = false
+                    NSAppearance(named: name)?.performAsCurrentDrawingAppearance {
+                        guard let p = primary.usingColorSpace(.sRGB)?.brightnessComponent,
+                              let s = secondary.usingColorSpace(.sRGB)?.brightnessComponent else { return }
+                        ordered = name == .aqua ? p < s : p > s
+                    }
+                    try expect(ordered, "incorrect label hierarchy for \(style), \(name.rawValue)")
+                }
+                for material in [standard, strong, solidMaterial, standard, solidMaterial] {
+                    try expect(veil.apply(material), "material change was ignored")
+                    try expect(!veil.apply(material), "unchanged material requested a rebuild")
+                    try expect(veil.material == material && veil.isHidden == !material.usesGlass,
+                               "stale background after switching to \(material)")
+                    try expect(veil.hitTest(NSPoint(x: 30, y: 30)) == nil, "background intercepted a click")
+                    try expect(material.foreground(.systemRed) == .systemRed, "material changed an error color")
+                    let accent = GLMPeakTint.accent
+                    try expect(material.foreground(accent) == accent, "material replaced GLM dynamic green")
+                }
+            }
 
             try GLMStartPlanRegression.run(root: root)
             let defaultLayout = GLMPanelLayout.default
             try expect(defaultLayout.expandedDetails.isEmpty, "default details must start collapsed")
+            try expect(defaultLayout.expandedSections == [.usage, .daily, .history], "default sections must start expanded")
             try expect(defaultLayout.order == GLMPanelCardID.allCases, "layout default order")
             try expect(defaultLayout.visibleOrder == GLMPanelCardID.allCases, "layout default visibility")
             // 9 张卡：模型速度/缓存命中默认可见，依次位于末两位（旧配置迁移时同样追加末尾）
@@ -960,6 +1084,10 @@ enum GLMOfflineRegression {
             customLayout.toggleDetail(.speed)
             customLayout.toggleDetail(.daily)
             try expect(customLayout.expandedDetails == [.speed], "detail cards must be independent")
+            customLayout.toggleSection(.daily)
+            customLayout.toggleSection(.usage)
+            customLayout.toggleSection(.quota)
+            try expect(customLayout.expandedSections == [.history], "section folds must be independent")
             customLayout.setVisible(false, for: .mcp)
             customLayout.move(.daily, direction: .up)
             try expect(customLayout.visibleOrder == [.quota, .peak, .resetCards, .daily, .usage, .history, .speed, .cache],
@@ -975,6 +1103,7 @@ enum GLMOfflineRegression {
             try expect(migrated.order == [.peak, .resetCards, .usage, .quota, .daily, .history, .mcp, .speed, .cache],
                        "legacy order/new card insertion")
             try expect(migrated.expandedDetails == [.mcp, .speed, .cache], "legacy custom layout lost expanded cards")
+            try expect(migrated.expandedSections == [.usage, .daily, .history], "legacy sections must remain expanded")
             try expect(migrated.hidden == [.mcp], "unknown hidden ID retained")
             try expect(migrated.isVisible(.peak) && migrated.isVisible(.resetCards) && migrated.isVisible(.history), "missing new cards hidden by default")
 
@@ -1033,6 +1162,84 @@ enum GLMOfflineRegression {
                 try expect(window.barHint.hasSuffix("与参考持平"), "matched consumption")
                 window.percentText = "<1%"
                 try expect(window.barHint == "剩余 <1%，匀速参考 60%", "sub-percent hint precision")
+
+                // Codex 对齐：5H/7D/通用 30D 分别只有 4/6/3 个内部圆点；30D 不创建月度卡。
+                for (kind, count) in [(GLMQuotaWindowKind.fiveHour, 4), (.sevenDay, 6), (.generic30Day, 3)] {
+                    let frames = GLMQuotaBarGeometry.dotFrames(
+                        in: CGRect(x: 0, y: 0, width: 500, height: 8), divisions: kind.divisions)
+                    try expect(frames.count == count && GLMQuotaBarGeometry.dotDiameter == 3.2,
+                               "quota internal dot count \(kind)")
+                }
+                try expect(GLMQuotaBarGeometry.internalDotFractions(divisions: 4) == [0.25, 0.5, 0.75],
+                           "generic 30D must use 25/50/75 only")
+                let firstDot = GLMQuotaBarGeometry.dotFrames(
+                    in: CGRect(x: 0, y: 0, width: 500, height: 8), divisions: 5)[0]
+                let collision = GLMQuotaBarGeometry.markerFrame(width: 500, barY: 0, height: 14, pacePermille: 200)
+                let separate = GLMQuotaBarGeometry.markerFrame(width: 500, barY: 0, height: 14, pacePermille: 500)
+                try expect(GLMQuotaBarGeometry.dot(firstDot, collidesWith: collision)
+                           && !GLMQuotaBarGeometry.dot(firstDot, collidesWith: separate),
+                           "dot/marker collision padding")
+                try expect(abs(GLMQuotaBarGeometry.filledWidth(dot: firstDot, fillEnd: firstDot.midX) - 1.6) < 0.0001
+                           && GLMQuotaBarGeometry.filledWidth(dot: firstDot, fillEnd: firstDot.minX) == 0
+                           && GLMQuotaBarGeometry.filledWidth(dot: firstDot, fillEnd: firstDot.maxX) == 3.2,
+                           "dot fill-edge clipping")
+                try expect(GLMQuotaBarGeometry.markerFrame(width: 500, barY: 0, height: 14, pacePermille: 0)?.minX == 0
+                           && GLMQuotaBarGeometry.markerFrame(width: 500, barY: 0, height: 14, pacePermille: 1000)?.maxX == 500
+                           && GLMQuotaBarGeometry.markerFrame(width: 500, barY: 0, height: 14, pacePermille: 1001) == nil,
+                           "marker endpoints and invalid input")
+
+                let saved = GLMQuotaPresentation.comparison(
+                    percentText: "82%", pacePermille: 600, kind: .fiveHour, resetPhase: .scheduled)
+                try expect(saved?.difference == 22 && saved?.detailText == "还可用 4 小时 6 分 · 节余 22%",
+                           "five-hour allowance and savings")
+                let ahead = GLMQuotaPresentation.comparison(
+                    percentText: "32%", pacePermille: 500, kind: .sevenDay, resetPhase: .scheduled)
+                try expect(ahead?.difference == -18 && ahead?.detailText == "还可用 2 天 6 小时 · 超前消耗 18%",
+                           "seven-day allowance and ahead consumption")
+                try expect(GLMQuotaPresentation.comparison(
+                    percentText: "50%", pacePermille: 500, kind: .fiveHour,
+                    resetPhase: .scheduled)?.detailText == "还可用 2 小时 30 分 · 进度正常",
+                           "normal pace and hour/minute rounding")
+                try expect(GLMQuotaPresentation.comparison(
+                    percentText: "<1%", pacePermille: 600, kind: .fiveHour, resetPhase: .scheduled) == nil
+                           && GLMQuotaPresentation.comparison(percentText: "82%", pacePermille: nil,
+                               kind: .fiveHour, resetPhase: .scheduled) == nil
+                           && GLMQuotaPresentation.comparison(percentText: "82%", pacePermille: 600,
+                               kind: .fiveHour, resetPhase: .elapsed) == nil,
+                           "sub-percent, missing reset and elapsed must not fabricate comparison")
+                let low = GLMQuotaPresentation.comparison(
+                    percentText: "10%", pacePermille: 600, kind: .fiveHour, resetPhase: .scheduled)
+                try expect(low?.persistentWarning(resetPhase: .scheduled) != nil
+                           && low?.persistentWarning(resetPhase: .approaching) == nil,
+                           "low/ahead warning and approaching suppression")
+                try expect(GLMQuotaPresentation.comparison(
+                    percentText: "0%", pacePermille: 600, kind: .fiveHour,
+                    resetPhase: .scheduled)?.allowanceText == "本轮额度已用完", "exhausted allowance")
+
+                var resetCalendar = Calendar(identifier: .gregorian)
+                resetCalendar.timeZone = TimeZone(identifier: "Asia/Shanghai")!
+                let resetNow = resetCalendar.date(from: DateComponents(year: 2026, month: 12, day: 15,
+                                                                       hour: 10, minute: 0))!
+                let todayReset = GLMQuotaPresentation.resetPresentation(
+                    resetNow.addingTimeInterval(7_200), now: resetNow, calendar: resetCalendar)
+                let tomorrowReset = GLMQuotaPresentation.resetPresentation(
+                    resetNow.addingTimeInterval(86_400), now: resetNow, calendar: resetCalendar)
+                try expect(todayReset?.phase == .scheduled && todayReset?.text.hasPrefix("今天 ") == true
+                           && tomorrowReset?.text.hasPrefix("明天 ") == true, "today/tomorrow reset")
+                try expect(GLMQuotaPresentation.resetPresentation(resetNow.addingTimeInterval(1_800),
+                    now: resetNow, calendar: resetCalendar)?.text.hasPrefix("30 分钟后重置 · 今天 ") == true
+                           && GLMQuotaPresentation.resetPresentation(resetNow.addingTimeInterval(3_600),
+                               now: resetNow, calendar: resetCalendar)?.text.hasPrefix("1 小时后重置") == true,
+                           "last-hour reset countdown")
+                try expect(GLMQuotaPresentation.resetPresentation(resetNow.addingTimeInterval(1_800),
+                    now: resetNow, fresh: false, calendar: resetCalendar)?.phase == .scheduled,
+                           "stale data must not show a live countdown")
+                try expect(GLMQuotaPresentation.resetPresentation(resetNow.addingTimeInterval(-1),
+                    now: resetNow, calendar: resetCalendar)?.phase == .elapsed
+                           && GLMQuotaPresentation.resetPresentation(resetNow.addingTimeInterval(-1),
+                               now: resetNow, calendar: resetCalendar)?.text == "已到重置时间"
+                           && GLMQuotaPresentation.resetPresentation(nil, now: resetNow) == nil,
+                           "elapsed and unknown reset")
                 dataSnapshot.quota.week.pacePermille = 500
                 try expect(baseSnapshot.cardDiffers(from: dataSnapshot, id: .quota) &&
                            !baseSnapshot.containsStructuralChange(to: dataSnapshot), "pace change updates quota card only")
@@ -1080,6 +1287,18 @@ enum GLMOfflineRegression {
             dataSnapshot.refreshInFlight = true
             try expect(baseSnapshot != dataSnapshot, "footer refresh-in-flight captured")
             try expect(!baseSnapshot.containsStructuralChange(to: dataSnapshot), "refresh-in-flight is footer-local, not structural")
+            dataSnapshot = baseSnapshot
+            dataSnapshot.refreshBusy = true
+            try expect(baseSnapshot != dataSnapshot && !baseSnapshot.containsStructuralChange(to: dataSnapshot),
+                       "footer delayed-busy state captured")
+            dataSnapshot = baseSnapshot
+            dataSnapshot.refreshReceipt = GLMRefreshReceipt(text: "额度无变化", changedWindow: nil)
+            try expect(baseSnapshot != dataSnapshot && !baseSnapshot.containsStructuralChange(to: dataSnapshot),
+                       "footer refresh receipt captured")
+            dataSnapshot = baseSnapshot
+            dataSnapshot.failureSummary = failureSummary
+            try expect(baseSnapshot != dataSnapshot && !baseSnapshot.containsStructuralChange(to: dataSnapshot),
+                       "footer failure summary captured")
             // 量化稳定性：亚 0.5% 漂移不产生快照差异（否则 10s 刷新会每轮打脏快照）；
             // 真实跨档位变化仍然被捕
             let smallDrift = GLMPanelSnapshot.quantizedRatio(0.32)
@@ -1120,6 +1339,12 @@ enum GLMOfflineRegression {
             dataSnapshot = baseSnapshot
             dataSnapshot.quota.fiveHour.percentText = "42%"
             try expect(!baseSnapshot.containsStructuralChange(to: dataSnapshot), "card data change is not structural")
+            dataSnapshot = baseSnapshot
+            dataSnapshot.material = GLMPanelMaterial(style: .classicMaterial, dark: false, increasedContrast: false)
+            try expect(!baseSnapshot.containsStructuralChange(to: dataSnapshot), "material change is not structural")
+            for id in GLMPanelCardID.allCases {
+                try expect(baseSnapshot.cardDiffers(from: dataSnapshot, id: id), "material change missed card \(id)")
+            }
 
             let surfaceCard = GLMPanelCard()
             var previousFill: CGColor?
@@ -1130,8 +1355,8 @@ enum GLMOfflineRegression {
                       let border = surfaceCard.layer?.borderColor else {
                     throw Failure(description: "panel card colors missing")
                 }
-                try expect(abs(fill.alpha - 0.035) < 0.001 && abs(border.alpha - 0.09) < 0.001,
-                           "panel card opacity changed for \(name.rawValue)")
+                try expect(abs(fill.alpha - 1) < 0.001 && abs(border.alpha - 0.085) < 0.001,
+                           "solid panel card opacity changed for \(name.rawValue)")
                 try expect(surfaceCard.layer?.borderWidth == 0.5 && surfaceCard.layer?.shadowOpacity == 0,
                            "panel card border or shadow changed")
                 if let previousFill = previousFill {
@@ -1330,6 +1555,44 @@ enum GLMOfflineRegression {
                        "dailyPair math wrong (20v10 day, 80v70 week)")
             try expect(fullPair.dayOnDay.isMuted == false && sparsePair.weekOnWeek.isMuted == true,
                        "comparison muted flag wrong")
+
+            // 每日基准日：今日部分累计与缺失日拒绝，真实 0 日允许；差值永远是绝对 Token 差而非百分比。
+            let dailyNow = shDate(2026, 11, 5).addingTimeInterval(43_200)
+            let dailyToday = GLMDayBucket(day: shDate(2026, 11, 5), tokens: 500)
+            let dailyMissing = GLMDayBucket(day: shDate(2026, 11, 4), tokens: nil)
+            let dailyZero = GLMDayBucket(day: shDate(2026, 11, 3), tokens: 0)
+            let dailyHundred = GLMDayBucket(day: shDate(2026, 11, 2), tokens: 100)
+            try expect(GLMDailyComparisonState.comparableAmount(dailyToday, now: dailyNow,
+                                                                 calendar: shanghaiCal) == nil
+                       && GLMDailyComparisonState.comparableAmount(dailyMissing, now: dailyNow,
+                                                                    calendar: shanghaiCal) == nil
+                       && GLMDailyComparisonState.comparableAmount(dailyZero, now: dailyNow,
+                                                                    calendar: shanghaiCal) == 0,
+                       "today/missing rejected and true zero accepted")
+            try expect(GLMDailyComparisonState.difference(from: dailyZero, to: dailyZero,
+                                                           now: dailyNow, calendar: shanghaiCal) == 0
+                       && GLMDailyComparisonState.difference(from: dailyZero, to: dailyHundred,
+                                                              now: dailyNow, calendar: shanghaiCal) == 100
+                       && GLMDailyComparisonState.difference(from: dailyHundred, to: dailyToday,
+                                                              now: dailyNow, calendar: shanghaiCal) == nil,
+                       "daily absolute token difference")
+            var dailyState = GLMDailyComparisonState()
+            try expect(!dailyState.toggle(index: 0, buckets: [dailyToday], now: dailyNow, calendar: shanghaiCal)
+                       && !dailyState.toggle(index: 0, buckets: [dailyMissing], now: dailyNow, calendar: shanghaiCal)
+                       && dailyState.baselineDay == nil, "invalid baseline must be rejected")
+            try expect(dailyState.toggle(index: 0, buckets: [dailyZero], now: dailyNow, calendar: shanghaiCal)
+                       && dailyState.baselineDay == dailyZero.day, "zero baseline selection")
+            try expect(dailyState.toggle(index: 0, buckets: [dailyZero], now: dailyNow, calendar: shanghaiCal)
+                       && dailyState.baselineDay == nil && !dailyState.cancel(),
+                       "same baseline toggles off and repeated cancel is a no-op")
+            try expect(dailyState.toggle(index: 0, buckets: [dailyZero], now: dailyNow, calendar: shanghaiCal)
+                       && dailyState.toggle(index: 0, buckets: [dailyHundred], now: dailyNow, calendar: shanghaiCal)
+                       && dailyState.baselineDay == dailyHundred.day && dailyState.cancel(),
+                       "baseline replacement and Esc cancellation")
+            dailyState = GLMDailyComparisonState(baselineDay: dailyZero.day)
+            try expect(dailyState.validate(buckets: [dailyToday, dailyMissing], now: dailyNow,
+                                            calendar: shanghaiCal) && dailyState.baselineDay == nil,
+                       "refresh invalidates missing or today baseline")
 
             // 头部邮箱门禁（resolveAccountEmail 全集成路径，不读真实凭据）：
             // env 覆盖 / 单候选 / 多候选 / 无有效 OAuth → 一律隐藏；仅纯 OAuth 回退 + rawProfile.email 展示

@@ -18,6 +18,7 @@ extension AppDelegate {
 
     /// 全量装配：拆掉 root 内容树整体重装（Stage 1 语义），结构变化与首次配置走这里。
     func buildPanel(with s: GLMPanelSnapshot) {
+        GLMPanelUI.$material.withValue(s.material) {
         let restoreHistoryFocus = historyCanvasForFocus.map { canvas in
             canvas.window?.firstResponder === canvas
         } ?? false
@@ -36,11 +37,17 @@ extension AppDelegate {
                 onChange: { [weak self] updated in
                     guard let self else { return }
                     self.panelLayout = updated
+                    self.lastPanelSnapshot?.layout = updated
+                    self.lastPanelSnapshot?.structure.tokenExpanded = updated.expandedSections.contains(.usage)
+                    self.lastPanelSnapshot?.structure.dailyExpanded = updated.expandedSections.contains(.daily)
+                    self.lastPanelSnapshot?.structure.historyExpanded = updated.expandedSections.contains(.history)
                     self.persistPanelLayout()
                 },
                 onDone: { [weak self] in self?.finishCardSettings() })
+            cardSettingsEditor = editor
             addToRoot(editor, in: root)
         } else {
+            cardSettingsEditor = nil
             // 更新进行中：原按钮位置换成进度行（重开面板也在此恢复）；空闲时才显示更新按钮
             if s.updateProgressActive { addToRoot(UpdateProgressRowView(), in: root) }
             else if let confirmation = s.updateConfirmation { addToRoot(makeUpdateConfirmation(tag: confirmation.tag, notes: confirmation.notes, width: panelContentWidth - 32), in: root) }
@@ -76,6 +83,9 @@ extension AppDelegate {
             let container = GLMPanelRootView(); container.translatesAutoresizingMaskIntoConstraints = false
             // ⌘Q 兜底接线（底栏退出按钮已移除）：preview/自检共用该容器，行为一致
             container.quitHandler = { [weak self] in self?.onQuit() }
+            container.appearanceChangeHandler = { [weak self] in
+                DispatchQueue.main.async { self?.applyBackgroundStyle() }
+            }
             container.wantsLayer = true
             container.layer?.cornerRadius = 16
             container.layer?.masksToBounds = true
@@ -89,6 +99,9 @@ extension AppDelegate {
             panelBackground.autoresizingMask = [.width, .height]
             panelBackground.wantsLayer = true
             container.addSubview(panelBackground)
+            panelMaterialVeil.frame = container.bounds
+            panelMaterialVeil.autoresizingMask = [.width, .height]
+            container.addSubview(panelMaterialVeil)
             applyBackgroundStyle()
             let headerLine = panelSeparator(); let footerLine = panelSeparator()
             for v in [panelHeaderSlot, headerLine, scroll, footerLine, panelFooterSlot] { v.translatesAutoresizingMaskIntoConstraints = false; container.addSubview(v) }
@@ -112,7 +125,9 @@ extension AppDelegate {
         panelInstall(footer, in: panelFooterSlot)
         if !s.showingCardSettings { wirePanelFocusChain(s) }
         root.layoutSubtreeIfNeeded(); footer.layoutSubtreeIfNeeded()
-        finishPanelLayout(savedOffset: savedOffset, reason: "rebuild")
+        // 关闭期为打开而重建时，由 openPanel 在窗口出现后同步恢复阅读锚点；
+        // 不再排入旧 Y 任务与锚点竞争。显示中的重建仍保留原 scrollY。
+        finishPanelLayout(savedOffset: panelDisplayed ? savedOffset : nil, reason: "rebuild")
         if restoreHistoryFocus, let canvas = historyCanvasForFocus {
             canvas.window?.makeFirstResponder(canvas)
         }
@@ -127,11 +142,13 @@ extension AppDelegate {
             panelCardRefreshCounts[id, default: 0] += 1
         }
         tracePopover("rebuild")
+        }
     }
 
     /// L2 逐卡增量：无结构变化时只替换内容子快照变化的卡（保留卡片容器与未变卡）、
     /// 头/底按需原位重建；随后统一重算高度并恢复滚动位置与焦点。结构变化仍整棵重算。
     func applyPanelSnapshot(_ new: GLMPanelSnapshot) {
+        GLMPanelUI.$material.withValue(new.material) {
         guard let old = lastPanelSnapshot, !old.containsStructuralChange(to: new) else {
             buildPanel(with: new)
             return
@@ -142,15 +159,16 @@ extension AppDelegate {
         for id in GLMPanelCardID.allCases where old.cardDiffers(from: new, id: id) {
             if replacePanelCard(id, with: new) { changed = true }
         }
-        if old.planTier != new.planTier || old.planPillTooltip != new.planPillTooltip ||
+        if old.material != new.material || old.planTier != new.planTier || old.planPillTooltip != new.planPillTooltip ||
             old.accountEmail != new.accountEmail || old.accountEmailIsZCode != new.accountEmailIsZCode {
             panelInstall(makePanelHeader(new), in: panelHeaderSlot)
             changed = true
         }
         // 底栏：消息行/更新时间/在飞位/主额度失败行任一变化即原位重建。
-        if old.updateMessage != new.updateMessage
+        if old.material != new.material || old.updateMessage != new.updateMessage
             || old.quotaLastOKText != new.quotaLastOKText || old.refreshInFlight != new.refreshInFlight
-            || old.quotaFailure != new.quotaFailure {
+            || old.refreshBusy != new.refreshBusy || old.refreshReceipt != new.refreshReceipt
+            || old.failureSummary != new.failureSummary || old.quotaFailure != new.quotaFailure {
             panelInstall(makePanelFooter(new), in: panelFooterSlot)
             changed = true
         }
@@ -160,6 +178,7 @@ extension AppDelegate {
         if !new.showingCardSettings { wirePanelFocusChain(new) }
         restorePanelFocus(savedFocusRole)
         finishPanelLayout(savedOffset: savedOffset, reason: "update")
+        }
     }
 
     /// 原位替换单张卡：同位置插入新卡、解除旧卡对 root 的宽度约束；返回是否发生替换。
@@ -237,6 +256,12 @@ extension AppDelegate {
         for id in s.layout.visibleOrder {
             guard let card = panelCardView(id) else { continue }
             switch id {
+            case .quota:
+                for role in ["fiveHour", "sevenDay"] {
+                    if let bar = findPanelView(card, identifier: "GLMRole.quota.\(role)"), bar.acceptsFirstResponder {
+                        chain.append(bar)
+                    }
+                }
             case .usage:
                 if let toggle = findPanelView(card, identifier: "GLMRole.usage.section") { chain.append(toggle) }
             case .daily:
@@ -255,7 +280,7 @@ extension AppDelegate {
                     }
                 }
                 if let toggle = findPanelView(card, identifier: prefix + "Collapse") { chain.append(toggle) }
-            case .quota, .peak, .resetCards:
+            case .peak, .resetCards:
                 break // 其他卡片内现有按钮继续由 AppKit 按几何与控件策略处理
             }
         }
@@ -266,7 +291,7 @@ extension AppDelegate {
 
     /// 面板高度/Popover 尺寸/滚动位置/预览窗口的统一收尾（全量与逐卡路径共用）。
     /// 量化为偶数点：Popover 顶部锚定状态栏，高度奇偶变化会让 AppKit 重新取整 ±1pt。
-    private func finishPanelLayout(savedOffset: CGPoint, reason: String) {
+    private func finishPanelLayout(savedOffset: CGPoint?, reason: String) {
         let root = panelScroll.documentView ?? panelRoot
         root.layoutSubtreeIfNeeded()
         panelFooterSlot.subviews.first?.layoutSubtreeIfNeeded()
@@ -286,13 +311,15 @@ extension AppDelegate {
             popover.contentSize = desiredSize
             panelController.view.layoutSubtreeIfNeeded()
         }
-        DispatchQueue.main.async { [weak self] in
-            guard let self else { return }
-            let scroll = self.panelScroll
-            scroll.layoutSubtreeIfNeeded()
-            let maxY = max(0, root.frame.height - scroll.contentView.bounds.height)
-            scroll.contentView.scroll(to: NSPoint(x: 0, y: min(maxY, max(0, savedOffset.y))))
-            scroll.reflectScrolledClipView(scroll.contentView)
+        if let savedOffset {
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                let scroll = self.panelScroll
+                scroll.layoutSubtreeIfNeeded()
+                let maxY = max(0, root.frame.height - scroll.contentView.bounds.height)
+                scroll.contentView.scroll(to: NSPoint(x: 0, y: min(maxY, max(0, savedOffset.y))))
+                scroll.reflectScrolledClipView(scroll.contentView)
+            }
         }
         if preview && !previewPopover {
             if previewWindow == nil {
@@ -326,7 +353,7 @@ extension AppDelegate {
     }
 
     private func panelLabel(_ text: String, size: CGFloat = 11, bold: Bool = false, color: NSColor = .labelColor) -> NSTextField {
-        let f = NSTextField(wrappingLabelWithString: text); f.font = .systemFont(ofSize: size, weight: bold ? .semibold : .regular); f.textColor = color
+        let f = NSTextField(wrappingLabelWithString: text); f.font = .systemFont(ofSize: size, weight: bold ? .semibold : .regular); f.textColor = GLMPanelUI.material.foreground(color)
         f.lineBreakMode = .byWordWrapping; f.maximumNumberOfLines = 0; return f
     }
 
@@ -337,7 +364,7 @@ extension AppDelegate {
     }
 
     private func panelSymbol(_ name: String, color: NSColor = GLMPeakTint.accent) -> NSImageView {
-        let v = NSImageView(image: NSImage(systemSymbolName: name, accessibilityDescription: nil) ?? NSImage()); v.contentTintColor = color
+        let v = NSImageView(image: NSImage(systemSymbolName: name, accessibilityDescription: nil) ?? NSImage()); v.contentTintColor = GLMPanelUI.material.foreground(color)
         v.symbolConfiguration = NSImage.SymbolConfiguration(pointSize: 14, weight: .regular); v.setContentHuggingPriority(.required, for: .horizontal); return v
     }
 
@@ -347,7 +374,7 @@ extension AppDelegate {
         let b = GLMPanelAction(title: title, target: self, action: action); b.isBordered = false; b.focusRingType = .default; b.wantsLayer = true; b.layer?.cornerRadius = 6; b.prominent = prominent
         b.attributedTitle = NSAttributedString(string: title, attributes: [
             // 主按钮两种外观均为深绿色底，文字也应保持同一高对比色。
-            .foregroundColor: prominent ? NSColor.white : NSColor.labelColor,
+            .foregroundColor: prominent ? NSColor.white : GLMPanelUI.material.foreground(.labelColor),
             .font: NSFont.systemFont(ofSize: 12, weight: prominent ? .semibold : .regular)
         ])
         b.heightAnchor.constraint(greaterThanOrEqualToConstant: prominent ? 30 : 26).isActive = true
@@ -358,7 +385,7 @@ extension AppDelegate {
     private func panelSection(_ title: String, icon: String, expanded: Bool, action: Selector, role: String) -> NSView {
         let header = panelRow(); header.spacing = 6; header.addArrangedSubview(panelSymbol(icon)); header.addArrangedSubview(panelLabel(title, size: 12, bold: true)); header.addArrangedSubview(panelSpacer())
         let arrow = NSImageView(image: NSImage(systemSymbolName: expanded ? "chevron.up" : "chevron.down", accessibilityDescription: nil) ?? NSImage())
-        arrow.contentTintColor = .secondaryLabelColor; arrow.symbolConfiguration = NSImage.SymbolConfiguration(pointSize: 10, weight: .regular)
+        arrow.contentTintColor = GLMPanelUI.material.foreground(.secondaryLabelColor); arrow.symbolConfiguration = NSImage.SymbolConfiguration(pointSize: 10, weight: .regular)
         arrow.widthAnchor.constraint(equalToConstant: 24).isActive = true; arrow.heightAnchor.constraint(equalToConstant: 22).isActive = true; header.addArrangedSubview(arrow)
         let item = GLMPanelAction(title: "", target: self, action: action)
         item.isBordered = false; item.wantsLayer = true; item.layer?.cornerRadius = 6
@@ -389,16 +416,16 @@ extension AppDelegate {
         quotaHead.addArrangedSubview(panelSpacer())
         if s.quota.fiveHour.pacePermille != nil || s.quota.week.pacePermille != nil {
             let legend = panelLabel("│ 匀速参考", size: 10, color: .secondaryLabelColor)
-            legend.toolTip = "竖线表示按时间匀速使用时应剩的额度"
+            legend.toolTip = "竖线表示按时间匀速使用时应剩的额度；悬停或 Tab 聚焦进度条查看折算时长与进度差"
             quotaHead.addArrangedSubview(legend)
         }
         addCardContent(quotaHead, to: card)
 
         func quota(_ name: String, _ w: GLMPanelSnapshot.QuotaCard.Window) {
-            let group = GLMPanelStack()
-            group.orientation = .vertical
-            group.alignment = .leading
-            group.spacing = 4
+            let role = name == "5 小时" ? "fiveHour" : "sevenDay"
+            let progress = GLMQuotaBar(name: name, window: w)
+            progress.identifier = NSUserInterfaceItemIdentifier("GLMRole.quota.\(role)")
+            let group = GLMQuotaInteractionStack(progress: progress)
             func addToGroup(_ view: NSView) {
                 group.addArrangedSubview(view)
                 view.widthAnchor.constraint(equalTo: group.widthAnchor).isActive = true
@@ -414,17 +441,44 @@ extension AppDelegate {
             pct.setContentCompressionResistancePriority(.required, for: .horizontal)
             heading.addArrangedSubview(pct)
             heading.addArrangedSubview(panelSpacer())
-            let reset = panelLabel(w.resetText, size: 12, color: .secondaryLabelColor)
-            reset.font = .monospacedDigitSystemFont(ofSize: 12, weight: .regular)
+            let approaching = w.resetPhase == .approaching
+            let reset = panelLabel(w.resetText, size: 12,
+                                   color: approaching ? GLMPeakTint.accent : .secondaryLabelColor)
+            reset.identifier = NSUserInterfaceItemIdentifier("GLMRole.quota.\(role).reset")
+            reset.font = .monospacedDigitSystemFont(ofSize: 12, weight: approaching ? .semibold : .regular)
             reset.alignment = .right
             reset.lineBreakMode = .byTruncatingTail
             reset.maximumNumberOfLines = 1
-            reset.toolTip = w.resetText
+            reset.toolTip = w.resetOriginalText ?? w.resetText
+            reset.setAccessibilityLabel(w.resetText)
             heading.addArrangedSubview(reset)
             addToGroup(heading)
-            addToGroup(GLMQuotaBar(window: w))
+            addToGroup(progress)
+            if let detail = w.interactionDetail {
+                let normalText = reset.stringValue
+                let normalColor = reset.textColor
+                let normalFont = reset.font
+                progress.onInteraction = { [weak reset] active in
+                    guard let reset else { return }
+                    reset.stringValue = active ? detail : normalText
+                    reset.textColor = active ? .labelColor : normalColor
+                    reset.font = active ? .monospacedDigitSystemFont(ofSize: 11, weight: .medium) : normalFont
+                    reset.toolTip = active ? detail : (w.resetOriginalText ?? normalText)
+                    reset.setAccessibilityLabel(active ? detail : normalText)
+                }
+            }
 
+            if w.resetPhase == .elapsed {
+                addToGroup(panelLabel("等待重置确认", color: .secondaryLabelColor))
+            }
             addToGroup(panelLabel(w.remainingLine ?? "暂无数据", color: .secondaryLabelColor))
+            if let warning = w.persistentPaceWarning {
+                let label = panelLabel(warning, size: 11, bold: true, color: GLMRemainingColor.color(0.1))
+                label.identifier = NSUserInterfaceItemIdentifier("GLMRole.quota.\(role).paceWarning")
+                label.font = .monospacedDigitSystemFont(ofSize: 11, weight: .medium)
+                label.toolTip = warning
+                addToGroup(label)
+            }
             if let line = w.lastOKLine { addToGroup(panelLabel(line, color: .secondaryLabelColor)) }
             else if let line = w.errorLine { addToGroup(panelLabel(line, color: .systemRed)) }
             if let line = w.warningLine { addToGroup(panelLabel(line, color: .systemOrange)) }
@@ -492,7 +546,7 @@ extension AppDelegate {
             .withSymbolConfiguration(NSImage.SymbolConfiguration(pointSize: 11, weight: .medium))
         resetBtn.imagePosition = .imageLeft
         resetBtn.font = NSFont.systemFont(ofSize: 11, weight: .medium)
-        resetBtn.contentTintColor = .secondaryLabelColor
+        resetBtn.contentTintColor = GLMPanelUI.material.foreground(.secondaryLabelColor)
         resetBtn.heightAnchor.constraint(equalToConstant: 20).isActive = true
         resetBtn.identifier = NSUserInterfaceItemIdentifier("GLMRole.reset.use")
         resetBtn.isEnabled = s.resetCards.useButtonEnabled
@@ -628,14 +682,20 @@ extension AppDelegate {
         let card = GLMPanelCard()
         card.content.spacing = 6
         // 每日用量：标题、选中行、图表和比较条作为一个完整模块进入独立卡片。
-        let dailySection = GLMDailyUsageSectionView(buckets: s.daily.buckets, selectedIndex: s.daily.selectedIndex,
-                                                    expanded: s.structure.dailyExpanded, toggleTarget: self,
-                                                    toggleAction: #selector(toggleDaily), pendingNote: s.daily.pendingNote) { [weak self] index in
-            self?.dailySelectedIndex = index
-            // 选中变化由区块视图原位呈现、不重建：快照基准必须同步树内实际选中，
-            // 否则快照相等 ⇔ 渲染相等的前提被打破（重开面板时选中日重置会漏判为无变化）
-            self?.lastPanelSnapshot?.daily.selectedIndex = index
-        }
+        let dailySection = GLMDailyUsageSectionView(
+            buckets: s.daily.buckets, selectedIndex: s.daily.selectedIndex, baselineDay: s.daily.baselineDay,
+            expanded: s.structure.dailyExpanded, toggleTarget: self,
+            toggleAction: #selector(toggleDaily), pendingNote: s.daily.pendingNote,
+            onBaselineChange: { [weak self] day in
+                self?.dailyBaselineDay = day
+                self?.lastPanelSnapshot?.daily.baselineDay = day
+            },
+            onSelect: { [weak self] index in
+                self?.dailySelectedIndex = index
+                // 选中变化由区块视图原位呈现、不重建：快照基准必须同步树内实际选中，
+                // 否则快照相等 ⇔ 渲染相等的前提被打破（重开面板时选中日重置会漏判为无变化）
+                self?.lastPanelSnapshot?.daily.selectedIndex = index
+            })
         addCardContent(dailySection, to: card)
         return card
     }
@@ -752,7 +812,7 @@ extension AppDelegate {
         item.layer?.cornerRadius = 6
         item.identifier = NSUserInterfaceItemIdentifier(identifier)
         let icon = NSImageView(image: NSImage(systemSymbolName: expanded ? "chevron.up" : "chevron.down", accessibilityDescription: nil) ?? NSImage())
-        icon.contentTintColor = .secondaryLabelColor
+        icon.contentTintColor = GLMPanelUI.material.foreground(.secondaryLabelColor)
         icon.symbolConfiguration = NSImage.SymbolConfiguration(pointSize: 10, weight: .regular)
         icon.translatesAutoresizingMaskIntoConstraints = false
         item.addSubview(icon)
@@ -815,7 +875,7 @@ extension AppDelegate {
         let title = GLMPanelAction(title: "GLM 用量", target: self, action: #selector(onConnectPlan))
         title.isBordered = false; title.focusRingType = .default; title.alignment = .left
         title.font = .systemFont(ofSize: 15, weight: .bold)
-        title.contentTintColor = .labelColor; title.cell?.lineBreakMode = .byTruncatingTail
+        title.contentTintColor = GLMPanelUI.material.foreground(.labelColor); title.cell?.lineBreakMode = .byTruncatingTail
         title.wantsLayer = true; title.layer?.cornerRadius = 4
         // 保留既有回归依赖的标识（--preview-connection-test 按它定位连接入口）
         title.identifier = NSUserInterfaceItemIdentifier("GLMConnectionTitle")
@@ -844,6 +904,7 @@ extension AppDelegate {
         titleRow.translatesAutoresizingMaskIntoConstraints = false
         if let email = s.accountEmail {
             let emailLabel = panelLabel(email, size: 11, color: .secondaryLabelColor)
+            emailLabel.identifier = NSUserInterfaceItemIdentifier("GLMRole.header.account")
             emailLabel.lineBreakMode = .byTruncatingMiddle; emailLabel.maximumNumberOfLines = 1
             emailLabel.widthAnchor.constraint(lessThanOrEqualToConstant: inner - 76).isActive = true
             emailLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
@@ -861,7 +922,7 @@ extension AppDelegate {
         settingsButton.image = NSImage(systemSymbolName: "gearshape", accessibilityDescription: "面板设置")?
             .withSymbolConfiguration(NSImage.SymbolConfiguration(pointSize: 11, weight: .medium))
         settingsButton.imagePosition = .imageOnly
-        settingsButton.contentTintColor = .secondaryLabelColor
+        settingsButton.contentTintColor = GLMPanelUI.material.foreground(.secondaryLabelColor)
         settingsButton.wantsLayer = true; settingsButton.layer?.cornerRadius = 12
         settingsButton.toolTip = "面板设置"; settingsButton.setAccessibilityLabel("面板设置")
         settingsButton.identifier = NSUserInterfaceItemIdentifier("GLMRole.header.settings")   // 稳定身份：header 原位重建后焦点可恢复
@@ -888,7 +949,7 @@ extension AppDelegate {
         version.layer?.cornerRadius = 12; version.pillNeutral = true
         version.font = .monospacedDigitSystemFont(ofSize: 11, weight: .regular)
         version.attributedTitle = NSAttributedString(string: shortVersion, attributes: [
-            .foregroundColor: NSColor.labelColor,
+            .foregroundColor: GLMPanelUI.material.foreground(.labelColor),
             .font: NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .regular)])
         version.toolTip = "\(BuildInfo.version) · 点击检查更新"
         version.alignment = .center
@@ -907,22 +968,27 @@ extension AppDelegate {
         // 更新时间（右一）：成功 → 「HH:mm 更新」；主额度失败 → 红字「刷新失败」，tooltip 保留
         // 完整 errorLine（含「最后成功 …」原成功时间，时间口径绝不跳到失败时刻）；无数据 → 「—」
         let updatedAt: NSTextField
-        if let errorLine = s.quotaFailure {
+        if s.failureSummary == nil, let errorLine = s.quotaFailure {
             updatedAt = panelLabel("刷新失败", size: 11, color: .systemRed)
             updatedAt.toolTip = errorLine
+        } else if s.failureSummary == nil, let receipt = s.refreshReceipt, !s.refreshInFlight {
+            updatedAt = panelLabel(receipt.text, size: 11, color: .secondaryLabelColor)
+            updatedAt.font = .monospacedDigitSystemFont(ofSize: 11, weight: .medium)
+            updatedAt.toolTip = "本次手动刷新结果：\(receipt.text)"
         } else if !s.quotaLastOKText.isEmpty {
             updatedAt = panelLabel("\(s.quotaLastOKText) 更新", size: 11, color: .secondaryLabelColor)
         } else {
             updatedAt = panelLabel("—", size: 11, color: .secondaryLabelColor)
         }
         updatedAt.identifier = NSUserInterfaceItemIdentifier("GLMRole.footer.updatedAt")
+        updatedAt.setAccessibilityLabel(updatedAt.toolTip ?? updatedAt.stringValue)
         meta.addSubview(updatedAt)
         // 刷新按钮（右二，subtle accent 18% pill）：仅手动刷新在飞时「刷新中…」并禁点，
         // 自动 10s 轮询不置位；失败信号由更新时间红字承担，按钮文案不变
         let refresh = GLMPanelAction(title: "数据刷新", target: self, action: #selector(onRefresh))
         refresh.isBordered = false; refresh.focusRingType = .default; refresh.wantsLayer = true
         refresh.layer?.cornerRadius = 6; refresh.subtleBackground = true
-        refresh.image = NSImage(systemSymbolName: "arrow.clockwise", accessibilityDescription: "数据刷新")?
+        refresh.image = s.refreshBusy ? nil : NSImage(systemSymbolName: "arrow.clockwise", accessibilityDescription: "数据刷新")?
             .withSymbolConfiguration(NSImage.SymbolConfiguration(pointSize: 11, weight: .medium))
         refresh.imagePosition = .imageLeft
         // isBordered=false 的 NSButton 内容默认左对齐：显式居中 + icon 紧贴 title，
@@ -930,15 +996,30 @@ extension AppDelegate {
         refresh.alignment = .center
         refresh.imageHugsTitle = true
         refresh.contentTintColor = GLMPeakTint.accent
-        refresh.attributedTitle = NSAttributedString(string: s.refreshInFlight ? "刷新中…" : "数据刷新", attributes: [
+        refresh.attributedTitle = NSAttributedString(string: s.refreshBusy ? "     刷新中…" : "数据刷新", attributes: [
             .foregroundColor: GLMPeakTint.accent,
             .font: NSFont.systemFont(ofSize: 12, weight: .medium)])
         refresh.isEnabled = !s.refreshInFlight
+        refresh.setAccessibilityLabel(s.refreshBusy ? "刷新中…" : "数据刷新")
         refresh.keyEquivalent = "r"; refresh.keyEquivalentModifierMask = .command
         refresh.identifier = NSUserInterfaceItemIdentifier("GLMRole.footer.refresh")
         refresh.heightAnchor.constraint(equalToConstant: 28).isActive = true
         refresh.widthAnchor.constraint(greaterThanOrEqualToConstant: ceil(refresh.attributedTitle.size().width) + 11 + 4 + 20).isActive = true
         meta.addSubview(refresh)
+        if s.refreshBusy {
+            let spinner = NSProgressIndicator()
+            spinner.style = .spinning
+            spinner.controlSize = .small
+            spinner.translatesAutoresizingMaskIntoConstraints = false
+            spinner.identifier = NSUserInterfaceItemIdentifier("GLMRole.footer.refreshSpinner")
+            refresh.addSubview(spinner)
+            NSLayoutConstraint.activate([
+                spinner.leadingAnchor.constraint(equalTo: refresh.leadingAnchor, constant: 8),
+                spinner.centerYAnchor.constraint(equalTo: refresh.centerYAnchor),
+                spinner.widthAnchor.constraint(equalToConstant: 12),
+                spinner.heightAnchor.constraint(equalToConstant: 12)])
+            if !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion { spinner.startAnimation(nil) }
+        }
         for v in [version, updatedAt, refresh] { v.translatesAutoresizingMaskIntoConstraints = false }
         footer.addArrangedSubview(meta)
         NSLayoutConstraint.activate([
@@ -952,6 +1033,16 @@ extension AppDelegate {
             updatedAt.leadingAnchor.constraint(greaterThanOrEqualTo: version.trailingAnchor, constant: 8),
             meta.heightAnchor.constraint(equalToConstant: 28)])
         meta.widthAnchor.constraint(equalTo: footer.widthAnchor).isActive = true
+        if let failure = s.failureSummary {
+            let label = panelLabel(failure.text, size: 11, color: .systemRed)
+            label.identifier = NSUserInterfaceItemIdentifier("GLMRole.footer.failures")
+            label.maximumNumberOfLines = 2
+            label.lineBreakMode = .byTruncatingTail
+            label.toolTip = failure.details
+            label.setAccessibilityLabel(failure.text + "。详情：" + failure.details.replacingOccurrences(of: "\n", with: "；"))
+            footer.addArrangedSubview(label)
+            label.widthAnchor.constraint(equalTo: footer.widthAnchor).isActive = true
+        }
         if let msg = s.updateMessage {
             let label = panelLabel(msg, color: .secondaryLabelColor)
             footer.addArrangedSubview(label)

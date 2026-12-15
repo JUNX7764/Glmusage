@@ -11,7 +11,8 @@ class UIRefinementsTest(unittest.TestCase):
         cls.tmp = tempfile.TemporaryDirectory()
         cls.addClassCleanup(cls.tmp.cleanup)
         cls.binary = Path(cls.tmp.name) / "ui-refinements-tests"
-        names = ("GLMPanelVisuals.swift", "GLMAnimatedTokenValue.swift", "GLMDeltaChip.swift")
+        names = ("GLMPanelVisuals.swift", "GLMAnimatedTokenValue.swift", "GLMDeltaChip.swift",
+                 "GLMQuotaGeometry.swift", "GLMPanelPresentation.swift", "GLMRefreshFeedback.swift")
         sources = [ROOT / "Sources" / name for name in names
                    if (ROOT / "Sources" / name).exists()]
         subprocess.run(["swiftc", "-target", "arm64-apple-macos13.0",
@@ -34,8 +35,17 @@ class UIRefinementsTest(unittest.TestCase):
     def test_delta_chip(self):
         self.case("deltaChip")
 
+    def test_quota_dots(self):
+        self.case("quotaDots")
+
     def test_history_track(self):
         self.case("historyTrack")
 
     def test_distinct_symbols(self):
         self.case("distinctSymbols")
+
+    def test_reading_anchor(self):
+        self.case("readingAnchor")
+
+    def test_refresh_feedback(self):
+        self.case("refreshFeedback")

@@ -15,8 +15,8 @@ struct GLMPreviewMode {
 
     init(arguments: [String], previewBundle: Bool = false, bundledPopover: Bool = false) {
         let tests: Set<String> = [
-            "--preview-popover-test", "--preview-daily-test", "--preview-quota-history-test",
-            "--preview-card-settings-test", "--preview-perf-test", "--preview-hover-test"
+            "--preview-popover-test", "--preview-daily-test", "--preview-quota-test", "--preview-quota-history-test",
+            "--preview-card-settings-test", "--preview-perf-test", "--preview-material-test", "--preview-hover-test", "--preview-refresh-test"
         ]
         testingPopover = !tests.isDisjoint(with: arguments)
         popover = testingPopover || bundledPopover || arguments.contains("--preview-popover")

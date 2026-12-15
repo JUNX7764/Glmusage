@@ -28,6 +28,7 @@ struct GLMPanelLayout: Equatable {
         let order: [String]
         let hidden: [String]
         let expandedDetails: [String]?
+        let expandedSections: [String]?
     }
 
     static let defaultsKey = "panelCardLayout.v1"
@@ -38,10 +39,17 @@ struct GLMPanelLayout: Equatable {
 
     private static let detailCards: Set<GLMPanelCardID> = [.mcp, .speed, .cache]
     private(set) var expandedDetails: Set<GLMPanelCardID> = []
+    private static let sectionCards: Set<GLMPanelCardID> = [.usage, .daily, .history]
+    private(set) var expandedSections: Set<GLMPanelCardID> = [.usage, .daily, .history]
 
     mutating func toggleDetail(_ id: GLMPanelCardID) {
         guard Self.detailCards.contains(id) else { return }
         if !expandedDetails.insert(id).inserted { expandedDetails.remove(id) }
+    }
+
+    mutating func toggleSection(_ id: GLMPanelCardID) {
+        guard Self.sectionCards.contains(id) else { return }
+        if !expandedSections.insert(id).inserted { expandedSections.remove(id) }
     }
 
     var visibleOrder: [GLMPanelCardID] { order.filter { !hidden.contains($0) } }
@@ -91,13 +99,18 @@ struct GLMPanelLayout: Equatable {
         layout.expandedDetails = stored.expandedDetails.map {
             Self.detailCards.intersection($0.compactMap(GLMPanelCardID.init))
         } ?? Self.detailCards
+        // 用量情况、每日图与周期历史在旧版始终展开；显式保存的空集合代表全部收起。
+        layout.expandedSections = stored.expandedSections.map {
+            Self.sectionCards.intersection($0.compactMap(GLMPanelCardID.init))
+        } ?? Self.sectionCards
         return layout
     }
 
     func encoded() throws -> Data {
         let stored = Stored(order: order.map(\.rawValue),
                             hidden: GLMPanelCardID.allCases.filter { hidden.contains($0) }.map(\.rawValue),
-                            expandedDetails: GLMPanelCardID.allCases.filter { expandedDetails.contains($0) }.map(\.rawValue))
+                            expandedDetails: GLMPanelCardID.allCases.filter { expandedDetails.contains($0) }.map(\.rawValue),
+                            expandedSections: GLMPanelCardID.allCases.filter { expandedSections.contains($0) }.map(\.rawValue))
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys]
         return try encoder.encode(stored)
@@ -115,7 +128,32 @@ struct GLMPanelLayout: Equatable {
 
 import AppKit
 
-private let panelRowPasteboardType = NSPasteboard.PasteboardType.string
+private final class GLMDragHandleView: NSImageView {
+    var onMouseDown: ((NSEvent) -> Void)?
+    var onMouseDragged: ((NSEvent) -> Void)?
+    var onMouseUp: ((NSEvent) -> Void)?
+    override var acceptsFirstResponder: Bool { false }
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        guard let parent = superview else { return nil }
+        return bounds.contains(convert(point, from: parent)) ? self : nil
+    }
+    override func mouseDown(with event: NSEvent) { onMouseDown?(event) }
+    override func mouseDragged(with event: NSEvent) { onMouseDragged?(event) }
+    override func mouseUp(with event: NSEvent) { onMouseUp?(event) }
+}
+
+final class GLMCardSettingsTableView: NSTableView {
+    var onCancelDrag: (() -> Bool)?
+    override func keyDown(with event: NSEvent) {
+        if event.keyCode == 53, onCancelDrag?() == true { return }
+        super.keyDown(with: event)
+    }
+    override func cancelOperation(_ sender: Any?) {
+        if onCancelDrag?() == true { return }
+        super.cancelOperation(sender)
+    }
+}
 
 final class GLMCardSettingRowView: NSTableCellView {
     let checkbox = NSButton(checkboxWithTitle: "", target: nil, action: nil)
@@ -123,6 +161,11 @@ final class GLMCardSettingRowView: NSTableCellView {
     let downButton = NSButton(image: NSImage(systemSymbolName: "chevron.down", accessibilityDescription: "下移") ?? NSImage(), target: nil, action: nil)
     var onToggle: ((Bool) -> Void)?
     var onMove: ((GLMPanelMoveDirection) -> Void)?
+    var onDragDown: ((NSPoint) -> Void)?
+    var onDragMoved: ((NSPoint) -> Void)?
+    var onDragUp: ((NSPoint) -> Void)?
+    var isDragSource = false { didSet { needsDisplay = true } }
+    var dropBefore: Bool? { didSet { needsDisplay = true } }
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
@@ -136,8 +179,12 @@ final class GLMCardSettingRowView: NSTableCellView {
         }
         upButton.target = self; upButton.action = #selector(moveUpAction)
         downButton.target = self; downButton.action = #selector(moveDownAction)
-        let handle = NSImageView(image: NSImage(systemSymbolName: "line.3.horizontal", accessibilityDescription: "拖动排序") ?? NSImage())
+        let handle = GLMDragHandleView(image: NSImage(systemSymbolName: "line.3.horizontal", accessibilityDescription: "拖动排序") ?? NSImage())
         handle.contentTintColor = .tertiaryLabelColor
+        handle.identifier = NSUserInterfaceItemIdentifier("CardDragHandle")
+        handle.onMouseDown = { [weak self] event in self?.onDragDown?(event.locationInWindow) }
+        handle.onMouseDragged = { [weak self] event in self?.onDragMoved?(event.locationInWindow) }
+        handle.onMouseUp = { [weak self] event in self?.onDragUp?(event.locationInWindow) }
         let spring = NSView()
         spring.setContentHuggingPriority(.init(1), for: .horizontal)
         spring.setContentCompressionResistancePriority(.init(1), for: .horizontal)
@@ -172,19 +219,40 @@ final class GLMCardSettingRowView: NSTableCellView {
         toolTip = "拖动调整\(id.title)顺序"
     }
 
+    override func draw(_ dirtyRect: NSRect) {
+        super.draw(dirtyRect)
+        if isDragSource {
+            NSColor.controlAccentColor.withAlphaComponent(0.12).setFill()
+            NSBezierPath(roundedRect: bounds.insetBy(dx: 1, dy: 1), xRadius: 5, yRadius: 5).fill()
+        }
+        if let dropBefore {
+            let y = (dropBefore == isFlipped) ? bounds.minY : bounds.maxY - 2
+            NSColor.controlAccentColor.setFill()
+            NSRect(x: bounds.minX + 2, y: y, width: max(0, bounds.width - 4), height: 2).fill()
+        }
+    }
+
     @objc private func toggle(_ sender: NSButton) { onToggle?(sender.state == .on) }
     @objc private func moveUpAction() { onMove?(.up) }
     @objc private func moveDownAction() { onMove?(.down) }
 }
 
 final class GLMCardSettingsView: NSView, NSTableViewDataSource, NSTableViewDelegate {
+    private struct Drag {
+        let id: GLMPanelCardID
+        let start: NSPoint
+        var active = false
+    }
     private(set) var layout: GLMPanelLayout
     private let onChange: (GLMPanelLayout) -> Void
     private let onDone: () -> Void
-    let table = NSTableView()
+    let table = GLMCardSettingsTableView()
     private var resetButton: NSButton!
     private var backButton: NSButton!
     private var doneButton: NSButton!
+    private var layoutBeforeReset: GLMPanelLayout?
+    private var drag: Drag?
+    private(set) var dragSessionActive = false
 
     /// 打开设置页时的初始焦点视图：Space 等按键应作用于设置控件，而不是残留的上一次点击目标。
     var initialKeyView: NSView { table }
@@ -207,15 +275,16 @@ final class GLMCardSettingsView: NSView, NSTableViewDataSource, NSTableViewDeleg
         table.allowsEmptySelection = true
         table.intercellSpacing = NSSize(width: 0, height: 2)
         table.backgroundColor = .clear
-        table.registerForDraggedTypes([panelRowPasteboardType])
-        table.draggingDestinationFeedbackStyle = .regular
+        table.onCancelDrag = { [weak self] in self?.cancelDrag() ?? false }
 
         let title = NSTextField(labelWithString: "卡片显示与排序")
         title.font = .systemFont(ofSize: 13, weight: .semibold)
-        let hint = NSTextField(labelWithString: "勾选显示；拖动行或使用箭头调整顺序")
+        let hint = NSTextField(labelWithString: "勾选显示；拖动手柄或使用箭头调整顺序，Esc 取消拖动")
         hint.font = .systemFont(ofSize: 10)
         hint.textColor = .secondaryLabelColor
         let reset = NSButton(title: "恢复默认卡片布局", target: self, action: #selector(resetLayout))
+        reset.identifier = NSUserInterfaceItemIdentifier("CardResetOrUndo")
+        reset.isEnabled = layout != .default
         // 「返回」与「完成」同为退出设置页回面板：改动经 onChange 即时生效，无可丢弃的待定修改，
         // 因此语义相同；保留两个出口是降低「完成=提交」的心理负担，视觉上用默认灰底区别于蓝色主按钮。
         let back = NSButton(title: "返回", target: self, action: #selector(back))
@@ -254,6 +323,7 @@ final class GLMCardSettingsView: NSView, NSTableViewDataSource, NSTableViewDeleg
 
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
+        if window == nil { cancelDrag() }
         wireKeyLoop()
     }
 
@@ -278,21 +348,37 @@ final class GLMCardSettingsView: NSView, NSTableViewDataSource, NSTableViewDeleg
 
     func setVisible(_ visible: Bool, for id: GLMPanelCardID) {
         layout.setVisible(visible, for: id)
+        layoutBeforeReset = nil
         commit()
     }
 
     func move(_ id: GLMPanelCardID, direction: GLMPanelMoveDirection) {
         layout.move(id, direction: direction)
+        layoutBeforeReset = nil
         commit()
     }
 
     private func commit() {
+        cancelDrag()
+        resetButton.title = layoutBeforeReset == nil ? "恢复默认卡片布局" : "撤销恢复"
+        resetButton.setAccessibilityLabel(resetButton.title)
+        resetButton.isEnabled = layoutBeforeReset != nil || layout != .default
         table.reloadData()
         wireKeyLoop()
         onChange(layout)
     }
 
-    @objc private func resetLayout() { layout = .default; commit() }
+    @objc private func resetLayout() {
+        if let previous = layoutBeforeReset {
+            layout = previous
+            layoutBeforeReset = nil
+        } else {
+            guard layout != .default else { return }
+            layoutBeforeReset = layout
+            layout = .default
+        }
+        commit()
+    }
     @objc private func back() { onDone() }
     @objc private func done() { onDone() }
 
@@ -304,32 +390,75 @@ final class GLMCardSettingsView: NSView, NSTableViewDataSource, NSTableViewDeleg
         view.configure(id: id, visible: layout.isVisible(id), first: row == 0, last: row == layout.order.count - 1)
         view.onToggle = { [weak self] visible in self?.setVisible(visible, for: id) }
         view.onMove = { [weak self] direction in self?.move(id, direction: direction) }
+        view.onDragDown = { [weak self] point in self?.beginDrag(id, at: point) }
+        view.onDragMoved = { [weak self] point in self?.updateDrag(at: point) }
+        view.onDragUp = { [weak self] point in self?.finishDrag(at: point) }
         return view
     }
 
-    func tableView(_ tableView: NSTableView, pasteboardWriterForRow row: Int) -> NSPasteboardWriting? {
-        let item = NSPasteboardItem()
-        item.setString(layout.order[row].rawValue, forType: panelRowPasteboardType)
-        return item
+    private func beginDrag(_ id: GLMPanelCardID, at point: NSPoint) {
+        cancelDrag()
+        drag = Drag(id: id, start: point)
+        window?.makeFirstResponder(table)
     }
 
-    func tableView(_ tableView: NSTableView, validateDrop info: NSDraggingInfo,
-                   proposedRow row: Int, proposedDropOperation dropOperation: NSTableView.DropOperation) -> NSDragOperation {
-        guard info.draggingSource as? NSTableView === table,
-              let raw = info.draggingPasteboard.string(forType: panelRowPasteboardType),
-              GLMPanelCardID(rawValue: raw) != nil else { return [] }
-        tableView.setDropRow(row, dropOperation: .above)
-        return .move
+    private func updateDrag(at point: NSPoint) {
+        guard var current = drag else { return }
+        if !current.active {
+            guard hypot(point.x - current.start.x, point.y - current.start.y) >= 4 else { return }
+            current.active = true
+            drag = current
+            dragSessionActive = true
+        }
+        let insertion = insertionIndex(at: point)
+        updateDragIndicators(insertion: insertion)
+        (insertion == nil ? NSCursor.operationNotAllowed : NSCursor.closedHand).set()
     }
 
-    func tableView(_ tableView: NSTableView, acceptDrop info: NSDraggingInfo,
-                   row: Int, dropOperation: NSTableView.DropOperation) -> Bool {
-        guard let raw = info.draggingPasteboard.string(forType: panelRowPasteboardType),
-              let id = GLMPanelCardID(rawValue: raw),
-              let source = layout.order.firstIndex(of: id) else { return false }
-        let destination = source < row ? row - 1 : row
-        layout.move(id, to: destination)
+    private func finishDrag(at point: NSPoint) {
+        guard let current = drag else { return }
+        let insertion = current.active ? insertionIndex(at: point) : nil
+        cancelDrag()
+        guard let insertion, let source = layout.order.firstIndex(of: current.id) else { return }
+        let destination = source < insertion ? insertion - 1 : insertion
+        guard source != destination else { return }
+        layout.move(current.id, to: destination)
+        layoutBeforeReset = nil
         commit()
+    }
+
+    @discardableResult
+    func cancelDrag() -> Bool {
+        guard drag != nil else { return false }
+        drag = nil
+        dragSessionActive = false
+        updateDragIndicators(insertion: nil)
+        NSCursor.arrow.set()
         return true
+    }
+
+    private func insertionIndex(at point: NSPoint) -> Int? {
+        guard window?.isVisible == true else { return nil }
+        let location = table.convert(point, from: nil)
+        guard table.visibleRect.contains(location) else { return nil }
+        for row in layout.order.indices {
+            let frame = table.rect(ofRow: row)
+            if table.isFlipped ? location.y < frame.midY : location.y > frame.midY { return row }
+        }
+        return layout.order.count
+    }
+
+    private func updateDragIndicators(insertion: Int?) {
+        let source = drag.flatMap { layout.order.firstIndex(of: $0.id) }
+        for row in layout.order.indices {
+            guard let view = table.view(atColumn: 0, row: row, makeIfNecessary: true) as? GLMCardSettingRowView else { continue }
+            view.isDragSource = dragSessionActive && row == source
+            if dragSessionActive, let insertion, insertion != source, insertion != (source ?? -1) + 1 {
+                view.dropBefore = insertion == layout.order.count ? (row == layout.order.count - 1 ? false : nil)
+                    : (row == insertion ? true : nil)
+            } else {
+                view.dropBefore = nil
+            }
+        }
     }
 }

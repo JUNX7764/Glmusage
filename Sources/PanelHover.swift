@@ -128,6 +128,16 @@ enum GLMPanelHoverPreference {
     }
 }
 
+/// 独立的悬停脱敏偏好：默认开启；与“悬停自动展开”分别保存、分别开关。
+enum GLMHoverPrivacyPreference {
+    static let defaultsKey = "panel.hoverOpen.hideAccount"
+
+    static func load(from defaults: UserDefaults = .standard) -> Bool {
+        guard defaults.object(forKey: defaultsKey) != nil else { return true }
+        return defaults.bool(forKey: defaultsKey)
+    }
+}
+
 // MARK: - 控制器
 
 /// NSTrackingArea 事件的 NSResponder 转发包装，图标与面板共用一份实现。

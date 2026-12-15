@@ -36,6 +36,8 @@ struct GLMPanelSnapshot: Equatable {
     var updateButtonVisible = false
     var recoveryAction: GLMConnectionRecovery.Action = .none
     var structure = Structure()
+    /// 生效背景、明暗与增强对比度；变化走逐卡/头底增量，不属于布局结构变化。
+    var material = GLMPanelMaterial.solid
 
     // MARK: 头部 / 底部（局部更新单元）
 
@@ -49,17 +51,24 @@ struct GLMPanelSnapshot: Equatable {
     // 自动 10s 轮询不置位。修复连接时也要显示失败信号。
     var quotaFailure: String?
     var quotaLastOKText = ""
-    var refreshInFlight = false
+    var refreshInFlight = false       // 逻辑在飞：立即禁用按钮
+    var refreshBusy = false           // 视觉忙碌：延迟 200ms，快速完成不闪转圈
+    var refreshReceipt: GLMRefreshReceipt?
+    var failureSummary: GLMRefreshFailureSummary?
 
     // MARK: 额度卡（用量进度）
 
     struct QuotaCard: Equatable {
         struct Window: Equatable {
+            var kind = GLMQuotaWindowKind.fiveHour
             var percentText = "--"
             var bandPercent = -1              // 颜色档判别值：Int((remaining*100).rounded())，与 GLMRemainingColor.color 同判据
             var barFill: Int?                 // 进度条填充 0…200（0.5% 量化）；nil = 无数据不画
             var pacePermille: Int?            // 剩余时间占整个窗口的千分比
             var resetText = "时间未知"
+            var resetOriginalText: String?
+            var resetPhase = GLMQuotaResetPhase.unknown
+            var comparison: GLMQuotaComparison? // 仅新鲜、无 warning 且官方 reset 有效的精确百分比窗口
             var remainingLine: String?        // nil = 「暂无数据」
             var errorLine: String?
             var warningLine: String?
@@ -67,11 +76,21 @@ struct GLMPanelSnapshot: Equatable {
             var lastOKLine: String?           // 连接恢复期的「上次更新」
 
             /// 只依据本窗口的官方重置时间。峰谷折扣已体现在剩余积分中。
-            static func pace(for entry: LimitEntry, now: Date, fresh: Bool) -> Int? {
-                let duration: TimeInterval = entry.isFiveHour ? 18_000 : 604_800
+            static func pace(for entry: LimitEntry, now: Date, fresh: Bool,
+                             kind: GLMQuotaWindowKind? = nil) -> Int? {
+                let duration = (kind ?? (entry.isFiveHour ? .fiveHour : .sevenDay)).duration
                 guard fresh, let seconds = entry.reset?.timeIntervalSince(now),
                       seconds > 0, seconds <= duration else { return nil }
                 return Int((seconds / duration * 1000).rounded())
+            }
+
+            var persistentPaceWarning: String? {
+                comparison?.persistentWarning(resetPhase: resetPhase)
+            }
+
+            var interactionDetail: String? {
+                guard persistentPaceWarning == nil else { return nil }
+                return comparison?.detailText
             }
 
             var barHint: String {
@@ -88,7 +107,7 @@ struct GLMPanelSnapshot: Equatable {
             }
         }
         var fiveHour = Window()
-        var week = Window()
+        var week = Window(kind: .sevenDay)
         var subscriptionLine: String?
         var subscriptionErrorLine: String?
         var subscriptionStaleLine: String?
@@ -146,6 +165,7 @@ struct GLMPanelSnapshot: Equatable {
     struct DailyCard: Equatable {
         var buckets: [GLMDayBucket]?
         var selectedIndex: Int?
+        var baselineDay: Date?
         var pendingNote = false
     }
 
@@ -217,6 +237,7 @@ struct GLMPanelSnapshot: Equatable {
 
     /// 指定卡的内容子快照是否变化（逐卡增量更新单位）
     func cardDiffers(from other: GLMPanelSnapshot, id: GLMPanelCardID) -> Bool {
+        if material != other.material { return true }
         switch id {
         case .quota: return quota != other.quota
         case .peak: return peak != other.peak

@@ -38,7 +38,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     let panelFooterSlot = NSView()
     let panelEffect = NSVisualEffectView()
     let panelBackground = GLMPanelBackground()
+    let panelMaterialVeil = GLMPanelMaterialVeil()
     var backgroundStyle = GLMPanelBackgroundStyle.parse(UserDefaults.standard.string(forKey: GLMPanelBackgroundStyle.defaultsKey))
+    var previewMaterialCapabilities: (liquidSupported: Bool, reduceTransparency: Bool, increasedContrast: Bool)?
     private var backgroundObserver: NSObjectProtocol?
     var updateConfirmation: (tag: String, notes: String)?
     private var globalClickMonitor: Any?
@@ -47,13 +49,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     // 且未 pin 时为真；点击图标、面板内点击、面板关闭任一者即复位
     var panelHoverController: PanelHoverController?
     var panelPresentedByHover = false
+    var hoverAccountMaskEnabled = true
+    var savedPanelReadingPosition: GLMPanelReadingPosition?
     var panelConfigured = false
     var previewWindow: NSWindow?
     weak var activeScroll: NSScrollView?
-    var tokenExpanded = true
+    var tokenExpanded: Bool { panelLayout.expandedSections.contains(.usage) }
     var expandedModelWindows: Set<Int> = []
     var mcpExpanded: Bool { panelLayout.expandedDetails.contains(.mcp) }
-    var dailyExpanded = true
+    var dailyExpanded: Bool { panelLayout.expandedSections.contains(.daily) }
     var updateMessage: String?
     private var updateMessageDismissal: DispatchWorkItem?
     private var updateProgressObserver: NSObjectProtocol?
@@ -66,12 +70,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     var cycle = 0
     let refreshGate = RefreshGate()
     let quotaGate = RefreshGate()
-    // 手动额度刷新在飞位（底栏「刷新中…」状态源）：手动触发可能先排队等待在飞自动轮询
-    // 完成（RefreshGate.queuedManual），在飞窗口跨多个闸门周期，无法从闸门 busy 位直接
-    // 派生（自动轮询同样持有闸门，会误伤「自动不置位」约束），故显式跟踪；
-    // manualRefreshReset 为 20s 兜底，网络悬挂时强制清位，按钮不永久卡死。
-    var manualRefreshInFlight = false
+    // 手动刷新会话：立即锁定按钮，200ms 后才显示忙碌；额度与慢项双通道完成后才结算。
+    // 20s 兜底仅解除状态，不伪造回执；token 隔离旧回调、旧延迟任务与超时会话。
+    var manualRefreshState = GLMManualRefreshState()
+    var manualRefreshInFlight: Bool { manualRefreshState.isActive }
     var manualRefreshReset: DispatchWorkItem?
+    var manualRefreshBusyWork: DispatchWorkItem?
+    var manualRefreshBaseline: GLMRefreshQuotaBaseline?
+    var manualRefreshReceipt: GLMRefreshReceipt?
+    var manualRefreshReceiptDismissal: DispatchWorkItem?
     // token 统计每 N 个刷新周期拉一次（主循环 10s × 30 = 5 分钟；额度窗口每轮都刷）
     private let tokenEveryCycles = 30
     // 数据过期阈值：额度 10 分钟、token 统计 30 分钟——超过该时长未成功刷新即在 UI 标 ⚠️
@@ -94,7 +101,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     private var historyContext: GLMQuotaHistoryContext?
     var historySnapshot: GLMQuotaCycleSnapshot?
     var historyBrowser = GLMQuotaHistoryBrowser()
-    var historyExpanded = true
+    var historyExpanded: Bool { panelLayout.expandedSections.contains(.history) }
     weak var historyCanvasForFocus: GLMQuotaHistoryCanvas?
     private func bindHistoryContext(_ context: GLMQuotaHistoryContext?) {
         guard historyContext != context else { return }
@@ -112,6 +119,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
 
     private func clearPlanDisplay() {
         planConnectionGeneration &+= 1
+        invalidateManualRefreshSession()
         planDisplayOwner = nil
         resetCardSession = nil
         usage = UsageData()
@@ -121,6 +129,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         fiveHourCardsLastOK = nil; weekCardsLastOK = nil
         subscriptionLastOK = nil; planLevelLastOK = nil
         dailySelectedIndex = nil
+        dailyBaselineDay = nil
     }
     func bindPlanCredential(_ credential: CredStore.TypedPlanCredential) {
         let context = credential.context
@@ -138,8 +147,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         bindHistoryContext(context)
     }
     var dailyLastOK: Date?
-    // 每日图选中日（面板每 10s 重建后沿用；nil = 用默认最新有记录日，通常为今日）
+    // 每日图选中日与固定基准日（仅本次面板会话；重建按自然日恢复，不写历史/偏好）
     var dailySelectedIndex: Int?
+    var dailyBaselineDay: Date?
     // 本机模型速度/缓存命中（两卡共享同一份只读统计；跟随慢项刷新节奏，无新定时器/网络请求）。
     // 三个周期窗一次读齐，周期切换不重读；读取失败保留旧快照并置异常态，绝不静默造 0。
     var localModelStats: [GLMLocalModelStats.Period: GLMLocalModelStats.Snapshot] = [:]
@@ -152,6 +162,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     // 面板九张内容卡的显隐与纵向顺序；preview 进程强制默认基线且不落盘生产偏好
     var panelLayout = GLMPanelLayout.load()
     var showingCardSettings = false
+    weak var cardSettingsEditor: GLMCardSettingsView?
 
     // —— 面板增量渲染（2026-11-21 性能加固）——
     // lastPanelSnapshot：当前树内容的快照基准，buildPanel 结束时刷新；
@@ -214,6 +225,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.mainMenu = Self.makeMainMenu()
+        // 预览固定默认开启且不读写生产偏好；生产单独恢复脱敏开关。
+        hoverAccountMaskEnabled = preview ? true : GLMHoverPrivacyPreference.load()
         // 恢复上次「结果未知」遗留的幂等 key：跨重启防重复扣卡
         if !preview {
             pendingResetKeys = GLMPendingResetStore.load(dir: Self.supportDir)
@@ -262,7 +275,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         if preview {
             if CommandLine.arguments.contains("--preview-dark") { NSApp.appearance = NSAppearance(named: .darkAqua) }
             // 几何测试需保留展开模型所需的高度余量；每日图交互由独立测试覆盖。
-            if CommandLine.arguments.contains("--preview-popover-test") { dailyExpanded = false; historyExpanded = false }
             if CommandLine.arguments.contains("--preview-quota-history-test") { try? FileManager.default.removeItem(atPath: "/tmp/glm_quota_history_test_result.txt") }
             if CommandLine.arguments.contains("--preview-appearance-test") { try? FileManager.default.removeItem(atPath: "/tmp/glm_appearance_test_result.txt") }
             installPreviewData()
@@ -272,6 +284,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             // 9 卡基线会顶到屏幕高度上限，让窗口高度差恒为 0。该模式隐藏两张新卡保持原有几何
             // 前提，两卡的渲染与显隐/排序由 --preview-card-settings-test 在默认 9 卡基线覆盖。
             if CommandLine.arguments.contains("--preview-popover-test") {
+                panelLayout.toggleSection(.daily)
+                panelLayout.toggleSection(.history)
                 panelLayout.setVisible(false, for: .speed)
                 panelLayout.setVisible(false, for: .cache)
             }
@@ -303,6 +317,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
                     if CommandLine.arguments.contains("--preview-daily-test") {
                         DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { self.testDailyInteraction() }
                     }
+                    if CommandLine.arguments.contains("--preview-quota-test") {
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { self.testQuotaInteraction() }
+                    }
                     if CommandLine.arguments.contains("--preview-quota-history-test") {
                         DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { self.testHistoryInteraction() }
                     }
@@ -311,6 +328,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
                     }
                     if CommandLine.arguments.contains("--preview-perf-test") {
                         DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { self.testPreviewPanelPerf() }
+                    }
+                    if CommandLine.arguments.contains("--preview-material-test") {
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { self.testPanelMaterial() }
+                    }
+                    if CommandLine.arguments.contains("--preview-refresh-test") {
+                        // Timer 调度让测试内的嵌套 RunLoop 能服务 asyncAfter 忙碌/回执任务。
+                        let refreshTimer = Timer(timeInterval: 0.8, repeats: false) { [weak self] _ in
+                            self?.testRefreshPresentation()
+                        }
+                        RunLoop.main.add(refreshTimer, forMode: .default)
                     }
                     if CommandLine.arguments.contains("--preview-hover-test") {
                         // 必须用 Timer 而非 dispatch 调度：本块处于 didFinishLaunching 的主队列
@@ -493,7 +520,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     /// 变化都会触发；处理路径与轮询完全一致（reconcileBarAppearance）。
     private func attachAppAppearanceObserver() {
         appAppearanceObs = NSApp.observe(\.effectiveAppearance, options: []) { [weak self] _, _ in
-            DispatchQueue.main.async { self?.reconcileBarAppearance() }
+            DispatchQueue.main.async {
+                self?.reconcileBarAppearance()
+                self?.applyBackgroundStyle()
+            }
         }
     }
 
@@ -647,7 +677,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     // 2026-11-08 review 确认死代码后整段切除。面板打开时的刷新与更新检查在 togglePanel 内完成。
 
     /// 面板显示状态的统一判定：Popover 弹出中，或 preview 预览窗口模式（无 Popover，常显）。
-    private var panelDisplayed: Bool { popover.isShown || (preview && !previewPopover) }
+    var panelDisplayed: Bool { popover.isShown || (preview && !previewPopover) }
 
     /// 数据合并后的统一重建入口。
     /// force=true：结构性变化（显隐/排序/恢复默认/展开收起/设置页进出/确认横幅/进度行/用卡在途），
@@ -683,8 +713,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         if popover.isShown {
             // hover 打开且未固定：首次点击转常开（pin，Status Trio 语义，防误关），不关闭
             if panelPresentedByHover {
-                panelPresentedByHover = false
-                panelHoverController?.cancelPending()
+                pinHoverPanel()
                 return
             }
             popover.performClose(nil)
@@ -693,12 +722,46 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         openPanel(byHover: false)
     }
 
+    /// pin 只改变展示来源，不改凭据、连接代次、历史归属或用卡状态。
+    /// 等当前鼠标事件结束后再替换头部，避免正在处理的按钮视图被同步拆建。
+    func pinHoverPanel() {
+        guard panelPresentedByHover else { return }
+        panelPresentedByHover = false
+        panelHoverController?.cancelPending()
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.popover.isShown, !self.panelPresentedByHover else { return }
+            self.rebuildPanel()
+        }
+    }
+
+    func capturePanelReadingPosition() -> GLMPanelReadingPosition {
+        let cards = Dictionary(uniqueKeysWithValues: GLMPanelCardID.allCases.compactMap { id in
+            panelCardView(id).map { (id.rawValue, $0 as NSView) }
+        })
+        return GLMPanelReadingPosition(stack: panelRoot, cards: cards, clip: panelScroll.contentView)
+    }
+
+    /// 打开后按首个可见卡片恢复；hover 始终回顶部。卡片消失时 target 自动回退到旧 Y。
+    func restorePanelReadingPosition(_ position: GLMPanelReadingPosition?) {
+        let scroll = panelScroll
+        scroll.layoutSubtreeIfNeeded()
+        let cards = Dictionary(uniqueKeysWithValues: GLMPanelCardID.allCases.compactMap { id in
+            panelCardView(id).map { (id.rawValue, $0 as NSView) }
+        })
+        let requested = position?.target(in: panelRoot, cards: cards) ?? 0
+        let maxY = max(0, panelRoot.frame.height - scroll.contentView.bounds.height)
+        let y = min(maxY, max(0, requested))
+        scroll.contentView.scroll(to: NSPoint(x: 0, y: y))
+        scroll.reflectScrolledClipView(scroll.contentView)
+    }
+
     /// 打开面板。hover 打开与点击打开共用全路径（打开即最新、门控去重的刷新与更新检查），
     /// 仅来源标记与 panelPresentedByHover 语义不同；`refreshData=false` 用于模态弹窗返回后
     /// 原位恢复面板展示反馈，避免触发额外网络刷新。
     private func openPanel(byHover: Bool, refreshData: Bool = true) {
         panelPresentedByHover = byHover
         dailySelectedIndex = nil
+        dailyBaselineDay = nil
         if !preview && refreshData { refresh(tokens: false); checkForUpdate() }
         // 打开即最新：dailySelectedIndex 重置与关闭期间的数据变化都在此刻落树。
         // 快照一致（含未选中日的干净状态）时沿用现树，秒开；脏（关闭期有变化）则先重建再显示。
@@ -718,6 +781,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
                 panelController.view.window?.makeFirstResponder(nil)
                 installClickMonitors()
                 panelHoverController?.installPanelTrackingIfNeeded()
+                // 窗口已出现且关闭期重建不再恢复旧 Y；同步落定本次打开唯一的滚动决策。
+                // 不依赖 main queue 的下次调度，避免快速重开时锚点尚未恢复就被读取。
+                restorePanelReadingPosition(byHover ? nil : savedPanelReadingPosition)
             }
         }
         tracePopover(byHover ? "hover-open" : "open")
@@ -739,8 +805,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         case .none:
             break
         case .pin:
-            panelPresentedByHover = false
-            panelHoverController?.cancelPending()
+            pinHoverPanel()
         case .reopen:
             panelHoverController?.cancelPending()
             if trigger == .modalReturn {
@@ -763,6 +828,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         return frame.width > 0 && frame.height > 0 ? frame : nil
     }
 
+    /// Esc 优先取消每日图的激活比较；没有比较时才由 Popover 执行既有关闭语义。
+    func cancelDailyComparisonForEscape() -> Bool {
+        guard dailyBaselineDay != nil else { return false }
+        if let canvas = findPanelView(panelController.view, identifier: "GLMRole.daily.canvas") as? GLMDailyChartCanvas,
+           canvas.cancelComparison() { return true }
+        // 每日卡折叠或正在替换时没有 canvas，仍需清掉会话内基准，避免下一次 Esc 被吞。
+        dailyBaselineDay = nil
+        lastPanelSnapshot?.daily.baselineDay = nil
+        return true
+    }
+
     func installClickMonitors() {
         removeClickMonitors()
         globalClickMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] _ in
@@ -777,7 +853,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         localClickMonitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown, .keyDown]) { [weak self] event in
             guard let self = self, self.popover.isShown else { return event }
             if event.type == .keyDown {
-                if event.keyCode == 53 { self.popover.performClose(nil); return nil }
+                if event.keyCode == 53 {
+                    if self.showingCardSettings, self.cardSettingsEditor?.cancelDrag() == true { return nil }
+                    if self.cancelDailyComparisonForEscape() { return nil }
+                    self.popover.performClose(nil); return nil
+                }
                 return event
             }
             // 合成事件（离线回归）可能没有 event.window，按 windowNumber 解析；
@@ -785,7 +865,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             let eventWindow = event.window ?? NSApp.window(withWindowNumber: event.windowNumber)
             if eventWindow === self.panelController.view.window || eventWindow === self.statusItem.button?.window {
                 // 面板内点击即固定为常开（hover 呈现语义）；图标点击由 togglePanel 分派
-                if eventWindow === self.panelController.view.window { self.panelPresentedByHover = false }
+                if eventWindow === self.panelController.view.window { self.pinHoverPanel() }
                 return event
             }
             self.popover.performClose(nil)
@@ -796,6 +876,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     private func removeClickMonitors() {
         if let monitor = globalClickMonitor { NSEvent.removeMonitor(monitor); globalClickMonitor = nil }
         if let monitor = localClickMonitor { NSEvent.removeMonitor(monitor); localClickMonitor = nil }
+    }
+
+    func popoverWillClose(_ notification: Notification) {
+        // 只记录卡片 ID 和滚动几何；hover 的临时打开不会丢失此前主动阅读位置。
+        if !panelPresentedByHover { savedPanelReadingPosition = capturePanelReadingPosition() }
     }
 
     func popoverDidClose(_ notification: Notification) {
@@ -810,7 +895,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         }
     }
 
-    @objc func toggleToken() { tokenExpanded.toggle(); rebuildPanel(force: true) }
+    private func toggleSection(_ id: GLMPanelCardID) {
+        panelLayout.toggleSection(id)
+        persistPanelLayout()
+        rebuildPanel(force: true)
+    }
+    @objc func toggleToken() { toggleSection(.usage) }
 
     @objc func toggleModels(_ sender: NSButton) {
         let index = sender.tag
@@ -820,8 +910,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         rebuildPanel(force: true)
     }
     @objc func toggleMCP() { toggleDetail(.mcp) }
-    @objc func toggleDaily() { dailyExpanded.toggle(); rebuildPanel(force: true) }
-    @objc func toggleHistory() { historyExpanded.toggle(); rebuildPanel(force: true) }
+    @objc func toggleDaily() { toggleSection(.daily) }
+    @objc func toggleHistory() { toggleSection(.history) }
     // 版本点击等临时状态行；dismissAfter 到点后自动清除（与 CodexUsage 一致）
     func setUpdateMessage(_ message: String?, dismissAfter: TimeInterval? = nil) {
         updateMessageDismissal?.cancel()
@@ -1067,12 +1157,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     @objc func onRefresh() {
         if preview {
             if previewPopover {
-                // 离线预览「刷新中…」按钮态：仅内存置位 0.3s（不触网、不写生产 UserDefaults）
-                setManualRefreshInFlight(true)
+                // 离线预览走同一状态机：立即禁点，0.3s 完成双通道（不触网、不写生产 UserDefaults）。
+                guard let token = beginManualRefresh() else { return }
                 setUpdateMessage("正在刷新预览…")
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak self] in
                     guard let self = self else { return }
-                    self.setManualRefreshInFlight(false)
+                    self.completeManualChannel(.quota, token: token)
+                    self.completeManualChannel(.slow, token: token)
                     self.setUpdateMessage("预览数据已刷新")
                 }
             } else { setUpdateMessage("预览数据已刷新") }
@@ -1090,10 +1181,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         if #available(macOS 26.0, *) { return true }; return false
     }
     func applyBackgroundStyle() {
-        let style = backgroundStyle.effective(liquidSupported: Self.supportsLiquidGlass,
-            reduceTransparency: NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency)
-        panelBackground.isHidden = style != .solid
-        panelEffect.isHidden = style != .classicMaterial
+        let material = currentPanelMaterial()
+        panelBackground.isHidden = material.style == .classicMaterial
+        panelEffect.isHidden = material.style != .classicMaterial
+        let changed = panelMaterialVeil.apply(material)
+        // 普通卡片与设置页走 L2，保留编辑器实例、撤销状态、滚动和焦点；更新确认原位重装配。
+        if changed, panelConfigured {
+            rebuildPanel(force: updateConfirmation != nil)
+        }
     }
     func makePanelSettingsMenu() -> NSMenu {
         let menu = NSMenu()
@@ -1135,6 +1230,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         hover.target = self
         hover.state = panelHoverEnabled ? .on : .off
         menu.addItem(hover)
+
+        let privacy = NSMenuItem(title: "悬停时隐藏账号信息", action: #selector(toggleHoverPrivacy), keyEquivalent: "")
+        privacy.target = self
+        privacy.state = hoverAccountMaskEnabled ? .on : .off
+        privacy.toolTip = "仅悬停临时打开时匿名显示；点击固定后恢复真实账号信息"
+        menu.addItem(privacy)
 
         let loginItem = NSMenuItem(title: "开机自启", action: #selector(onToggleLoginFromMenu(_:)), keyEquivalent: "")
         loginItem.target = self
@@ -1190,6 +1291,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         let next = !(panelHoverController?.isEnabled ?? panelHoverEnabled)
         if !preview { UserDefaults.standard.set(next, forKey: GLMPanelHoverPreference.defaultsKey) }
         panelHoverController?.setEnabled(next)
+    }
+    @objc func toggleHoverPrivacy() {
+        hoverAccountMaskEnabled.toggle()
+        if !preview { UserDefaults.standard.set(hoverAccountMaskEnabled, forKey: GLMHoverPrivacyPreference.defaultsKey) }
+        rebuildPanel()
     }
     func makeUpdateConfirmation(tag: String, notes: String, width: CGFloat) -> NSView {
         let content = GLMPanelStack(); content.orientation = .vertical; content.alignment = .leading; content.spacing = 7

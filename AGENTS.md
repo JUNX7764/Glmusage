@@ -12,7 +12,7 @@ GlmUsage 是 macOS 13+、Apple Silicon 的 GLM Coding Plan 原生 AppKit 菜单�
 | `Sources/GLMReset*.swift`、`GLMPendingResetStore.swift` | 用卡确认、账号校验和防重记录 |
 | `Sources/GLMPanel*.swift`、`GLMDailyChart.swift` | 面板快照、组装、组件和每日图 |
 | `Sources/GLMOfflineRegression.swift`、`GLMPreview*.swift` | 离线自检、假数据与原生交互回归 |
-| `PanelCustomization.swift` | 面板卡片布局模型与卡片设置视图（显隐、排序、恢复默认） |
+| `PanelCustomization.swift` | 面板布局与折叠状态、卡片设置（显隐、可取消排序、恢复默认与撤销） |
 | `Sources/GLMQuotaCycle*.swift` | 周额度历史：观测、连接分区、版本化存储、协调器与原生视图 |
 | `build.sh`、`scripts/update.sh`、`scripts/release.sh` | 本地打包、就地更新、发布 |
 | `tests/` | PATH mock 脚本回归与独立 Swift 历史夹具 |

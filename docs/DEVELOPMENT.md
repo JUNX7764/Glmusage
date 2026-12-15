@@ -1,7 +1,7 @@
 # GlmUsage 开发与维护
 
 > **当前工程事实源**。构建、测试、发布、接口或权限行为变化时，应在同一个提交中更新本文。
-> 最后核对：2026-12-12。
+> 最后核对：2026-12-15。
 
 ## 文档入口与效力
 
@@ -32,7 +32,7 @@
 - **连接入口**：底部不再显示「套餐设置」，顶部「GLM 用量」是无边框、可键盘访问的连接设置入口，悬停提供提示。已知凭据缺失/格式不支持、HTTP 401/403 或钥匙串未授权时显示「修复连接」；锁定优先解锁对应来源，其他凭据问题进入备用设置，HTTP 5xx/超时继续自动重试而不引导填 Key。启动不再在1.5秒后主动调用交互式解锁；启动与定时刷新仅non-interactive读取，系统授权仅由用户显式点击触发，既有已保存来源不自动删除或切换。
 - **连接切换**：断开手动连接时，钥匙串删除成功或条目已不存在才回退到自动读取。切换连接时清除原连接的用量、额度、卡片和成功时间。暂时读不到凭据时保留既有用量，恢复后再核对归属。同一已确认 OAuth 账号续期可以沿用缓存。周额度刷新失败时，即使已显示「修复连接」，底栏仍显示失败。
 - **钥匙串兼容**  后台设置 LAContext 禁止交互。旧文件钥匙串继续使用独立的进程级开关适配器，串行执行。获取或禁用开关失败时停止查询，恢复失败后在下次操作前先恢复。离线测试只注入模拟开关。
-- **卡片布局**  MCP 工具、模型速度、缓存命中首次默认收起。旧版已保存布局缺少 expandedDetails 时沿用展开状态，隐藏和排序保持不变。恢复默认时清空这三张卡的展开偏好。
+- **卡片布局**  MCP 工具、模型速度、缓存命中首次默认收起；用量情况、每日用量、额度周期回顾首次默认展开，六类折叠状态均随布局持久化。旧版已保存布局缺少 expandedDetails 时沿用三张明细卡的展开状态，缺少 expandedSections 时沿用三张内容卡的展开状态，隐藏和排序保持不变。恢复默认时清空三张明细卡的展开偏好并展开三张内容卡；设置页内可撤销一次恢复默认，Esc 可取消尚未落下的拖动排序。
 - **额度与用量**：通过智谱监控接口查询 5 小时、7 天额度、模型 Token / 调用数和 MCP 工具次数。
 - **额度周期回顾**：只采集独立额度刷新通道中无警告、带有效 reset 的新鲜周额度；周期、证据、连接分区和存储边界见 `docs/project/17-quota-cycle-history.md`。
 - **Start Plan 用量**：只读 `~/.zcode/cli/db/db.sqlite` 的 `model_usage`，按请求时间将国内 Start Plan 的 Token 与调用数补入今天、近 7 天、近 30 天、模型明细和每日趋势。同名模型忽略大小写合并，保留官方显示名。使用 `provider_total_tokens`，缺失时回退 `computed_total_tokens`，缓存输入已计入总数；仅纳入已结束且 Token 大于零的请求，实际重试的额外消耗保留。使用系统 SQLite3，无第三方依赖。
@@ -43,7 +43,8 @@
 - **开机自启**：偏好记录 = `~/Library/LaunchAgents/com.local.glm-usage.plist` 的存在与否，入口为面板页头 ⚙ 设置菜单（item 状态反映 plist 实况，点击即翻转）。**默认开启**（2026-11-22）：仅当用户从未显式选择（UserDefaults `login.explicitChoiceRecorded` 缺失）且无 plist 时，启动静默写入偏好——不 bootstrap（当前实例已在运行，bootstrap 会拉起第二实例叠位），下次登录由 launchd 接管、更新时由 update.sh 接管；任何显式 toggle 落盘都会记录选择标记，此后启动不再自动写，显式关闭过的用户永不被静默重新开启。切换时 App 只读探测（`launchctl print` + plist 存在性，决策矩阵见 `Sources/GLMLaunchAgent.swift`）；需要立即生效的两种结果弹三键确认（立即重启并生效 / 仅保存偏好 / ESC 取消），受控重启固定为「写/删 plist → 派生 detach helper → App 正常 exit(0) → helper 等进程消失并以 `pgrep -x` 按真实可执行进程名防双实例守卫后 bootstrap（ON）或 bootout+`open -n`（OFF）」，App 内绝不直接 bootstrap/bootout 自己；helper 失败写固定回执文件，下次启动提示一次后清除。已加载任务指向其他副本（身份不匹配）时只落盘偏好并报错，绝不碰别人的 job。
 - **自启保存失败**：偏好写入或移除失败时显示提示，不记为已保存，不派生重启助手。
 - **更新脚本接管规则**：`scripts/update.sh` 的 bootout 判定保持「已加载且身份匹配」；替换后的启动判定为 plist 偏好存在或原 job 已加载 → bootstrap（回滚同规则），两者皆无 → `open -n`。曾加载但偏好缺失的遗留状态按 App 同款定义恢复 plist 保守保留托管语义；plist 指向其他副本一律中止。
-- **刷新**：额度每 10 秒，慢项每 5 分钟；系统休眠唤醒后延迟 2.5 秒自动补刷一次全量数据（走既有 `RefreshGate` 去重）；失败保留旧值与原成功时间，并显示错误或过期状态。
+- **刷新**：额度每 10 秒，慢项每 5 分钟；系统休眠唤醒后延迟 2.5 秒自动补刷一次全量数据（走既有 `RefreshGate` 去重）；失败保留旧值与原成功时间，并显示错误或过期状态。手动刷新立即禁点，超过 200 ms 才显示忙碌；额度与慢项（含本机统计）双通道完成后才结算，20 秒兜底只解除状态，不伪报成功。回执仅比较同连接、未过期且无错误或警告、带有效重置时间的官方 5H／7D 剩余比例；单窗变化显示旧值→新值，无变化与多窗变化分别提示「额度无变化」「额度已更新」，2 秒后消失。多项失败集中到底栏，完整原因经敏感认证信息拦截后放入 tooltip 与辅助功能文本，卡片继续显示旧值和原成功时间。
+- **阅读与悬停隐私**：主动点击关闭时只保存首个可见卡片 ID、卡内距离与滚动 Y；重开优先恢复同卡同距离，卡片消失时回退旧 Y 并钳制。悬停临时打开始终回顶部，不覆盖主动阅读位置；默认仅显示「当前账号」，点击固定后异步恢复真实账号。「悬停自动展开」与「悬停时隐藏账号信息」是独立偏好，后者默认开启，预览不读写生产偏好。
 
 凭据保存在本机，但查询智谱／ZCode 时会作为必要认证信息发送给对应服务；不会上传到开发者自有服务器。更新检查会连接 GitHub。应用只读取 ZCode 凭据，不修改凭据文件。
 
@@ -76,8 +77,12 @@ bash -n build.sh scripts/update.sh scripts/release.sh
 # 原生 Popover 假数据交互回归（与其他GUI进程错开至少5秒）
 ./GlmUsage.app/Contents/MacOS/GlmUsage --preview-popover-test
 
-# 每日用量交互回归（悬停/键盘/Tab 可达/零日缺失读取；与上一条错开 ≥5s 逐个跑）
+# 每日用量交互回归（悬停/点击/空格基准日/绝对 Token 差/Esc 优先级/Tab/VoiceOver/零日缺失；
+# 与上一条错开 ≥5s 逐个跑）
 ./GlmUsage.app/Contents/MacOS/GlmUsage --preview-daily-test --preview-daily-gaps
+
+# 额度圆点、参考线碰撞、悬停/真实 Tab 聚焦详情、VoiceOver 与低余量常驻警告
+./GlmUsage.app/Contents/MacOS/GlmUsage --preview-quota-test --preview-quota-pace
 
 # 周额度回顾：隔离假数据预览与事件回归（两次 GUI 运行至少间隔 5 秒）
 ./GlmUsage.app/Contents/MacOS/GlmUsage --preview --preview-quota-history
@@ -90,19 +95,25 @@ bash -n build.sh scripts/update.sh scripts/release.sh
 ./GlmUsage.app/Contents/MacOS/GlmUsage --preview-daily-basezero --preview-screenshot /tmp/glm_daily_basezero.png
 ./GlmUsage.app/Contents/MacOS/GlmUsage --preview-daily-insufficient --preview-screenshot /tmp/glm_daily_insufficient.png
 
-# 卡片显隐/排序/统一菜单/空态/滚动与动态键盘链（其他 GUI 测试错开 ≥5s）
+# 卡片显隐/可取消排序/恢复默认撤销/统一菜单/空态/滚动与动态键盘链（其他 GUI 测试错开 ≥5s）
 ./GlmUsage.app/Contents/MacOS/GlmUsage --preview-card-settings-test
 
 # 面板增量渲染回归：无变化刷新不重建、数值变化仅替换目标卡、关闭期标脏打开即最新、
-# 焦点在被替换卡内恢复、结构变化立即重排（其他 GUI 测试错开 ≥5s）
+# 阅读锚点重开/卡片移动/隐藏回退、焦点恢复、结构变化立即重排（其他 GUI 测试错开 ≥5s）
 ./GlmUsage.app/Contents/MacOS/GlmUsage --preview-perf-test
 
-# 用量进度示例（5 小时比参考多 22 个百分点，7 天少 18 个百分点）
+# 三种有效材质 × 明暗真实 AppKit 位图、系统回退、逐卡 L2、高度/滚动/焦点稳定
+./GlmUsage.app/Contents/MacOS/GlmUsage --preview-material-test
+
+# 手动刷新：立即禁点、200ms 延迟 spinner、双通道结算、额度回执、失败汇总与脱敏、旧 token、超时
+./GlmUsage.app/Contents/MacOS/GlmUsage --preview-refresh-test
+
+# 用量进度示例（5 小时节余 22 个百分点，7 天超前消耗 18 个百分点）
 # 可加 --preview-dark 或 --preview-narrow，--preview-quota-only 只截取用量卡。
 # --preview-quota-alignment 可验证 100% 和时间未知。
 ./GlmUsage.app/Contents/MacOS/GlmUsage --preview-quota-pace --preview-screenshot .tmp/glm-quota-pace.png
 
-# 悬停显示状态面板：驻留打开/桥区保持/延迟收起/点击 pin/菜单开关时序回归。
+# 悬停显示状态面板：驻留打开/桥区保持/延迟收起/点击 pin/顶部复位/账号脱敏与恢复/独立菜单开关。
 # 合成事件驱动（测试内断开真实 tracking，不受真实光标扰动）；与其他 GUI 测试错开 ≥5s
 ./GlmUsage.app/Contents/MacOS/GlmUsage --preview-hover-test
 
@@ -122,7 +133,7 @@ bash -n build.sh scripts/update.sh scripts/release.sh
 
 无 ZCode 凭证库时，可在真实网络验收中通过 `GLM_API_KEY` 提供 key；不得把真实 key 写入命令记录、文档或提交。运行状态诊断写入 `~/Library/Application Support/GlmUsage/status.json`；写盘为原子写，主线程只提交快照，内容未变（剔除逐周期时间戳字段后比对）时跳过，距上次成功写盘 ≥60s 强制心跳刷新 `updatedAt`/文件 mtime——部署验收以 `updatedAt`/mtime 判活仍成立（最长 60s 刷新一次）。
 
-每日图所选 Token 值在交互切换时以 320ms ease-out 过渡，日期与辅助功能目标值即时更新；首次显示、缺失及恢复、减少动态效果或移出窗口时即时到位。环比胶囊在窄版长值下可增高为双行，保留完整文字。
+每日图所选 Token 值在交互切换时以 320ms ease-out 过渡，日期与辅助功能目标值即时更新；首次显示、缺失及恢复、减少动态效果或移出窗口时即时到位。日环比与 7 日环比使用正文色等宽数字，在窄版长值下可增高为双行，保留完整文字。点击或空格可固定、替换或取消基准日，方向键与悬停展示带符号的绝对 Token 差；今日和缺失日不可比较，真实零日可以比较，第一次 Esc 优先取消比较。
 
 ## 文件说明
 
@@ -133,16 +144,21 @@ bash -n build.sh scripts/update.sh scripts/release.sh
 | `Sources/GLMCredentials.swift`、`GLMKeychainLegacy.swift`、`GLMFetcher.swift` | 凭据、登录钥匙串兼容层与网络请求 |
 | `Sources/GLMReset*.swift`、`GLMPendingResetStore.swift` | 用卡确认、账号校验和防重记录 |
 | `Sources/GLMPanel*.swift`、`GLMDailyChart.swift` | 面板快照、组装、组件和每日图 |
+| `Sources/GLMQuotaGeometry.swift`、`GLMQuotaPresentation.swift` | 额度分段圆点与碰撞几何、可用时长、消耗进度比较和重置阶段文案 |
+| `Sources/GLMDailyComparison.swift` | 每日基准日选择、有效性校验、取消与绝对 Token 差纯逻辑 |
+| `Sources/GLMPanelPresentation.swift` | 首个可见卡片阅读锚点、移动恢复与隐藏回退几何 |
+| `Sources/GLMRefreshFeedback.swift` | 手动刷新双通道状态机、额度回执与失败汇总脱敏 |
 | `Sources/GLMOfflineRegression.swift`、`GLMPreview*.swift` | 离线自检、假数据与原生交互回归 |
 | `Sources/GLMUsageModels.swift`、`GLMStartPlan*.swift` | 统计模型、SQLite 只读查询、共享预加载和失败测试 |
 | `Sources/GLMPeak.swift`、`GLMUpdates.swift`、`GLMOnceMode.swift` | 峰谷、更新与单次联网模式 |
-| `PanelCustomization.swift` | 面板卡片布局模型（`GLMPanelLayout`）与卡片设置视图（`GLMCardSettingsView`） |
+| `PanelCustomization.swift` | 面板布局与折叠状态（`GLMPanelLayout`）、可取消排序和恢复默认撤销（`GLMCardSettingsView`） |
+| `Sources/GLMPanelMaterial.swift` | 纯色／经典毛玻璃／液态玻璃的材质解析、卡片底层与文字对比 |
 | `Sources/GLMQuotaCycle*.swift` | 周额度历史的模型、上下文、存储、协调器与原生视图 |
 | `Sources/GLMPreviewMode.swift` | 离线预览与弹出面板测试的启动参数识别 |
 | `Sources/GLMLaunchAgent.swift` | 开机自启开关的决策矩阵、只读探测、偏好保存、受控重启 helper 与失败回执 |
 | `Sources/GLMLinkedBigModel.swift` | ZCode 4.0 `oauth:linked_bigmodel` JSON 负载的纯函数解析 |
-| `Sources/GLMPanelVisuals.swift`、`Sources/GLMAnimatedTokenValue.swift`、`Sources/GLMDeltaChip.swift` | 绘图几何、每日 Token 数值过渡和比较值胶囊 |
-| `tests/ui_refinements_test.py` | 独立 Swift 视觉几何、数值过渡、胶囊和图标离线夹具 |
+| `Sources/GLMPanelVisuals.swift`、`Sources/GLMAnimatedTokenValue.swift`、`Sources/GLMDeltaChip.swift` | 绘图几何、每日 Token 数值过渡和正文色比较值布局 |
+| `tests/ui_refinements_test.py` | 独立 Swift 视觉几何、阅读锚点、刷新状态/回执、数值过渡与布局离线夹具 |
 | `tests/quota_cycle_history_test.py` | 假数据与临时目录中的周额度历史测试 |
 | `build.sh` | 多文件编译、打包和签名验证 |
 | `Info.plist` | Bundle 身份、最低系统版本和菜单栏常驻配置 |
@@ -173,6 +189,6 @@ bash -n build.sh scripts/update.sh scripts/release.sh
 - macOS 13 部署目标不等同于已在 macOS 13、14、15 或干净用户环境完成实机验收。
 - 真实更新验收必须记录旧版版本、目标版本、安装路径、是否从面板点击，以及重启和回滚结果。
 
-面板背景从页头「⚙ → 背景样式」进入，默认纯色；液态玻璃需 macOS 26+，旧系统回退经典毛玻璃，系统开启降低透明度时显示纯色。九张内容卡（含额度周期回顾、模型速度与缓存命中）的独立显隐与顺序从「⚙ → 卡片显示与排序…」进入，布局保存在本机，可恢复默认。`--preview --preview-background=solid|classicMaterial|liquidGlass` 可使用假数据预览；`--preview --preview-update-notes` 预览更新确认，不执行真实更新。版本说明来自所选可安装 Release，确认前不下载。
+面板背景从页头「⚙ → 背景样式」进入，默认纯色；液态玻璃需 macOS 26+，旧系统回退经典毛玻璃，系统开启降低透明度时显示纯色。九张内容卡（含额度周期回顾、模型速度与缓存命中）的独立显隐、顺序与折叠状态从「⚙ → 卡片显示与排序…」及卡片标题控制，布局保存在本机，可恢复默认并在本次设置页撤销。`--preview --preview-background=solid|classicMaterial|liquidGlass` 可使用假数据预览；`--preview --preview-update-notes` 预览更新确认，不执行真实更新。版本说明来自所选可安装 Release，确认前不下载。
 
 手动套餐连接时，如 ZCode 登录资料可在后台读取且含有效邮箱，标题显示该邮箱，悬停及辅助功能提示其来源。此邮箱可能与套餐 API Key 属于不同账号。读取失败时隐藏，不保留该来源的旧邮箱；不新增网络请求。

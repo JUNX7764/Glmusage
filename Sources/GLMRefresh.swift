@@ -20,18 +20,21 @@ extension AppDelegate {
     }
 
     // 本机统计独立于套餐连接。三个周期共享一次只读查询，失败保留旧快照。
-    private func refreshLocalModelStats() {
+    // completion 统一在主线程执行，由慢项 group 等待，避免本机库未返回就结算手动刷新。
+    private func refreshLocalModelStats(completion: @escaping () -> Void) {
         DispatchQueue.global().async { [weak self] in
             let results = try? GLMLocalModelStats.loadAll(now: Date())
             DispatchQueue.main.async { [weak self] in
-                guard let self else { return }
-                if let results {
-                    self.localModelStats = results
-                    self.localModelStatsError = nil
-                } else {
-                    self.localModelStatsError = "本机数据读取失败"
+                if let self {
+                    if let results {
+                        self.localModelStats = results
+                        self.localModelStatsError = nil
+                    } else {
+                        self.localModelStatsError = "本机数据读取失败"
+                    }
+                    self.rebuildPanel()
                 }
-                self.rebuildPanel()
+                completion()
             }
         }
     }
@@ -47,35 +50,106 @@ extension AppDelegate {
     }
 
     func refresh(tokens: Bool, manual: Bool = false) {
+        // 手动重入不再向 gate 重复排队；自动在飞时的第一次手动请求仍由 gate 合并为一次后续全量刷新。
+        if manual, beginManualRefresh() == nil { return }
         GLMRefreshDispatch.start(slowDue: tokens || manual, quota: { refreshQuota(manual: manual) }, slow: {
             guard refreshGate.begin(manual: manual) else { return }
             performSlowRefresh()
         })
     }
 
-    private func refreshQuota(manual: Bool) {
-        let ready = quotaGate.begin(manual: manual)
-        // 手动请求即使排队也要立即显示刷新反馈。
-        if manual { setManualRefreshInFlight(true) }
-        if ready { performQuotaRefresh() }
+    @discardableResult
+    func beginManualRefresh() -> UInt64? {
+        guard !manualRefreshState.isActive else { return nil }
+        invalidateManualRefreshReceipt()
+        let token = manualRefreshState.begin()
+        manualRefreshBaseline = captureManualRefreshBaseline()
+        updateUI()   // 立即禁点；showsBusy 仍为 false
+
+        let busy = DispatchWorkItem { [weak self] in
+            guard let self, self.manualRefreshState.revealBusy(token: token) else { return }
+            self.updateUI()
+        }
+        manualRefreshBusyWork = busy
+        DispatchQueue.main.asyncAfter(deadline: .now() + GLMManualRefreshState.busyDelay, execute: busy)
+
+        let reset = DispatchWorkItem { [weak self] in self?.expireManualRefresh(token: token) }
+        manualRefreshReset = reset
+        DispatchQueue.main.asyncAfter(deadline: .now() + GLMManualRefreshState.timeout, execute: reset)
+        return token
     }
 
-    /// 手动刷新在飞位翻转：置位即重建面板呈现「刷新中…」，重入时先 cancel 旧兜底再重新武装
-    func setManualRefreshInFlight(_ active: Bool) {
-        manualRefreshReset?.cancel()
+    private func invalidateManualRefreshReceipt() {
+        manualRefreshReceiptDismissal?.cancel()
+        manualRefreshReceiptDismissal = nil
+        manualRefreshReceipt = nil
+    }
+
+    func invalidateManualRefreshSession() {
+        manualRefreshBusyWork?.cancel(); manualRefreshBusyWork = nil
+        manualRefreshReset?.cancel(); manualRefreshReset = nil
+        manualRefreshBaseline = nil
+        invalidateManualRefreshReceipt()
+        manualRefreshState.invalidate()
+    }
+
+    func expireManualRefresh(token: UInt64) {
+        guard manualRefreshState.timeout(token: token) else { return }
+        manualRefreshBusyWork?.cancel(); manualRefreshBusyWork = nil
         manualRefreshReset = nil
-        let changed = manualRefreshInFlight != active
-        manualRefreshInFlight = active
-        if active {
-            let reset = DispatchWorkItem { [weak self] in
-                guard let self, self.manualRefreshInFlight else { return }
-                self.manualRefreshInFlight = false
+        manualRefreshBaseline = nil
+        invalidateManualRefreshReceipt()
+        updateUI()   // 只解除忙碌/防重入，不生成“成功”或“无变化”回执
+    }
+
+    private func captureManualRefreshBaseline() -> GLMRefreshQuotaBaseline {
+        let now = Date()
+        func window(_ entry: LimitEntry?, _ error: String?, _ warning: String?, _ last: Date?,
+                    _ kind: GLMQuotaWindowKind) -> GLMRefreshQuotaWindow? {
+            guard let entry, error == nil, warning == nil, let last,
+                  now.timeIntervalSince(last) <= quotaStaleAfter,
+                  entry.usedRatio.isFinite, (0...1).contains(entry.usedRatio),
+                  entry.limit.isFinite, entry.used.isFinite, entry.remaining.isFinite,
+                  entry.isFiveHour == (kind == .fiveHour),
+                  let reset = entry.reset else { return nil }
+            let remaining = reset.timeIntervalSince(now)
+            guard remaining > 0, remaining <= kind.duration else { return nil }
+            let ratio = entry.usedRemainingRatio
+            guard ratio.isFinite, (0...1).contains(ratio) else { return nil }
+            return .init(remainingPercent: Int((ratio * 100).rounded()), resetAt: reset)
+        }
+        return .init(connection: planConnectionGeneration,
+            fiveHour: window(usage.fiveHour, usage.fiveHourError, usage.fiveHourWarning, fiveHourLastOK, .fiveHour),
+            week: window(usage.week, usage.weekError, usage.weekWarning, weekLastOK, .sevenDay))
+    }
+
+    /// gate 完全释放（包括可能排队的手动后续请求）才结算对应通道。旧 token 不得结束新会话。
+    func completeManualChannel(_ channel: GLMManualRefreshChannel, token explicitToken: UInt64? = nil) {
+        guard let token = explicitToken ?? manualRefreshState.activeToken,
+              manualRefreshState.activeToken == token else { return }
+        guard manualRefreshState.complete(channel, token: token) else { return }
+        manualRefreshBusyWork?.cancel(); manualRefreshBusyWork = nil
+        manualRefreshReset?.cancel(); manualRefreshReset = nil
+        let before = manualRefreshBaseline
+        manualRefreshBaseline = nil
+        let after = captureManualRefreshBaseline()
+        if let before, let receipt = GLMRefreshReceipt.comparing(
+            before: before, after: after, hasFailures: !currentRefreshFailureItems().isEmpty) {
+            manualRefreshReceipt = receipt
+            let dismissal = DispatchWorkItem { [weak self] in
+                guard let self, self.manualRefreshReceipt == receipt else { return }
+                self.invalidateManualRefreshReceipt()
                 self.updateUI()
             }
-            manualRefreshReset = reset
-            DispatchQueue.main.asyncAfter(deadline: .now() + 20, execute: reset)
+            manualRefreshReceiptDismissal = dismissal
+            DispatchQueue.main.asyncAfter(deadline: .now() + GLMManualRefreshState.receiptDuration, execute: dismissal)
         }
-        if changed { updateUI() }
+        updateUI()
+    }
+
+    private func refreshQuota(manual: Bool) {
+        let ready = quotaGate.begin(manual: manual)
+        if ready { performQuotaRefresh() }
     }
 
     private func performQuotaRefresh() {
@@ -100,7 +174,7 @@ extension AppDelegate {
                                                generation: connectionGeneration) else {
                     self.updateUI()
                     if self.quotaGate.finish() { self.performQuotaRefresh() }
-                    else { self.refreshQuota(manual: true) }
+                    else { self.refreshQuota(manual: false) }   // 自动旧连接重试不得伪造手动刷新会话
                     return
                 }
                 if let historyToken, let observation = GLMHistoryAdapter.observation(data, requestStartedAt: startedAt, observedAt: Date()) {
@@ -114,7 +188,7 @@ extension AppDelegate {
     private func finishQuota(_ fresh: UsageData) {
         applyQuota(fresh)
         if quotaGate.finish() { performQuotaRefresh() }
-        else { setManualRefreshInFlight(false) }   // 闸门真正释放才清位；排队的手动刷新接手后仍在飞
+        else { completeManualChannel(.quota) }   // 排队的手动后续请求接手时不结算旧周期
     }
 
     func applyQuota(_ fresh: UsageData) {
@@ -137,7 +211,9 @@ extension AppDelegate {
     }
 
     private func performSlowRefresh() {
-        refreshLocalModelStats()
+        let group = DispatchGroup()
+        group.enter()
+        refreshLocalModelStats { group.leave() }
         let credential = CredStore.loadPlanCredentialTyped()
         bindPlanCredential(credential)
         guard let key = credential.key else {
@@ -153,13 +229,17 @@ extension AppDelegate {
             failed.resetCardsError = error
             failed.subscriptionError = error
             applySlowRefresh(failed, section: .all)
-            if refreshGate.finish() { performSlowRefresh() }
+            group.notify(queue: .main) { [weak self] in
+                guard let self else { return }
+                if self.refreshGate.finish() { self.performSlowRefresh() }
+                else { self.completeManualChannel(.slow) }
+            }
             return
         }
         let savedConnection = CredStore.isSavedKeyActive
         let connectionGeneration = planConnectionGeneration
         let accumulator = RefreshAccumulator()
-        let group = DispatchGroup()
+        var retryResetSessionAfterFinish = false
 
         // 各通道完成即在主线程应用，不能让本机库或其他慢请求拖住已完成的数据。
         // 每次提交都核对连接，避免旧连接的在途回调污染新连接。
@@ -175,8 +255,8 @@ extension AppDelegate {
                     guard latestSession == resetSession else {
                         if let latestSession {
                             self.bindResetCardSession(latestSession)
-                            // 旧账号的回调不可写入新账号；刷新门会把本次手动刷新排队。
-                            self.refresh(tokens: true, manual: true)
+                            // 等当前组的其它回调退出后再自动重试；不得在旧回调里创建手动会话。
+                            retryResetSessionAfterFinish = true
                         } else {
                             var failed = UsageData()
                             failed.fiveHourCardsError = latest.error
@@ -285,10 +365,12 @@ extension AppDelegate {
                                            generation: connectionGeneration) else {
                 self.updateUI()
                 if self.refreshGate.finish() { self.performSlowRefresh() }
-                else { self.refresh(tokens: true, manual: true) }
+                else { self.refresh(tokens: true, manual: false) }   // 自动旧连接重试不得伪造手动刷新会话
                 return
             }
             if self.refreshGate.finish() { self.performSlowRefresh() }
+            else if retryResetSessionAfterFinish { self.refresh(tokens: true, manual: false) }
+            else { self.completeManualChannel(.slow) }
         }
     }
 

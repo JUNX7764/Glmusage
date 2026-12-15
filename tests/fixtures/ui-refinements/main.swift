@@ -1,5 +1,9 @@
 import AppKit
 
+private final class FlippedStack: NSStackView {
+    override var isFlipped: Bool { true }
+}
+
 func check(_ value: @autoclosure () -> Bool, _ message: String) {
     guard value() else { fputs("FAIL: \(message)\n", stderr); exit(1) }
 }
@@ -47,7 +51,26 @@ case "deltaChip":
     }
     check(!GLMDeltaChip.requiresTwoRows(halfWidth: 135, captionWidth: 40, chipWidth: 65), "normal width stays one row")
     check(GLMDeltaChip.requiresTwoRows(halfWidth: 105, captionWidth: 40, chipWidth: 77), "narrow long values must not truncate numbers")
+    let chip = GLMDeltaChip(text: "+7.4%")
+    check(chip.valueLabel.textColor?.isEqual(NSColor.labelColor) == true,
+          "comparison value uses body color")
+    check(chip.layer?.backgroundColor == nil, "comparison value has no soft-chip background")
     print("PASS: deltaChip")
+case "quotaDots":
+    for (kind, expected) in [(GLMQuotaWindowKind.fiveHour, 4), (.sevenDay, 6), (.generic30Day, 3)] {
+        let dots = GLMQuotaBarGeometry.dotFrames(in: CGRect(x: 0, y: 0, width: 500, height: 8),
+                                                 divisions: kind.divisions)
+        check(dots.count == expected, "internal dot count")
+        check(dots.allSatisfy { $0.width == 3.2 && $0.height == 3.2 }, "3.2pt dots")
+    }
+    check(GLMQuotaBarGeometry.internalDotFractions(divisions: 4) == [0.25, 0.5, 0.75],
+          "30D has only quarter divisions")
+    let dot = GLMQuotaBarGeometry.dotFrames(in: CGRect(x: 0, y: 0, width: 500, height: 8), divisions: 5)[0]
+    let marker = GLMQuotaBarGeometry.markerFrame(width: 500, barY: 0, height: 14, pacePermille: 200)
+    check(GLMQuotaBarGeometry.dot(dot, collidesWith: marker), "marker hides overlapping dot")
+    check(abs(GLMQuotaBarGeometry.filledWidth(dot: dot, fillEnd: dot.midX) - 1.6) < 0.0001,
+          "fill edge clips half of dot")
+    print("PASS: quotaDots")
 case "historyTrack":
     let column = NSRect(x: 20, y: 0, width: 43, height: 92)
     let zero = GLMPanelVisuals.historyBar(in: column, baseline: 31, usedPercent: 0)
@@ -69,6 +92,74 @@ case "distinctSymbols":
     check(NSImage(systemSymbolName: GLMPanelVisuals.historySymbol, accessibilityDescription: nil) != nil,
           "history symbol exists on this runtime")
     print("PASS: distinctSymbols")
+case "readingAnchor":
+    let stack = FlippedStack(frame: NSRect(x: 0, y: 0, width: 300, height: 600))
+    let a = NSView(frame: NSRect(x: 0, y: 0, width: 300, height: 100))
+    let b = NSView(frame: NSRect(x: 0, y: 108, width: 300, height: 120))
+    let c = NSView(frame: NSRect(x: 0, y: 236, width: 300, height: 100))
+    for view in [a, b, c] { stack.addSubview(view) }
+    let clip = NSClipView(frame: NSRect(x: 0, y: 0, width: 300, height: 100))
+    clip.bounds = NSRect(x: 0, y: 138, width: 300, height: 100)
+    let position = GLMPanelReadingPosition(stack: stack, cards: ["a": a, "b": b, "c": c], clip: clip)
+    check(position.cardID == "b" && abs(position.distance + 30) < 0.001 && position.scrollY == 138,
+          "first partially visible card and intra-card distance")
+    b.frame.origin.y = 350
+    check(abs(position.target(in: stack, cards: ["a": a, "b": b, "c": c]) - 380) < 0.001,
+          "moved card restores the same card-local position")
+    check(position.target(in: stack, cards: ["a": a, "c": c]) == 138,
+          "hidden card falls back to old scroll Y")
+    clip.bounds = NSRect(x: 0, y: 0, width: 300, height: 100)
+    let top = GLMPanelReadingPosition(stack: stack, cards: ["a": a, "b": b, "c": c], clip: clip)
+    check(top.cardID == nil && top.target(in: stack, cards: ["a": a, "b": b, "c": c]) == 0,
+          "top position has no card anchor")
+    b.frame = NSRect(x: 0, y: 350, width: 300, height: 20)
+    check(position.target(in: stack, cards: ["b": b]) == 342,
+          "shrunk card avoids clamping to an unrelated following card")
+    print("PASS: readingAnchor")
+case "refreshFeedback":
+    var state = GLMManualRefreshState()
+    let first = state.begin()
+    check(state.isActive && !state.showsBusy && state.pending == [.quota, .slow], "immediate lock without visual busy")
+    check(state.revealBusy(token: first) && !state.revealBusy(token: first), "busy reveal is token-claimed and idempotent")
+    check(!state.complete(.quota, token: first) && state.isActive, "one channel must not finish the session")
+    check(!state.complete(.slow, token: first + 99) && state.isActive, "stale token completed a channel")
+    check(state.complete(.slow, token: first) && !state.isActive && !state.showsBusy, "dual-channel completion")
+    let second = state.begin()
+    check(!state.revealBusy(token: first) && state.activeToken == second, "old busy task touched new session")
+    check(!state.timeout(token: first) && state.activeToken == second, "old timeout ended new session")
+    check(state.timeout(token: second) && !state.isActive && state.pending.isEmpty, "timeout only unlocks state")
+    let third = state.begin()
+    state.invalidate()
+    check(!state.complete(.quota, token: third) && !state.isActive, "invalidated callback remained effective")
+
+    let reset = Date(timeIntervalSince1970: 1_800_100_000)
+    func baseline(_ connection: UInt64, _ five: Int?, _ week: Int?) -> GLMRefreshQuotaBaseline {
+        GLMRefreshQuotaBaseline(connection: connection,
+            fiveHour: five.map { GLMRefreshQuotaWindow(remainingPercent: $0, resetAt: reset) },
+            week: week.map { GLMRefreshQuotaWindow(remainingPercent: $0, resetAt: reset) })
+    }
+    let before = baseline(7, 80, 60)
+    check(GLMRefreshReceipt.comparing(before: before, after: baseline(7, 75, 60), hasFailures: false)?.text == "5H 80% → 75%",
+          "single 5H receipt")
+    check(GLMRefreshReceipt.comparing(before: before, after: baseline(7, 80, 55), hasFailures: false)?.text == "7D 60% → 55%",
+          "single 7D receipt")
+    check(GLMRefreshReceipt.comparing(before: before, after: before, hasFailures: false)?.text == "额度无变化",
+          "unchanged receipt")
+    check(GLMRefreshReceipt.comparing(before: before, after: baseline(7, 75, 55), hasFailures: false)?.text == "额度已更新",
+          "multi-window receipt")
+    check(GLMRefreshReceipt.comparing(before: before, after: baseline(8, 75, 60), hasFailures: false) == nil
+          && GLMRefreshReceipt.comparing(before: before, after: baseline(7, nil, 60), hasFailures: false) == nil
+          && GLMRefreshReceipt.comparing(before: before, after: baseline(7, 75, 60), hasFailures: true) == nil,
+          "different connection, invalid window or failure must not produce a receipt")
+    let fiveFailure = GLMRefreshFailureItem(category: "5H 额度", error: "Authorization: Bearer fixture-secret", lastSuccess: "12:00")
+    let mcpFailure = GLMRefreshFailureItem(category: "MCP", error: "模拟失败", lastSuccess: nil)
+    let summary = GLMRefreshFailureSummary(items: [fiveFailure, fiveFailure, mcpFailure])
+    check(summary?.items.count == 2 && summary?.details.contains("敏感详情已隐藏") == true
+          && summary?.details.contains("fixture-secret") == false && summary?.details.contains("Bearer") == false
+          && summary?.details.contains("MCP：模拟失败 · 最后成功 从未") == true,
+          "failure deduplication and sensitive-detail masking")
+    check(GLMRefreshFailureSummary(items: [mcpFailure]) == nil, "single failure stays in its original card")
+    print("PASS: refreshFeedback")
 default:
     fputs("FAIL: unknown visual fixture\n", stderr); exit(1)
 }

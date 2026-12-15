@@ -9,8 +9,11 @@ import Cocoa
 final class GLMDailyChartCanvas: NSView {
     private var buckets: [GLMDayBucket] = []
     private(set) var selectedIndex = 0
+    private var comparisonState = GLMDailyComparisonState()
     /// 选中变化回调（含键盘/鼠标）；上层仅记录状态用于面板重建，不触发刷新
     var onSelect: ((Int) -> Void)?
+    var onBaselineChange: ((Date?) -> Void)?
+    var onComparisonChange: ((String?) -> Void)? { didSet { refreshReading() } }
     private var trackingArea: NSTrackingArea?
 
     override var acceptsFirstResponder: Bool { true }
@@ -29,12 +32,15 @@ final class GLMDailyChartCanvas: NSView {
 
     /// 当前全部日桶（只读暴露给区块视图与离线测试）
     var dayBuckets: [GLMDayBucket] { buckets }
+    var baselineDayForTesting: Date? { comparisonState.baselineDay }
 
-    func configure(buckets: [GLMDayBucket], initialIndex: Int) {
+    func configure(buckets: [GLMDayBucket], initialIndex: Int, baselineDay: Date? = nil) {
         self.buckets = buckets
         selectedIndex = clamped(initialIndex)
+        comparisonState = GLMDailyComparisonState(baselineDay: baselineDay)
+        if comparisonState.validate(buckets: buckets, now: Date()) { onBaselineChange?(nil) }
         needsDisplay = true
-        updateAccessibilityValue()
+        refreshReading()
     }
 
     private func clamped(_ index: Int) -> Int {
@@ -55,7 +61,7 @@ final class GLMDailyChartCanvas: NSView {
         guard next != selectedIndex else { return }
         selectedIndex = next
         needsDisplay = true
-        updateAccessibilityValue()
+        refreshReading()
         onSelect?(next)
     }
 
@@ -72,7 +78,8 @@ final class GLMDailyChartCanvas: NSView {
         for (index, bucket) in buckets.enumerated() {
             guard let tokens = bucket.tokens else { continue }   // 缺失日 = 缺口，不画、不当 0
             let x = CGFloat(index) * columnWidth + inset
-            accent.withAlphaComponent(index == selectedIndex ? 1 : 0.4).setFill()
+            let color = bucket.day == comparisonState.baselineDay ? NSColor.labelColor : accent
+            color.withAlphaComponent(index == selectedIndex || bucket.day == comparisonState.baselineDay ? 1 : 0.4).setFill()
             if tokens == 0 {
                 GLMPanelVisuals.dailyPath(in: NSRect(x: x, y: 1, width: width, height: 2), isZero: true).fill()   // 有记录的零日 = 基线短柱
             } else {
@@ -122,6 +129,7 @@ final class GLMDailyChartCanvas: NSView {
         }
         select(dayIndex(atX: localX))
         window?.makeFirstResponder(self)   // 点击后即可用方向键继续切换
+        toggleBaseline()
     }
 
     // 鼠标离开图表：保留最后选中值，不跳回末日
@@ -131,21 +139,57 @@ final class GLMDailyChartCanvas: NSView {
         switch event.keyCode {
         case 123: select(selectedIndex - 1)   // ←
         case 124: select(selectedIndex + 1)   // →
+        case 49: toggleBaseline()             // Space 固定/取消基准日
+        case 53: if !cancelComparison() { super.keyDown(with: event) }
         default: super.keyDown(with: event)
         }
     }
 
-    private func updateAccessibilityValue() {
+    private func toggleBaseline() {
+        guard comparisonState.toggle(index: selectedIndex, buckets: buckets, now: Date()) else { return }
+        needsDisplay = true
+        onBaselineChange?(comparisonState.baselineDay)
+        refreshReading()
+    }
+
+    @discardableResult
+    func cancelComparison() -> Bool {
+        guard comparisonState.cancel() else { return false }
+        needsDisplay = true
+        onBaselineChange?(nil)
+        refreshReading()
+        return true
+    }
+
+    private var comparisonText: String? {
+        guard let baseline = comparisonState.baselineDay,
+              let baseIndex = buckets.firstIndex(where: { $0.day == baseline }),
+              buckets.indices.contains(selectedIndex) else { return nil }
+        let base = buckets[baseIndex]
+        let baseText = Fmt.monthDay(base.day)
+        if selectedIndex == baseIndex { return "已固定 \(baseText) · 选择另一天" }
+        let current = buckets[selectedIndex]
+        if let delta = GLMDailyComparisonState.difference(from: base, to: current, now: Date()) {
+            let sign = delta > 0 ? "+" : (delta < 0 ? "−" : "")
+            return "\(baseText) → \(Fmt.monthDay(current.day))  \(sign)\(Fmt.tokens(abs(delta))) Token"
+        }
+        return "\(baseText) · 今日或缺失数据不可比较"
+    }
+
+    private func refreshReading() {
+        let comparison = comparisonText
+        onComparisonChange?(comparison)
         guard let bucket = buckets.indices.contains(selectedIndex) ? buckets[selectedIndex] : nil else {
             setAccessibilityValue(""); return
         }
-        let tokens = bucket.tokens.map { "\(Fmt.tokens($0)) tokens" } ?? "数据不足"
-        setAccessibilityValue("\(GLMDailyUsageSectionView.dayText(for: bucket.day)) \(tokens)")
+        let tokens = bucket.tokens.map { "\(Fmt.tokens($0)) Token" } ?? "数据不足"
+        let reading = "\(GLMDailyUsageSectionView.dayText(for: bucket.day)) \(tokens)"
+        setAccessibilityValue(reading + (comparison.map { "，" + $0 } ?? ""))
     }
 }
 
 // 两项比较：单行浅底圆角条 + 中间竖分隔线，两半各「标签+数值」靠近并整体居中，
-// 高约 30pt；数值按变化方向着色，缺数文案留在对应半区，不串组。
+// 高约 30pt；数值统一正文色等宽数字、无方向色 soft chip，缺数文案留在对应半区。
 final class GLMComparisonStrip: NSView {
     private struct Entry {
         let caption: NSTextField
@@ -205,23 +249,7 @@ final class GLMComparisonStrip: NSView {
             let caption = NSTextField(labelWithString: pair.label)
             caption.font = .systemFont(ofSize: 10)
             caption.textColor = .secondaryLabelColor
-            let valueColor: NSColor
-            switch pair.outcome.direction {
-            case .increase:
-                valueColor = NSColor(name: nil) { appearance in
-                    let dark = appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
-                    return dark ? NSColor(srgbRed: 0.44, green: 0.78, blue: 0.61, alpha: 1)
-                                : NSColor(srgbRed: 0.13, green: 0.45, blue: 0.31, alpha: 1)
-                }
-            case .decrease:
-                valueColor = NSColor(name: nil) { appearance in
-                    let dark = appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
-                    return dark ? NSColor(srgbRed: 0.91, green: 0.64, blue: 0.37, alpha: 1)
-                                : NSColor(srgbRed: 0.64, green: 0.32, blue: 0.08, alpha: 1)
-                }
-            case .neutral: valueColor = .secondaryLabelColor
-            }
-            let chip = GLMDeltaChip(text: pair.outcome.text, foreground: valueColor)
+            let chip = GLMDeltaChip(text: pair.outcome.text)
             let row = NSStackView(views: [caption, chip])
             row.orientation = .horizontal; row.alignment = .centerY; row.spacing = 4
             row.translatesAutoresizingMaskIntoConstraints = false
@@ -266,6 +294,7 @@ final class GLMComparisonStrip: NSView {
 final class GLMDailyUsageSectionView: NSView {
     static let dateLabelIdentifier = NSUserInterfaceItemIdentifier("GLMDailyDateLabel")
     static let valueLabelIdentifier = NSUserInterfaceItemIdentifier("GLMDailyValueLabel")
+    static let comparisonLabelIdentifier = NSUserInterfaceItemIdentifier("GLMDailyComparisonLabel")
 
     /// 选中日文案：今日柱为未走完的部分累计，日期加「（今日未结束）」后缀
     /// （CodexUsage 简析图同款口径）；跨午夜后选中的昨日自动不再带后缀。
@@ -276,6 +305,7 @@ final class GLMDailyUsageSectionView: NSView {
 
     private let dateLabel = NSTextField(wrappingLabelWithString: "")
     private let valueLabel = GLMAnimatedTokenLabel { "\(Fmt.tokens($0)) Token" }
+    private let comparisonLabel = NSTextField(wrappingLabelWithString: "")
     private let canvas = GLMDailyChartCanvas()
 
     /// 柱图（供面板把每日图接进 key view loop，Tab/FKA 可达）
@@ -284,8 +314,9 @@ final class GLMDailyUsageSectionView: NSView {
     /// 折叠/展开按钮（供面板按可见顺序把每日图标题接进 key view loop）
     private(set) var toggleControl: NSView?
 
-    init(buckets: [GLMDayBucket]?, selectedIndex: Int?, expanded: Bool,
-         toggleTarget: AnyObject?, toggleAction: Selector, pendingNote: Bool = false, onSelect: @escaping (Int) -> Void) {
+    init(buckets: [GLMDayBucket]?, selectedIndex: Int?, baselineDay: Date?, expanded: Bool,
+         toggleTarget: AnyObject?, toggleAction: Selector, pendingNote: Bool = false,
+         onBaselineChange: @escaping (Date?) -> Void, onSelect: @escaping (Int) -> Void) {
         super.init(frame: .zero)
         translatesAutoresizingMaskIntoConstraints = false
         let stack = GLMPanelStack()
@@ -384,6 +415,16 @@ final class GLMDailyUsageSectionView: NSView {
         stack.addArrangedSubview(selectionRow)
         selectionRow.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
 
+        comparisonLabel.identifier = Self.comparisonLabelIdentifier
+        comparisonLabel.font = .monospacedDigitSystemFont(ofSize: 11, weight: .regular)
+        comparisonLabel.textColor = .secondaryLabelColor
+        comparisonLabel.maximumNumberOfLines = 2
+        comparisonLabel.lineBreakMode = .byWordWrapping
+        comparisonLabel.isHidden = true
+        comparisonLabel.setAccessibilityElement(true)
+        stack.addArrangedSubview(comparisonLabel)
+        comparisonLabel.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
+
         guard let buckets = buckets, !buckets.isEmpty else {
             dateLabel.stringValue = "暂不可用"
             valueLabel.stringValue = ""
@@ -397,18 +438,25 @@ final class GLMDailyUsageSectionView: NSView {
         // 默认选中最新一日（含今日窗口下即今日，未走完的部分累计），即使数据缺失也展示该日状态；
         // 面板打开期间重建保留选择。
         let defaultIndex = selectedIndex ?? buckets.count - 1
-        canvas.configure(buckets: buckets, initialIndex: defaultIndex)
         canvas.focusRingType = .default
         canvas.identifier = NSUserInterfaceItemIdentifier("GLMRole.daily.canvas")   // 稳定身份：焦点恢复/键盘链定位
         canvas.onSelect = { [weak self] index in
             self?.syncSelection(index, animated: true)
             onSelect(index)
         }
+        canvas.onBaselineChange = onBaselineChange
+        canvas.onComparisonChange = { [weak self] text in
+            guard let self else { return }
+            self.comparisonLabel.stringValue = text ?? ""
+            self.comparisonLabel.toolTip = text
+            self.comparisonLabel.isHidden = text == nil
+            self.comparisonLabel.setAccessibilityLabel(text ?? "")
+        }
+        canvas.configure(buckets: buckets, initialIndex: defaultIndex, baselineDay: baselineDay)
         canvas.translatesAutoresizingMaskIntoConstraints = false
-        canvas.setAccessibilityLabel("近 30 天每日用量柱状图，可用左右方向键选择日期")
-        // 有意不设 setAccessibilityElement(true)：实测会让 Full Keyboard Access 的 Tab 遍历
-        // （走 a11y 树选焦点候选）跳过本视图，破坏 --preview-daily-test 的 Tab 可达硬门槛；
-        // VoiceOver 用户仍可经日期/数值两个文本标签获取选中日信息
+        canvas.setAccessibilityElement(true)
+        canvas.setAccessibilityRole(.group)
+        canvas.setAccessibilityLabel("近 30 天每日用量柱状图，左右方向键选择日期，空格固定或取消比较，Esc 取消比较")
         canvas.heightAnchor.constraint(equalToConstant: 62).isActive = true
         stack.addArrangedSubview(canvas)
         canvas.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
