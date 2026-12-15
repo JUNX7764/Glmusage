@@ -37,6 +37,15 @@ struct GLMDayBucket: Equatable {
     let tokens: Double?
 }
 
+/// fileExists 无法区分缺库与权限、目录等错误。只有 ENOENT 可以返回空快照，
+/// 其余错误沿用各读取器的失败处理，避免空快照覆盖上次成功的统计。
+private func usageDatabaseExists(at path: String, orThrow failure: Error) throws -> Bool {
+    var info = stat()
+    if lstat(path, &info) == 0 { return true }
+    if errno == ENOENT { return false }
+    throw failure
+}
+
 /// Start Plan 通过 ZCode 自有网关计量，未进入 Coding Plan 的 model-usage。
 /// balance 仅有额度桶累计值，周期统计必须使用本机逐次请求记录。
 enum GLMStartPlanUsage {
@@ -83,11 +92,8 @@ enum GLMStartPlanUsage {
 
     static func load(from: Date, to: Date, databasePath: String = NSHomeDirectory()
                      + "/.zcode/cli/db/db.sqlite", calendar: Calendar = .current) throws -> Snapshot {
-        // fileExists 也会把权限错误等归为 false；只有路径确实不存在才能视为无本地用量。
-        var info = stat()
-        if lstat(databasePath, &info) != 0 {
-            if errno == ENOENT { return Snapshot(records: []) }
-            throw ReadFailure()
+        guard try usageDatabaseExists(at: databasePath, orThrow: ReadFailure()) else {
+            return Snapshot(records: [])
         }
         var database: OpaquePointer?
         let opened = sqlite3_open_v2(databasePath, &database, SQLITE_OPEN_READONLY | SQLITE_OPEN_NOMUTEX, nil)
@@ -247,7 +253,9 @@ enum GLMLocalModelStats {
     static func load(from: Date, to: Date,
                      databasePath: String = NSHomeDirectory() + "/.zcode/cli/db/db.sqlite",
                      calendar: Calendar = .current) throws -> Snapshot {
-        guard FileManager.default.fileExists(atPath: databasePath) else { return Snapshot(rows: [], overall: nil) }
+        guard try usageDatabaseExists(at: databasePath, orThrow: ReadFailure()) else {
+            return Snapshot(rows: [], overall: nil)
+        }
         var database: OpaquePointer?
         let opened = sqlite3_open_v2(databasePath, &database, SQLITE_OPEN_READONLY | SQLITE_OPEN_NOMUTEX, nil)
         defer { sqlite3_close(database) }
@@ -264,7 +272,7 @@ enum GLMLocalModelStats {
     static func loadAll(now: Date,
                         databasePath: String = NSHomeDirectory() + "/.zcode/cli/db/db.sqlite",
                         calendar: Calendar = .current) throws -> [Period: Snapshot] {
-        guard FileManager.default.fileExists(atPath: databasePath) else {
+        guard try usageDatabaseExists(at: databasePath, orThrow: ReadFailure()) else {
             return Dictionary(uniqueKeysWithValues: Period.allCases.map { ($0, Snapshot(rows: [], overall: nil)) })
         }
         var database: OpaquePointer?

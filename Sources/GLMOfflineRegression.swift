@@ -227,6 +227,36 @@ enum GLMOfflineRegression {
             try expect(abs((rounded.fiveHour?.usedRemainingRatio ?? -1) - 0.9995) < 0.000001
                        && abs((rounded.week?.usedRemainingRatio ?? -1) - 0.7038) < 0.000001,
                        "rounded quota did not preserve remaining-credit progress")
+            // limits 里的非对象行不能拖累有效窗口；缺失窗口仍保留上次成功值，不产生新历史。
+            do {
+                guard let rows = roundedQuota["limits"] as? [[String: Any]], rows.count == 2 else {
+                    throw Failure(description: "invalid quota test fixture")
+                }
+                let mixed = Fetcher.parseQuota(["limits": [rows[0], NSNull(), rows[1]]],
+                                               error: nil, now: now)
+                try expect(mixed.fiveHour?.remaining == 1999 && mixed.week?.remaining == 7038
+                           && mixed.fiveHourError == nil && mixed.weekError == nil && mixed.quotaError == nil,
+                           "a malformed extra row discarded valid quota windows")
+                let fiveOnly = Fetcher.parseQuota(["limits": [NSNull(), rows[0]]], error: nil, now: now)
+                let lastWeekOK = now.addingTimeInterval(-120)
+                let retainedWeek = GLMFreshness.apply(fresh: fiveOnly.week, failure: fiveOnly.weekError,
+                    old: fakeWeek, oldLastOK: lastWeekOK, oldError: nil, now: now)
+                try expect(fiveOnly.fiveHour?.remaining == 1999 && fiveOnly.fiveHourError == nil
+                           && fiveOnly.week == nil && fiveOnly.weekError != nil && fiveOnly.quotaError == nil
+                           && retainedWeek.value?.remaining == fakeWeek.remaining && retainedWeek.lastOK == lastWeekOK
+                           && retainedWeek.error != nil
+                           && GLMHistoryAdapter.observation(fiveOnly, requestStartedAt: now, observedAt: now) == nil,
+                           "missing week was treated as a fresh quota or affected the 5H window")
+                var validWeek = rows[1]
+                validWeek["nextResetTime"] = now.addingTimeInterval(3_600).timeIntervalSince1970 * 1_000
+                let weekOnly = Fetcher.parseQuota(["limits": [validWeek, NSNull()]], error: nil, now: now)
+                try expect(weekOnly.fiveHour == nil && weekOnly.fiveHourError != nil && weekOnly.weekError == nil
+                           && GLMHistoryAdapter.observation(weekOnly, requestStartedAt: now, observedAt: now)?.remainingCredits == 7038,
+                           "malformed sibling prevented a valid weekly history sample")
+                let invalidList = Fetcher.parseQuota(["limits": [NSNull(), "bad"]], error: nil, now: now)
+                try expect(invalidList.fiveHour == nil && invalidList.week == nil && invalidList.quotaError != nil,
+                           "a quota response with no valid row was accepted")
+            }
             for (remaining, percentage, warned) in [(80.0, 20.0, false), (79.0, 20.4, false),
                                                       (80.0, 19.0, false), (80.0, 21.0, false),
                                                       (80.0, 18.99, true), (80.0, 21.01, true),
