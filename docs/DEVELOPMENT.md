@@ -81,7 +81,7 @@ bash -n build.sh scripts/update.sh scripts/release.sh
 # 与上一条错开 ≥5s 逐个跑）
 ./GlmUsage.app/Contents/MacOS/GlmUsage --preview-daily-test --preview-daily-gaps
 
-# 额度圆点、参考线碰撞、悬停/真实 Tab 聚焦详情、VoiceOver 与低余量常驻警告
+# 额度圆点、参考线碰撞、差距下划线、悬停/真实 Tab 聚焦详情、VoiceOver 与低余量常驻警告
 ./GlmUsage.app/Contents/MacOS/GlmUsage --preview-quota-test --preview-quota-pace
 
 # 周额度回顾：隔离假数据预览与事件回归（两次 GUI 运行至少间隔 5 秒）

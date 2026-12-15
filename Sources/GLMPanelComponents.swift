@@ -303,6 +303,11 @@ final class GLMQuotaBar: NSView {
         }
     }
 
+    var comparisonGapFrameForTesting: CGRect? {
+        GLMQuotaBarGeometry.comparisonGapFrame(width: bounds.width, remaining: remaining,
+                                               pacePermille: pacePermille, showsDetail: showsDetail)
+    }
+
     init(name: String, window: GLMPanelSnapshot.QuotaCard.Window) {
         self.windowSnapshot = window
         remaining = window.barFill.map { Double($0) / 200 }
@@ -343,6 +348,7 @@ final class GLMQuotaBar: NSView {
         let next = detailText != nil && (hovered || focused)
         guard next != showsDetail else { return }
         showsDetail = next
+        needsDisplay = true
         setAccessibilityValue(next ? detailText : windowSnapshot.resetText)
         onInteraction?(next)
     }
@@ -379,6 +385,12 @@ final class GLMQuotaBar: NSView {
             fillDot.setFill()
             NSBezierPath(ovalIn: dot).fill()
             NSGraphicsContext.current?.restoreGraphicsState()
+        }
+
+        if let gap = GLMQuotaBarGeometry.comparisonGapFrame(
+            width: bounds.width, remaining: remaining, pacePermille: pacePermille, showsDetail: showsDetail) {
+            GLMPeakTint.accent.setFill()
+            backingAlignedRect(gap, options: .alignAllEdgesNearest).fill()
         }
 
         // 窗口背景色描边把竖线与同色填充分开。两端将整根竖线收在轨道宽度内。

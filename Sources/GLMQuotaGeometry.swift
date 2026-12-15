@@ -24,7 +24,7 @@ enum GLMQuotaWindowKind: Equatable {
     }
 }
 
-/// 额度条纯几何：内部圆点、跨填充边缘的覆盖宽度、匀速参考线碰撞。
+/// 额度条纯几何：内部圆点、跨填充边缘的覆盖宽度、匀速参考线碰撞与差距下划线。
 enum GLMQuotaBarGeometry {
     static let dotDiameter: CGFloat = 3.2
 
@@ -50,6 +50,17 @@ enum GLMQuotaBarGeometry {
         let reference = width * CGFloat(pacePermille) / 1_000
         let x = min(max(0, (reference - markerWidth / 2).rounded()), width - markerWidth)
         return CGRect(x: x, y: barY, width: markerWidth, height: height)
+    }
+
+    static func comparisonGapFrame(width: CGFloat, remaining: Double?, pacePermille: Int?,
+                                   showsDetail: Bool) -> CGRect? {
+        guard showsDetail, width > 0, let remaining, remaining.isFinite, (0...1).contains(remaining),
+              let pacePermille, (0...1_000).contains(pacePermille) else { return nil }
+        let actual = width * CGFloat(remaining)
+        let reference = width * CGFloat(pacePermille) / 1_000
+        let gapWidth = abs(actual - reference)
+        guard gapWidth > 0 else { return nil }
+        return CGRect(x: min(actual, reference), y: 0, width: gapWidth, height: 2)
     }
 
     /// 圆点被剩余额度填充覆盖的宽度；边缘两侧的圆点颜色分别裁切。

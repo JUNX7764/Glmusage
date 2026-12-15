@@ -70,6 +70,18 @@ case "quotaDots":
     check(GLMQuotaBarGeometry.dot(dot, collidesWith: marker), "marker hides overlapping dot")
     check(abs(GLMQuotaBarGeometry.filledWidth(dot: dot, fillEnd: dot.midX) - 1.6) < 0.0001,
           "fill edge clips half of dot")
+    let aheadGap = GLMQuotaBarGeometry.comparisonGapFrame(width: 200, remaining: 0.4,
+        pacePermille: 600, showsDetail: true)
+    check(aheadGap == CGRect(x: 80, y: 0, width: 40, height: 2), "ahead gap spans actual to reference")
+    let savingGap = GLMQuotaBarGeometry.comparisonGapFrame(width: 200, remaining: 0.8,
+        pacePermille: 600, showsDetail: true)
+    check(savingGap == CGRect(x: 120, y: 0, width: 40, height: 2), "saving gap spans reference to actual")
+    check(GLMQuotaBarGeometry.comparisonGapFrame(width: 200, remaining: 0.6,
+        pacePermille: 600, showsDetail: true) == nil, "zero gap is hidden")
+    check(GLMQuotaBarGeometry.comparisonGapFrame(width: 200, remaining: 0.8,
+        pacePermille: 600, showsDetail: false) == nil, "gap follows hover/focus detail")
+    check(GLMQuotaBarGeometry.comparisonGapFrame(width: 200, remaining: 0.8,
+        pacePermille: nil, showsDetail: true) == nil, "invalid pace has no gap")
     print("PASS: quotaDots")
 case "historyTrack":
     let column = NSRect(x: 20, y: 0, width: 43, height: 92)

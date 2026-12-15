@@ -1560,7 +1560,8 @@ extension AppDelegate {
         guard reachedFive, five.showsDetail,
               fiveReset.stringValue == "还可用 4 小时 6 分 · 节余 22%",
               fiveReset.accessibilityLabel() == fiveReset.stringValue,
-              five.accessibilityValue() as? String == fiveReset.stringValue else {
+              five.accessibilityValue() as? String == fiveReset.stringValue,
+              five.comparisonGapFrameForTesting != nil else {
             fail("5H Tab focus did not expose synchronized detail: \(fiveReset.stringValue)")
         }
         key(48, "\t")
@@ -1571,7 +1572,9 @@ extension AppDelegate {
             fail("7D focus or previous-row restoration failed: \(weekReset.stringValue)")
         }
         _ = window.makeFirstResponder(window)
-        guard !week.showsDetail, weekReset.stringValue == normalWeek else { fail("focus exit did not restore reset") }
+        guard !week.showsDetail, weekReset.stringValue == normalWeek,
+              week.comparisonGapFrameForTesting == nil,
+              five.comparisonGapFrameForTesting == nil else { fail("focus exit did not restore reset or hide gap") }
         print("GLM_QUOTA_TEST tab-focus-detail-restore-voiceover: PASS")
 
         // tracking area 的 enter/exit 回调与生产路径一致；不断言硬件鼠标覆盖。
@@ -1584,9 +1587,20 @@ extension AppDelegate {
             timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber, context: nil,
             eventNumber: 0, trackingNumber: 0, userData: nil) else { fail("quota hover fixture") }
         group.mouseEntered(with: enter)
-        guard five.showsDetail, fiveReset.stringValue.contains("节余 22%") else { fail("hover detail") }
+        guard five.showsDetail, fiveReset.stringValue.contains("节余 22%"),
+              five.comparisonGapFrameForTesting != nil else { fail("hover detail or comparison gap") }
+        if CommandLine.arguments.contains("--preview-quota-gap-shot") {
+            panelController.view.layoutSubtreeIfNeeded()
+            guard let card = panelCardView(.quota),
+                  let bitmap = card.bitmapImageRepForCachingDisplay(in: card.bounds) else { fail("gap screenshot") }
+            card.cacheDisplay(in: card.bounds, to: bitmap)
+            guard let data = bitmap.representation(using: .png, properties: [:]) else { fail("gap screenshot encoding") }
+            do { try data.write(to: URL(fileURLWithPath: "/tmp/glm_quota_gap.png"), options: .atomic) }
+            catch { fail("gap screenshot write \(error)") }
+        }
         group.mouseExited(with: exitEvent)
-        guard !five.showsDetail, fiveReset.stringValue == normalFive else { fail("hover exit restoration") }
+        guard !five.showsDetail, fiveReset.stringValue == normalFive,
+              five.comparisonGapFrameForTesting == nil else { fail("hover exit restoration or gap hide") }
         print("GLM_QUOTA_TEST hover-callback-detail-restore: PASS")
 
         // 低余量且超前：详情在进度条下常驻，悬停不再替换重置时间。
@@ -1604,7 +1618,7 @@ extension AppDelegate {
         let lowNormal = lowReset.stringValue
         lowFive.setRowHovered(true)
         guard lowReset.stringValue == lowNormal, !lowFive.showsDetail else { fail("persistent warning replaced reset") }
-        print("GLM quota test: PASS (dots, collision, hover callback, real Tab/key window, detail restore, VoiceOver, low/ahead warning)")
+        print("GLM quota test: PASS (dots, collision, comparison gap, hover callback, real Tab/key window, detail restore, VoiceOver, low/ahead warning)")
         try? "PASS".write(toFile: "/tmp/glm_quota_test_result.txt", atomically: true, encoding: .utf8)
         exit(0)
     }
