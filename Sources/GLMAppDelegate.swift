@@ -229,6 +229,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         hoverAccountMaskEnabled = preview ? true : GLMHoverPrivacyPreference.load()
         // 恢复上次「结果未知」遗留的幂等 key：跨重启防重复扣卡
         if !preview {
+            AnonymousStats.activeAtLaunch()
             pendingResetKeys = GLMPendingResetStore.load(dir: Self.supportDir)
             historyCoordinator = GLMQuotaCycleCoordinator(root: URL(fileURLWithPath: Self.supportDir, isDirectory: true).appendingPathComponent("quota-history", isDirectory: true)) { [weak self] snapshot in
                 guard let self = self else { return }
@@ -1343,6 +1344,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         guard confirmation.tag == UpdateChecker.shared.targetTag, confirmation.notes == UpdateChecker.shared.releaseNotes, UpdateChecker.shared.available else {
             setUpdateMessage("版本信息已变化，请重新查看更新说明", dismissAfter: 8); buildPanel(); return
         }
+        AnonymousStats.updateConfirmed()
         if Bundle.main.bundleURL.path.contains("/AppTranslocation/") {
             let alert = NSAlert(); alert.messageText = "无法原地更新"
             alert.informativeText = "GlmUsage 正在从临时位置运行，无法原地替换。请退出应用，把 GlmUsage.app 拖入「应用程序」文件夹后从那里打开。"
