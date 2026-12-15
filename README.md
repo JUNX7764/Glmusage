@@ -2,7 +2,7 @@
 
 **在 Mac 菜单栏查看 GLM Coding Plan 剩余积分。** `5H` 和 `7D` 分别显示 5 小时和 7 天窗口的剩余比例。点开面板，就能看到积分余额、重置时间、峰谷折扣和重置卡有效期。
 
-匿名统计：仅上报随机 ID+版本号，不含账号/硬件信息，可关闭（`defaults write com.local.glm-usage anonStatsEnabled -bool false`）。
+匿名统计：仅上报随机 ID、应用名、事件和版本号，不含账号/路径/硬件信息，可关闭（`defaults write com.local.glm-usage anonStatsEnabled -bool false`）。
 
 **[从最新发布页下载 GlmUsage.dmg](https://github.com/JUNX7764/Glmusage/releases/latest)** · Apple Silicon Mac · macOS 13 或更高版本
 

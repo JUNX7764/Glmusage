@@ -1341,10 +1341,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         guard let confirmation = updateConfirmation else { return }
         updateConfirmation = nil
         if preview { buildPanel(); return }
-        AnonymousStats.updateConfirmed()
         guard confirmation.tag == UpdateChecker.shared.targetTag, confirmation.notes == UpdateChecker.shared.releaseNotes, UpdateChecker.shared.available else {
             setUpdateMessage("版本信息已变化，请重新查看更新说明", dismissAfter: 8); buildPanel(); return
         }
+        AnonymousStats.updateConfirmed()
         if Bundle.main.bundleURL.path.contains("/AppTranslocation/") {
             let alert = NSAlert(); alert.messageText = "无法原地更新"
             alert.informativeText = "GlmUsage 正在从临时位置运行，无法原地替换。请退出应用，把 GlmUsage.app 拖入「应用程序」文件夹后从那里打开。"
