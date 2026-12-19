@@ -2298,6 +2298,20 @@ extension GLMOfflineRegression {
         detail.flowDetails = true
         try expect(state.containsStructuralChange(to: detail) && detail.displayedCards == detail.layout.visibleOrder
                    && state.layout == detail.layout, "details are transient and restore full order")
+        var reordered = detail
+        reordered.layout.move(.peak, to: 5)
+        reordered.layout.setVisible(false, for: .mcp)
+        let inline = GLMFlowSurface(.peak, snapshot: reordered)
+        try expect(inline.kind == .section && inline.rule && reordered.drawsSectionRule(before: .speed),
+                   "a reordered peak row needs the body surface and both dividers")
+        reordered.flowDetails = false
+        try expect(GLMFlowSurface(.peak, snapshot: reordered).kind == .attachedPeak
+                   && !reordered.drawsSectionRule(before: .daily), "overview uses displayed order")
+        reordered.layout.setVisible(false, for: .quota)
+        reordered.layout.move(.peak, to: 0)
+        let first = GLMFlowSurface(.peak, snapshot: reordered)
+        try expect(first.kind == .section && !first.rule && reordered.drawsSectionRule(before: .daily),
+                   "no leading rule or quota colors when quota is hidden")
         state.structure.dailyExpanded = false
         try expect(!state.displayedCards.contains(.daily), "folded daily is omitted from overview")
         state.layout.setVisible(false, for: .quota)

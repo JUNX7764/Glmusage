@@ -196,6 +196,26 @@ extension AppDelegate {
         guard showingFailureDetails, !designMenuItem().isEnabled else { fail("failure details") }
         click("GLMRole.footer.failureDetails")
         guard !showingFailureDetails, lastPanelSnapshot?.flowSummary == true else { fail("return from failures") }
+
+        // 自定义排序时，概览与明细里同一行的背景、文字和分隔线要一起切换。
+        panelLayout.move(.peak, to: 5)
+        panelLayout.setVisible(false, for: .mcp)
+        rebuildPanel(); settle()
+        guard panelCardView(.peak)?.flow?.kind == .attachedPeak else { fail("peak missing quota surface") }
+        click("GLMRole.footer.details")
+        let toggle: NSButton = view("GLMRole.peak.toggle")
+        guard panelCardView(.peak)?.flow?.kind == .section, toggle.appearance == nil,
+              panelCardView(.peak)?.flow?.rule == true, panelCardView(.speed)?.flow?.rule == true else {
+            fail("reordered peak appearance or separators")
+        }
+        click("GLMRole.peak.toggle")
+        guard flowPeakExpanded, panelCardView(.peak)?.flow?.kind == .section,
+              view("GLMRole.peak.toggle", as: NSButton.self).appearance == nil else { fail("inline peak explanation") }
+        click("GLMRole.peak.toggle")
+        click("GLMRole.footer.details")
+        guard panelCardView(.peak)?.flow?.kind == .attachedPeak, panelCardView(.daily)?.flow?.rule == false else {
+            fail("overview peak surface not restored")
+        }
         panelLayout.setVisible(false, for: .quota)
         rebuildPanel(); settle()
         guard !flowDetails, lastPanelSnapshot?.offersFlowDetails == false,

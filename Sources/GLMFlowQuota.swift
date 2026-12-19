@@ -181,11 +181,15 @@ extension AppDelegate {
     func makeFlowPeak(_ s: GLMPanelSnapshot) -> GLMPanelCard {
         let card = s.sectionCard(.peak)
         let p = s.peak
-        let color = p.isPeak ? GLMFlowPalette.amber : GLMFlowPalette.mint
+        let attached = card.flow?.kind == .attachedPeak
+        let color = attached ? (p.isPeak ? GLMFlowPalette.amber : GLMFlowPalette.mint)
+                             : (p.isPeak ? GLMPeakTint.warm : GLMFlowPalette.accent)
+        let title: NSColor = attached ? .white : (s.flowPeakExpanded ? GLMFlowPalette.ink : .labelColor)
+        let secondary: NSColor = attached ? GLMFlowPalette.secondary : .secondaryLabelColor
         let next = p.nextTime + (p.isPeak ? " 起享 5 折" : " 进入高峰")
         let button = GLMPanelAction(title: "", target: self, action: #selector(toggleFlowPeak))
         button.identifier = .init("GLMRole.peak.toggle")
-        button.appearance = NSAppearance(named: .darkAqua)
+        if attached { button.appearance = NSAppearance(named: .darkAqua) }
         button.isBordered = false
         button.wantsLayer = true; button.layer?.cornerRadius = 5
         button.setAccessibilityLabel("\(p.badge)，模型\(p.discount)，北京时间\(next)，峰谷说明")
@@ -196,14 +200,14 @@ extension AppDelegate {
         let icon = panelSymbol(p.isPeak ? "sun.max" : "moon", color: color)
         icon.symbolConfiguration = .init(pointSize: 11.5, weight: .medium)
         row.addArrangedSubview(icon)
-        row.addArrangedSubview(panelLabel(p.badge, size: 12, bold: true, color: .white))
+        row.addArrangedSubview(panelLabel(p.badge, size: 12, bold: true, color: title))
         row.addArrangedSubview(panelLabel("模型 " + p.discount, size: 12, bold: true, color: color))
         row.addArrangedSubview(panelSpacer())
-        let change = panelLabel(next, size: panelContentWidth < 320 ? 10.5 : 11.5, color: GLMFlowPalette.secondary)
+        let change = panelLabel(next, size: panelContentWidth < 320 ? 10.5 : 11.5, color: secondary)
         change.maximumNumberOfLines = 1
         change.lineBreakMode = .byTruncatingTail
         row.addArrangedSubview(change)
-        let arrow = panelSymbol(s.flowPeakExpanded ? "chevron.up" : "chevron.down", color: GLMFlowPalette.secondary)
+        let arrow = panelSymbol(s.flowPeakExpanded ? "chevron.up" : "chevron.down", color: secondary)
         arrow.symbolConfiguration = .init(pointSize: 9, weight: .medium)
         row.addArrangedSubview(arrow)
         button.addSubview(row)
@@ -216,7 +220,7 @@ extension AppDelegate {
         addCardContent(button, to: card)
         if s.flowPeakExpanded {
             addCardContent(panelLabel("北京时间周一至周五 14:00–18:00 按原价计费，其余时间（含周末）享 5 折。余额已计入折扣。",
-                                      size: 11.5, color: GLMFlowPalette.secondary), to: card)
+                                      size: 11.5, color: secondary), to: card)
         }
         return card
     }

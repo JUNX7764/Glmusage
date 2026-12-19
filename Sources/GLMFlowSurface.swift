@@ -28,7 +28,7 @@ final class GLMFlowHeaderBackdrop: NSView {
 }
 
 struct GLMFlowSurface {
-    enum Kind { case quota, peak, section }
+    enum Kind { case quota, attachedPeak, section }
     let kind: Kind
     let top: CGFloat
     let bottom: CGFloat
@@ -43,8 +43,9 @@ struct GLMFlowSurface {
         case .quota:
             kind = .quota; top = 7; bottom = 12; rule = false
         case .peak:
-            kind = .peak; top = 5; bottom = s.flowPeakExpanded ? 13 : 5
-            rule = true
+            kind = s.peakFollowsQuota ? .attachedPeak : .section
+            top = 5; bottom = s.flowPeakExpanded ? 13 : 5
+            rule = kind == .attachedPeak || s.drawsSectionRule(before: id)
         default:
             kind = .section
             top = id == .daily && s.structure.dailyExpanded ? 13 : 8
@@ -98,13 +99,13 @@ final class GLMFlowSurfaceView: NSView {
             // 让大面积光晕无缝过渡到固定页眉。
             NSGradient(starting: Palette.header, ending: Palette.header.withAlphaComponent(0))?
                 .draw(from: .zero, to: NSPoint(x: 0, y: 45), options: [])
-        case .peak:
+        case .attachedPeak:
             Palette.base.setFill()
             bounds.fill()
         case .section: break
         }
         if surface.rule {
-            let color = surface.kind == .peak ? Palette.divider : NSColor.labelColor.withAlphaComponent(0.13)
+            let color = surface.kind == .attachedPeak ? Palette.divider : NSColor.labelColor.withAlphaComponent(0.13)
             (surface.increasedContrast ? color.withAlphaComponent(0.40) : color).setFill()
             NSRect(x: Palette.inset, y: 0, width: max(0, bounds.width - 2 * Palette.inset), height: 1).fill()
         }

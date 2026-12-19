@@ -60,10 +60,18 @@ extension GLMPanelSnapshot {
 
     var continuousBody: Bool { isFlow && !isSecondaryPage && !displayedCards.isEmpty }
 
+    private func previousCard(before id: GLMPanelCardID) -> GLMPanelCardID? {
+        let cards = displayedCards
+        guard let i = cards.firstIndex(of: id), i > 0 else { return nil }
+        return cards[i - 1]
+    }
+
+    /// 概览和明细可能顺序不同。峰谷只在紧接额度时延续额度底色。
+    var peakFollowsQuota: Bool { previousCard(before: .peak) == .quota }
+
     func drawsSectionRule(before id: GLMPanelCardID) -> Bool {
-        guard let i = displayedCards.firstIndex(of: id), i > 0 else { return false }
-        let previous = displayedCards[i - 1]
-        return previous != .quota && previous != .peak
+        guard let previous = previousCard(before: id) else { return false }
+        return previous != .quota && !(previous == .peak && peakFollowsQuota)
     }
 }
 
