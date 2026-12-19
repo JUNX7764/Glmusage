@@ -17,18 +17,30 @@ final class GLMDailyChartCanvas: NSView {
     private var trackingArea: NSTrackingArea?
     private var clickOrigin: NSPoint?
 
+    // 点击后仍接收方向键，但只有键盘导航需要显示系统焦点框。
+    var showsKeyboardFocus: Bool {
+        get { focusRingType != .none }
+        set {
+            guard newValue != showsKeyboardFocus else { return }
+            focusRingType = newValue ? .default : .none
+            noteFocusRingMaskChanged()
+        }
+    }
     override var acceptsFirstResponder: Bool { true }
-    override var focusRingMaskBounds: NSRect { bounds }
-    override func drawFocusRingMask() { NSBezierPath(roundedRect: bounds, xRadius: 3, yRadius: 3).fill() }
+    override var focusRingMaskBounds: NSRect { showsKeyboardFocus ? bounds : .zero }
+    override func drawFocusRingMask() {
+        guard showsKeyboardFocus else { return }
+        NSBezierPath(roundedRect: bounds, xRadius: 3, yRadius: 3).fill()
+    }
     override func becomeFirstResponder() -> Bool {
-        let accepted = super.becomeFirstResponder()
-        if accepted { noteFocusRingMaskChanged() }
-        return accepted
+        guard super.becomeFirstResponder() else { return false }
+        showsKeyboardFocus = (window?.keyViewSelectionDirection ?? .directSelection) != .directSelection
+        return true
     }
     override func resignFirstResponder() -> Bool {
-        let accepted = super.resignFirstResponder()
-        if accepted { noteFocusRingMaskChanged() }
-        return accepted
+        guard super.resignFirstResponder() else { return false }
+        showsKeyboardFocus = false
+        return true
     }
 
     /// 当前全部日桶（只读暴露给区块视图与离线测试）
@@ -130,6 +142,7 @@ final class GLMDailyChartCanvas: NSView {
     }
 
     override func mouseDown(with event: NSEvent) {
+        showsKeyboardFocus = false   // 已经通过 Tab 聚焦时，点击不会重新触发 becomeFirstResponder
         let point = convert(event.locationInWindow, from: nil)
         clickOrigin = point
         select(dayIndex(atX: point.x))
@@ -162,9 +175,12 @@ final class GLMDailyChartCanvas: NSView {
 
     override func keyDown(with event: NSEvent) {
         switch event.keyCode {
-        case 123: select(selectedIndex - 1)   // ←
-        case 124: select(selectedIndex + 1)   // →
-        case 49: toggleBaseline()             // Space 固定/取消基准日
+        case 123, 124:
+            showsKeyboardFocus = true
+            select(selectedIndex + (event.keyCode == 123 ? -1 : 1))
+        case 49:
+            showsKeyboardFocus = true
+            toggleBaseline()
         case 53: if !cancelComparison() { super.keyDown(with: event) }
         default: super.keyDown(with: event)
         }
@@ -187,8 +203,13 @@ final class GLMDailyChartCanvas: NSView {
         return true
     }
 
-    @objc func exitComparison() {
+    fileprivate func restoreFocusAfterComparison() {
         window?.makeFirstResponder(self)
+        showsKeyboardFocus = NSApp.currentEvent?.type == .keyDown
+    }
+
+    @objc func exitComparison() {
+        restoreFocusAfterComparison()
         cancelComparison()
     }
 
@@ -329,7 +350,7 @@ final class GLMComparisonStrip: NSView {
         ])
         canvas.onComparisonChange = { [weak self, weak canvas] text in
             if text == nil, let window = exit.window, window.firstResponder === exit {
-                window.makeFirstResponder(canvas)
+                canvas?.restoreFocusAfterComparison()
             }
             self?.metrics.isHidden = text != nil
             label.isHidden = text == nil
@@ -511,7 +532,7 @@ final class GLMDailyUsageSectionView: NSView {
         // 默认选中最新一日（含今日窗口下即今日，未走完的部分累计），即使数据缺失也展示该日状态；
         // 面板打开期间重建保留选择。
         let defaultIndex = selectedIndex ?? buckets.count - 1
-        canvas.focusRingType = .default
+        canvas.focusRingType = .none
         canvas.identifier = NSUserInterfaceItemIdentifier("GLMRole.daily.canvas")   // 稳定身份：焦点恢复/键盘链定位
         canvas.onSelect = { [weak self] index in
             self?.syncSelection(index)

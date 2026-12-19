@@ -23,7 +23,7 @@ extension AppDelegate {
             canvas.window?.firstResponder === canvas
         } ?? false
         historyCanvasForFocus = nil
-        let savedFocusRole = capturePanelFocusRole()
+        let savedFocus = capturePanelFocus()
         let savedPosition = positionForLayout(next: s)
         if !s.showingFailureDetails { showingFailureDetails = false }
         let root = panelRoot
@@ -143,7 +143,7 @@ extension AppDelegate {
         if restoreHistoryFocus, let canvas = historyCanvasForFocus {
             canvas.window?.makeFirstResponder(canvas)
         }
-        restorePanelFocus(savedFocusRole)
+        restorePanelFocus(savedFocus)
         // 快照基准与计数器：树与快照在此对齐（面板关闭期间的变化由 rebuildPanel/togglePanel 补建）
         lastPanelSnapshot = s
         panelDirty = false
@@ -166,7 +166,7 @@ extension AppDelegate {
             return
         }
         let savedPosition = positionForLayout(next: new)
-        let savedFocusRole = capturePanelFocusRole()
+        let savedFocus = capturePanelFocus()
         var changed = false
         for id in GLMPanelCardID.allCases where old.cardDiffers(from: new, id: id) {
             if replacePanelCard(id, with: new) { changed = true }
@@ -188,7 +188,7 @@ extension AppDelegate {
         panelDirty = false
         guard changed else { return }
         if !new.isSecondaryPage { wirePanelFocusChain(new) }
-        restorePanelFocus(savedFocusRole)
+        restorePanelFocus(savedFocus)
         finishPanelLayout(position: savedPosition, reason: "update")
         }
     }
@@ -229,23 +229,30 @@ extension AppDelegate {
 
     /// 逐卡替换/重开面板后的焦点恢复：按稳定标识在新树中找回等价视图。
     /// 替换后旧视图 window == nil，必须在新树里找，而不是保存视图引用。
-    private func capturePanelFocusRole() -> String? {
+    private struct PanelFocus {
+        let role: String
+        let dailyKeyboardFocus: Bool
+    }
+
+    private func capturePanelFocus() -> PanelFocus? {
         guard let window = panelController.view.window else { return nil }
         var view = window.firstResponder as? NSView
         while let current = view {
             if let raw = current.identifier?.rawValue,
                Self.panelFocusStablePrefixes.contains(where: { raw.hasPrefix($0) }) {
-                return raw
+                return PanelFocus(role: raw, dailyKeyboardFocus: (current as? GLMDailyChartCanvas)?.showsKeyboardFocus == true)
             }
             view = current.superview
         }
         return nil
     }
 
-    private func restorePanelFocus(_ role: String?) {
-        guard let role, let window = panelController.view.window else { return }
-        if let target = findPanelView(panelController.view, identifier: role), window.firstResponder !== target {
-            window.makeFirstResponder(target)
+    private func restorePanelFocus(_ focus: PanelFocus?) {
+        guard let focus, let window = panelController.view.window,
+              let target = findPanelView(panelController.view, identifier: focus.role) else { return }
+        if window.firstResponder !== target { window.makeFirstResponder(target) }
+        if window.firstResponder === target, let canvas = target as? GLMDailyChartCanvas {
+            canvas.showsKeyboardFocus = focus.dailyKeyboardFocus
         }
     }
 

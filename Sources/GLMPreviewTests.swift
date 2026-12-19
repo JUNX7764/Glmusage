@@ -1541,12 +1541,20 @@ extension AppDelegate {
         guard window.firstResponder === newCanvas else {
             fail("focus not restored into replaced card (firstResponder=\(String(describing: window.firstResponder)))")
         }
+        guard newCanvas.focusRingType == .none, newCanvas.focusRingMaskBounds.isEmpty else {
+            fail("replacing the chart introduced a focus ring")
+        }
         assertNoHoverResidue("after daily card replace")
         // F. 替换后强制刷新 tracking area（87bf270 自查路径）仍无 hover 残留
         for view in allViews(panelController.view) {
             (view as? GLMPanelAction)?.updateTrackingAreas()
         }
         assertNoHoverResidue("after tracking refresh")
+        newCanvas.showsKeyboardFocus = true
+        rebuildPanel(force: true)
+        guard let rebuilt = findDailyCanvas(panelController.view), rebuilt !== newCanvas,
+              window.firstResponder === rebuilt, rebuilt.focusRingType == .default,
+              !rebuilt.focusRingMaskBounds.isEmpty else { fail("rebuild lost keyboard focus cue") }
         print("GLM panel perf test: PASS (unchanged-skip, per-card replace, closed-period dirty + open-fresh, reading-anchor reopen/move/hide, focus restore, no hover residue, structural rebuild)")
         exit(0)
     }
@@ -1861,6 +1869,9 @@ extension AppDelegate {
             guard reached else {
                 fail("canvas not reachable via Tab within 20 hops (firstResponder=\(String(describing: window.firstResponder)), isKeyWindow=\(window.isKeyWindow))")
             }
+            guard canvas.focusRingType == .default, !canvas.focusRingMaskBounds.isEmpty else {
+                fail("Tab did not show the keyboard focus cue")
+            }
             print("GLM_DAILY_TEST tab-reachable: PASS")
             fflush(stdout)
         }
@@ -1896,6 +1907,10 @@ extension AppDelegate {
         func press(_ type: NSEvent.EventType, _ day: Int) {
             sendMouse(type, atViewPoint: NSPoint(x: canvas.bounds.width / 30 * (CGFloat(day) + 0.5), y: canvas.bounds.midY))
         }
+        func verifyPointerFocus(_ step: String) {
+            guard window.firstResponder === canvas, canvas.focusRingType == .none,
+                  canvas.focusRingMaskBounds.isEmpty else { fail("unexpected mouse focus ring: \(step)") }
+        }
         var initialPlot = NSRect.zero
         var initialHeight: CGFloat = 0
         func checkComparisonLayout(_ active: Bool) {
@@ -1914,13 +1929,16 @@ extension AppDelegate {
             press(.leftMouseDown, 12)
             press(.leftMouseDragged, 20)
             verify("drag-select", index: 20)
+            verifyPointerFocus("drag after Tab")
             press(.leftMouseUp, 20)
             guard canvas.baselineDayForTesting == nil else { fail("drag fixed a baseline") }
+            guard window.makeFirstResponder(nil), window.firstResponder !== canvas else { fail("clear chart focus") }
             press(.leftMouseDown, 22)
             press(.leftMouseUp, 22)
         }
         steps.append {
             verify("click-select-and-fix-baseline", index: 22)
+            verifyPointerFocus("click")
             guard canvas.baselineDayForTesting == buckets[22].day,
                   !comparisonLabel.isHidden, comparisonLabel.stringValue.contains("已固定") else {
                 fail("click did not fix baseline")
@@ -1930,6 +1948,16 @@ extension AppDelegate {
             press(.leftMouseDragged, 23)
             verify("drag-compare", index: 23)
             guard comparisonLabel.stringValue.contains("→") else { fail("drag did not preserve comparison") }
+            verifyPointerFocus("compare")
+            if let arg = CommandLine.arguments.firstIndex(of: "--preview-daily-focus-shot"),
+               CommandLine.arguments.indices.contains(arg + 1) {
+                dailyCard.layoutSubtreeIfNeeded()
+                guard let image = dailyCard.bitmapImageRepForCachingDisplay(in: dailyCard.bounds) else { fail("daily screenshot") }
+                dailyCard.cacheDisplay(in: dailyCard.bounds, to: image)
+                guard let data = image.representation(using: .png, properties: [:]) else { fail("daily screenshot encoding") }
+                do { try data.write(to: URL(fileURLWithPath: CommandLine.arguments[arg + 1]), options: .atomic) }
+                catch { fail("daily screenshot write") }
+            }
             press(.leftMouseDragged, 22)
             press(.leftMouseUp, 22)
             guard canvas.baselineDayForTesting == buckets[22].day else { fail("drag back cancelled baseline") }
@@ -1945,17 +1973,22 @@ extension AppDelegate {
             guard canvas.baselineDayForTesting == nil, window.firstResponder === canvas else {
                 fail("exit comparison button did not cancel and restore focus")
             }
+            verifyPointerFocus("exit comparison")
             checkComparisonLayout(false)
-            print("GLM_DAILY_TEST click-baseline-toggle, drag, exit, stable-layout: PASS")
+            print("GLM_DAILY_TEST click, drag and exit keep focus without a ring: PASS")
         }
         steps.append {
-            _ = window.makeFirstResponder(canvas)
             guard canvas === window.firstResponder else {
                 fail("canvas first responder")
             }
             sendKey(123)   // ←
         }
-        steps.append { verify("key-left", index: 21) }
+        steps.append {
+            verify("key-left", index: 21)
+            guard canvas.focusRingType == .default, !canvas.focusRingMaskBounds.isEmpty else {
+                fail("keyboard focus cue missing after switching back from mouse")
+            }
+        }
         steps.append { sendKey(124) }   // →
         steps.append { sendKey(124) }   // →
         steps.append {
