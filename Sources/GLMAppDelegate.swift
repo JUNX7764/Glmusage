@@ -53,6 +53,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     var savedPanelReadingPosition: GLMPanelReadingPosition?
     var panelConfigured = false
     var previewWindow: NSWindow?
+    var previewScene = GLMPreviewScene.ordinary
+    var showcase: Bool {
+        preview && !previewPopover && (CommandLine.arguments.contains("--preview-demo") ||
+            Bundle.main.object(forInfoDictionaryKey: "GLMPreviewDemo") as? Bool == true)
+    }
     weak var activeScroll: NSScrollView?
     var tokenExpanded: Bool { panelLayout.expandedSections.contains(.usage) }
     var expandedModelWindows: Set<Int> = []
@@ -122,6 +127,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         invalidateManualRefreshSession()
         planDisplayOwner = nil
         resetCardSession = nil
+        inventory.clearSession()
+        resetDetailsExpanded = nil
         usage = UsageData()
         fiveHourLastOK = nil; weekLastOK = nil
         tokensTodayLastOK = nil; tokens7dLastOK = nil; tokens30dLastOK = nil
@@ -154,6 +161,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     // 三个周期窗一次读齐，周期切换不重读；读取失败保留旧快照并置异常态，绝不静默造 0。
     var localModelStats: [GLMLocalModelStats.Period: GLMLocalModelStats.Snapshot] = [:]
     var localModelStatsError: String?
+    var localModelStatsLastOK: Date?
     // 两卡周期选择相互独立（默认近 7 天）；会话内记忆、不落盘，对齐「用量情况」状态不持久化的现状
     var speedStatsPeriod = GLMLocalModelStats.Period.sevenDays
     var cacheStatsPeriod = GLMLocalModelStats.Period.sevenDays
@@ -162,6 +170,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     // 面板九张内容卡的显隐与纵向顺序；preview 进程强制默认基线且不落盘生产偏好
     var panelLayout = GLMPanelLayout.load()
     var showingCardSettings = false
+    var showingFailureDetails = false
+    var resetDetailsExpanded: Bool?
+    var inventory = GLMResetInventoryState()
+    var returnReadingPosition: GLMPanelReadingPosition?
+    var layoutGeneration = 0
     weak var cardSettingsEditor: GLMCardSettingsView?
 
     // —— 面板增量渲染（2026-11-21 性能加固）——
@@ -292,6 +305,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             }
             rebuildPanel()
             statusItem.button?.title = "GLM 预览"
+            if showcase {
+                configureShowcaseWindow()
+                localClickMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+                    guard let self, event.window === self.previewWindow, event.keyCode == 53 else { return event }
+                    if !self.handlePanelEscape() { self.previewWindow?.performClose(nil) }
+                    return nil
+                }
+            }
             if previewPopover && CommandLine.arguments.contains("--preview-popover-ui") {
                 let window = NSWindow(contentRect: NSRect(x: 100, y: 100, width: 300, height: 60), styleMask: [.titled, .closable], backing: .buffered, defer: false)
                 window.title = "GLM 弹出层测试"
@@ -351,6 +372,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
                         RunLoop.main.add(hoverTimer, forMode: .default)
                     }
                 }
+            }
+            if showcase, CommandLine.arguments.contains("--preview-demo-test") {
+                let test = Timer(timeInterval: 0.6, repeats: false) { [weak self] _ in self?.testShowcase() }
+                RunLoop.main.add(test, forMode: .default)
             }
             if CommandLine.arguments.contains("--preview-update-test") {
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.7) { [weak self] in self?.testUpdatePreview() }
@@ -570,15 +595,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     }
 
     func renderBar(force: Bool = false) {
-        let peak = Peak.evaluate()
-        let fiveRemaining = usage.fiveHour?.usedRemainingRatio
-        let weekRemaining = usage.week?.usedRemainingRatio
+        guard !showcase else { return }
+        let now = Date()
+        let peak = Peak.evaluate(at: now)
+        let notice = GLMResetCardPresentation.menuBarNotice(
+            cards: usage.resetCardsError == CredStore.newCredentialMessage ? nil : usage.resetCards,
+            fiveHourFresh: !fiveHourCardsStale && usage.fiveHourCardsError == nil && !inventory.awaiting.contains(.fiveHour),
+            weekFresh: !weekCardsStale && usage.weekCardsError == nil && !inventory.awaiting.contains(.week), now: now)
+        func liveRemaining(_ entry: LimitEntry?) -> Double? {
+            if let reset = entry?.reset, reset <= now { return nil }
+            return entry?.usedRemainingRatio
+        }
+        let fiveRemaining = liveRemaining(usage.fiveHour)
+        let weekRemaining = liveRemaining(usage.week)
         let marks1 = [peak.emoji, fiveHourStale ? "⚠️" : nil].compactMap { $0 }
         let marks2: [String] = weekStale ? ["⚠️"] : []
+        let mutedFive = fiveHourStale || usage.fiveHourError != nil || usage.fiveHourWarning != nil
+        let mutedWeek = weekStale || usage.weekError != nil || usage.weekWarning != nil
         let line1 = StackImage.Line(badge: marks1.joined(), label: "5H",
-                                    value: Fmt.pct(fiveRemaining), remaining: fiveRemaining)
+                                    value: Fmt.pct(fiveRemaining), remaining: fiveRemaining, muted: mutedFive)
         let line2 = StackImage.Line(badge: marks2.joined(), label: "7D",
-                                    value: Fmt.pct(weekRemaining), remaining: weekRemaining)
+                                    value: Fmt.pct(weekRemaining), remaining: weekRemaining, muted: mutedWeek)
         let appearance = statusItem.button?.effectiveAppearance ?? NSApp.effectiveAppearance
         let dark = isDark(appearance)
         barThemeDark = dark
@@ -592,9 +629,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         if UpdateProgressController.shared.isActive {
             toolTip += " · \(UpdateProgressController.shared.statusLine)"
         }
+        if let notice { toolTip = notice + "\n" + toolTip }
         let renderKey = BarRenderKey(line1: line1, line2: line2, dark: dark, toolTip: toolTip)
         if force || statusItem.button?.image == nil || renderKey != lastBarRenderKey {
-            statusItem.button?.image = StackImage.make(line1: line1, line2: line2)
+            statusItem.button?.image = StackImage.make(line1: line1, line2: line2, expiringCard: notice != nil)
+            let spokenFive = (mutedFive ? "上次 " : "") + line1.value
+            let spokenWeek = (mutedWeek ? "上次 " : "") + line2.value
+            statusItem.button?.setAccessibilityLabel("GLM 余额，5 小时 \(spokenFive)，7 天 \(spokenWeek)" + (notice.map { "，" + $0 } ?? ""))
             statusItem.button?.title = ""
             statusItem.button?.toolTip = toolTip
             lastBarRenderKey = renderKey
@@ -711,6 +752,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     }
 
     @objc func togglePanel() {
+        if showcase { previewWindow?.makeKeyAndOrderFront(nil); return }
         if popover.isShown {
             // hover 打开且未固定：首次点击转常开（pin，Status Trio 语义，防误关），不关闭
             if panelPresentedByHover {
@@ -761,6 +803,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     /// 原位恢复面板展示反馈，避免触发额外网络刷新。
     private func openPanel(byHover: Bool, refreshData: Bool = true) {
         panelPresentedByHover = byHover
+        resetDetailsExpanded = nil
         dailySelectedIndex = nil
         dailyBaselineDay = nil
         if !preview && refreshData { refresh(tokens: false); checkForUpdate() }
@@ -840,6 +883,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         return true
     }
 
+    func handlePanelEscape() -> Bool {
+        if showingCardSettings {
+            if cardSettingsEditor?.cancelDrag() != true { finishCardSettings() }
+            return true
+        }
+        if showingFailureDetails {
+            toggleFailureDetails()
+            return true
+        }
+        return cancelDailyComparisonForEscape()
+    }
+
+    @objc func toggleFailureDetails() {
+        showingFailureDetails.toggle()
+        rebuildPanel(force: true)
+    }
+
     func installClickMonitors() {
         removeClickMonitors()
         globalClickMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] _ in
@@ -855,8 +915,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             guard let self = self, self.popover.isShown else { return event }
             if event.type == .keyDown {
                 if event.keyCode == 53 {
-                    if self.showingCardSettings, self.cardSettingsEditor?.cancelDrag() == true { return nil }
-                    if self.cancelDailyComparisonForEscape() { return nil }
+                    if self.handlePanelEscape() { return nil }
                     self.popover.performClose(nil); return nil
                 }
                 return event
@@ -881,12 +940,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
 
     func popoverWillClose(_ notification: Notification) {
         // 只记录卡片 ID 和滚动几何；hover 的临时打开不会丢失此前主动阅读位置。
-        if !panelPresentedByHover { savedPanelReadingPosition = capturePanelReadingPosition() }
+        if !panelPresentedByHover {
+            savedPanelReadingPosition = returnReadingPosition ?? capturePanelReadingPosition()
+        }
+        layoutGeneration &+= 1
     }
 
     func popoverDidClose(_ notification: Notification) {
         updateConfirmation = nil
         showingCardSettings = false
+        showingFailureDetails = false
+        returnReadingPosition = nil
         panelPresentedByHover = false
         panelHoverController?.panelDidClose()
         removeClickMonitors()
@@ -1063,6 +1127,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
 
     @objc func onConnectPlan() {
         guard !connectingPlan else { return }
+        if showcase { setUpdateMessage("离线预览不连接账号", dismissAfter: 3); return }
         if !preview && CredStore.hasEnvironmentKey {
             setUpdateMessage("当前由 GLM_API_KEY 指定套餐，请先移除该环境变量再连接", dismissAfter: 6)
             presentPanelForFeedback(trigger: .modalReturn)
@@ -1157,6 +1222,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
 
     @objc func onRefresh() {
         if preview {
+            if showcase { simulateShowcaseRefresh(); return }
             if previewPopover {
                 // 离线预览走同一状态机：立即禁点，0.3s 完成双通道（不触网、不写生产 UserDefaults）。
                 guard let token = beginManualRefresh() else { return }
@@ -1204,6 +1270,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             return item
         }
 
+        if showcase {
+            addPreviewScenes(to: menu)
+            menu.addItem(.separator())
+        }
         menu.addItem(groupHeader("外观与布局"))
 
         let cards = NSMenuItem(title: "卡片显示与排序…", action: #selector(showCardSettings), keyEquivalent: "")
@@ -1253,13 +1323,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     }
 
     @objc func showPanelSettingsMenu(_ sender: NSButton) {
-        let hadMonitors = localClickMonitor != nil || globalClickMonitor != nil
+        let hadMonitors = !showcase && (localClickMonitor != nil || globalClickMonitor != nil)
         if hadMonitors { removeClickMonitors() }
         makePanelSettingsMenu().popUp(positioning: nil, at: NSPoint(x: sender.bounds.maxX, y: -6), in: sender)
         if hadMonitors && popover.isShown { installClickMonitors() }
     }
 
     @objc func showCardSettings() {
+        showingFailureDetails = false
         showingCardSettings = true
         rebuildPanel(force: true)
         // 打开设置页时接管焦点：否则焦点残留在 ⚙ 设置按钮上，Space 会再次弹出菜单，

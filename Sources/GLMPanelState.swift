@@ -33,9 +33,9 @@ extension AppDelegate {
         s.updateMessage = updateMessage
         // 主额度（7 天窗口）成功时间：GLMFreshness 失败时保留旧值，绝不把时间跳到失败时刻；
         // 修复连接时卡片会隐藏重复错误，底栏仍需独立反映刷新失败。
-        s.quotaLastOKText = Fmt.time(weekLastOK)
+        s.quotaLastOKText = weekLastOK.map { Fmt.lastOK($0) } ?? ""
         if let error = usage.weekError {
-            s.quotaFailure = "刷新失败：\(error) · 最后成功 \(Fmt.lastOK(weekLastOK))"
+            s.quotaFailure = "刷新失败：\(GLMRefreshFailureSummary.sanitized(error)) · 最后成功 \(Fmt.lastOK(weekLastOK))"
         }
         s.refreshInFlight = manualRefreshInFlight
         s.refreshBusy = manualRefreshState.showsBusy
@@ -51,7 +51,7 @@ extension AppDelegate {
                 window.percentText = Fmt.pct(ratio)
                 window.bandPercent = levels.band
                 window.barFill = levels.fill
-                window.remainingLine = "剩余 \(Fmt.credits(entry.remaining)) / \(Fmt.credits(entry.limit)) credits"
+                let balance = "\(Fmt.credits(entry.remaining)) / \(Fmt.credits(entry.limit)) 积分"
                 let fresh = !stale && error == nil && warning == nil
                 window.pacePermille = GLMPanelSnapshot.QuotaCard.Window.pace(
                     for: entry, now: now, fresh: fresh, kind: kind)
@@ -60,6 +60,17 @@ extension AppDelegate {
                     window.resetOriginalText = reset.originalTime
                     window.resetPhase = reset.phase
                 }
+                window.muted = !fresh || window.resetPhase == .elapsed
+                window.emphasized = !window.muted && manualRefreshReceipt?.changedWindows.contains(kind) == true
+                if window.resetPhase == .elapsed {
+                    window.remainingLine = "上次剩余 \(window.percentText) · \(balance)"
+                    window.resetText = "等待重置确认"
+                    window.percentText = "—"
+                    window.bandPercent = -1
+                    window.barFill = nil
+                } else {
+                    window.remainingLine = fresh ? balance : "上次剩余 " + balance
+                }
                 window.comparison = GLMQuotaPresentation.comparison(
                     percentText: window.percentText, pacePermille: window.pacePermille,
                     kind: kind, resetPhase: window.resetPhase)
@@ -67,7 +78,7 @@ extension AppDelegate {
             if needsPlanConnection && error == usage.quotaError {
                 if let last { window.lastOKLine = "上次更新 \(Fmt.lastOK(last))" }
             } else if let e = error {
-                window.errorLine = "刷新失败：\(e) · 最后成功 \(Fmt.lastOK(last))"
+                window.errorLine = "刷新失败：\(GLMRefreshFailureSummary.sanitized(e)) · 最后成功 \(Fmt.lastOK(last))"
             }
             window.warningLine = warning.map { "部分数据异常：\($0)" }
             if error == nil && stale { window.staleLine = "数据已过期 · 最后成功 \(Fmt.lastOK(last))" }
@@ -82,7 +93,7 @@ extension AppDelegate {
             s.quota.subscriptionLine = "套餐到期：\(sub.expireDate.map { Fmt.fullTime.string(from: $0) } ?? "暂无数据")"
         }
         if let error = subscriptionError {
-            s.quota.subscriptionErrorLine = "套餐刷新失败：\(error) · 最后成功 \(Fmt.lastOK(subscriptionLastOK))"
+            s.quota.subscriptionErrorLine = "套餐刷新失败：\(GLMRefreshFailureSummary.sanitized(error)) · 最后成功 \(Fmt.lastOK(subscriptionLastOK))"
         } else if subscriptionStale {
             s.quota.subscriptionStaleLine = "套餐数据已过期 · 最后成功 \(Fmt.lastOK(subscriptionLastOK))"
         }
@@ -91,35 +102,16 @@ extension AppDelegate {
         let peakInfo = Peak.display(at: peakNow)
         s.peak = .init(isPeak: peakInfo.isPeak, badge: peakInfo.badge, discount: peakInfo.discount,
                        nextLabel: peakInfo.nextLabel, nextTime: peakInfo.nextTime)
-        // 重置卡卡
-        s.resetCards.loginUnsupported = resetLoginUnsupported
-        s.resetCards.useButtonEnabled = !preview && !resetUseInFlight
-        if !resetLoginUnsupported {
-            if let count = usage.resetCards?.availableCount(now: now), count > 0 { s.resetCards.countText = "×\(count)" }
-            if let c = usage.resetCards {
-                for (name, dates) in [("5 小时卡", c.fiveHour), ("周卡", c.week)] {
-                    if let dates = dates {
-                        let available = GLMFreshness.availableCards(dates, now: now)
-                        if available.isEmpty { s.resetCards.rows.append(.init(name: name, detail: "暂无可用", warning: false)) }
-                        for d in available {
-                            s.resetCards.rows.append(.init(name: name, detail: "\(Fmt.expires(d)) 过期",
-                                                           warning: d.timeIntervalSinceNow <= 72 * 3600))
-                        }
-                    }
-                }
-            } else {
-                s.resetCards.emptyText = "暂无数据"
-            }
-            for (name, error, stale, last) in [("5 小时卡", usage.fiveHourCardsError, fiveHourCardsStale, fiveHourCardsLastOK),
-                                               ("周卡", usage.weekCardsError, weekCardsStale, weekCardsLastOK)] {
-                let message = error.map {
-                    "\(name)获取失败：\($0)（ZCode 登录态可能过期，打开 ZCode 后重试） · 最后成功 \(Fmt.lastOK(last))"
-                } ?? (stale ? "\(name)数据已过期 · 最后成功 \(Fmt.lastOK(last))" : nil)
-                if let message { s.resetCards.errorLines.append(message) }
-            }
-        } else {
-            s.resetCards.emptyText = "请在 ZCode 的「使用统计 → 编程套餐」查看和使用"
-        }
+        // 两类卡独立刷新；保留上次读数，同时只让新鲜数据参与到期提醒。
+        s.resetCards = GLMResetCardPresentation.make(
+            fiveHour: .init(dates: usage.resetCards?.fiveHour, error: usage.fiveHourCardsError,
+                            stale: fiveHourCardsStale, lastOK: fiveHourCardsLastOK,
+                            awaitingInventory: inventory.awaiting.contains(.fiveHour)),
+            week: .init(dates: usage.resetCards?.week, error: usage.weekCardsError,
+                        stale: weekCardsStale, lastOK: weekCardsLastOK,
+                        awaitingInventory: inventory.awaiting.contains(.week)),
+            now: now, expanded: resetDetailsExpanded, loginUnsupported: resetLoginUnsupported,
+            canUse: !preview && !resetUseInFlight)
         // 用量情况卡（三窗数值 + 明细 + 异常/过期行）
         let commonLocalFailure = [usage.tokensTodayError, usage.tokens7dError, usage.tokens30dError]
             .allSatisfy { $0 == GLMStartPlanUsage.readFailureMessage }
@@ -141,7 +133,7 @@ extension AppDelegate {
                 let lastSuccess = last.map { " · 最后成功 \(Fmt.lastOK($0))" } ?? ""
                 window.errorLine = "\(name)待更新 · 本机用量读取失败" + lastSuccess
             } else if let e = error {
-                window.errorLine = "\(name)刷新失败：\(e) · 最后成功 \(Fmt.lastOK(last))"
+                window.errorLine = "\(name)刷新失败：\(GLMRefreshFailureSummary.sanitized(e)) · 最后成功 \(Fmt.lastOK(last))"
             } else if stale {
                 window.staleLine = "\(name)数据已过期 · 最后成功 \(Fmt.lastOK(last))"
             }
@@ -178,19 +170,23 @@ extension AppDelegate {
             s.mcp.contentLine = usage.tools30d.map {
                 "网络搜索 \(Fmt.count($0.networkSearch)) 次 · 网页读取 \(Fmt.count($0.webRead)) 次"
             } ?? "暂无数据"
+        } else if let tools = usage.tools30d {
+            s.mcp.countText = "\(Fmt.count(tools.networkSearch + tools.webRead)) 次"
         }
         if needsPlanConnection && usage.toolsError == usage.quotaError {
             if toolsLastOK != nil { s.mcp.lastOKLine = "上次更新 \(Fmt.lastOK(toolsLastOK))" }
         } else if let e = usage.toolsError {
-            s.mcp.errorLine = "MCP 刷新失败：\(e) · 最后成功 \(Fmt.lastOK(toolsLastOK))"
+            s.mcp.errorLine = "MCP 刷新失败：\(GLMRefreshFailureSummary.sanitized(e)) · 最后成功 \(Fmt.lastOK(toolsLastOK))"
         } else if toolsStale {
             s.mcp.staleLine = "MCP 数据已过期 · 最后成功 \(Fmt.lastOK(toolsLastOK))"
         }
         // 模型速度 / 缓存命中卡
         func statsCard(_ id: GLMPanelCardID, period: GLMLocalModelStats.Period) -> GLMPanelSnapshot.StatsCard {
             var card = GLMPanelSnapshot.StatsCard(period: period, errorLine: localModelStatsError)
-            // 即使失败也构造旧快照行：单项失败仍优先显示错误，多项汇总后可继续展示旧值。
-            guard panelLayout.expandedDetails.contains(id) else { return card }
+            guard panelLayout.expandedDetails.contains(id) else {
+                card.summary = card.foldedSummary(for: id, snapshot: localModelStats[period])
+                return card
+            }
             guard let snapshot = localModelStats[period] else {
                 card.contentLine = "暂无数据"
                 return card
@@ -224,7 +220,7 @@ extension AppDelegate {
         // 多通道失败只在 footer 集中展示完整原因；卡片保留旧值和“未更新”状态，不重复刷屏。
         if let summary = GLMRefreshFailureSummary(items: currentRefreshFailureItems()) {
             s.failureSummary = summary
-            s.quotaFailure = nil
+            s.showingFailureDetails = showingFailureDetails && !showingCardSettings
             if usage.fiveHourError != nil {
                 s.quota.fiveHour.errorLine = nil
                 s.quota.fiveHour.lastOKLine = "未更新 · 最后成功 \(Fmt.lastOK(fiveHourLastOK))"
@@ -237,7 +233,7 @@ extension AppDelegate {
                 s.quota.subscriptionErrorLine = nil
                 s.quota.subscriptionStaleLine = "套餐未更新 · 最后成功 \(Fmt.lastOK(subscriptionLastOK))"
             }
-            s.resetCards.errorLines = []
+            s.resetCards.errorLines = []  // 仅移除重复原因，各卡种的 statusLines 仍在原位
             if commonLocalFailure { s.usage.pendingLine = nil }
             if usage.tokensTodayError != nil {
                 s.usage.today.errorLine = nil
@@ -255,8 +251,10 @@ extension AppDelegate {
                 s.mcp.errorLine = nil
                 s.mcp.lastOKLine = "MCP 未更新 · 最后成功 \(Fmt.lastOK(toolsLastOK))"
             }
-            s.speed.errorLine = nil
-            s.cache.errorLine = nil
+            if localModelStatsError != nil {
+                s.speed.errorLine = "本机统计未更新"
+                s.cache.errorLine = "本机统计未更新"
+            }
         }
         return s
     }
@@ -277,8 +275,11 @@ extension AppDelegate {
         add("今日 Token", usage.tokensTodayError, tokensTodayLastOK)
         add("近 7 天 Token", usage.tokens7dError, tokens7dLastOK)
         add("近 30 天 Token", usage.tokens30dError, tokens30dLastOK)
+        if usage.dailyTokensError != usage.tokens30dError || dailyLastOK != tokens30dLastOK {
+            add("每日用量", usage.dailyTokensError, dailyLastOK)
+        }
         add("MCP", usage.toolsError, toolsLastOK)
-        add("本机统计", localModelStatsError, nil)
+        add("本机统计", localModelStatsError, localModelStatsLastOK)
         add("套餐", usage.subscriptionError, subscriptionLastOK)
         return items
     }

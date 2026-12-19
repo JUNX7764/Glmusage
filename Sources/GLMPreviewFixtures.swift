@@ -41,7 +41,7 @@ extension AppDelegate {
         fiveHourLastOK = now; weekLastOK = now; tokensTodayLastOK = now; tokens7dLastOK = now; tokens30dLastOK = now; toolsLastOK = now; fiveHourCardsLastOK = now; weekCardsLastOK = now
         dailyLastOK = now   // 预览每日桶视为新鲜，避免误显「待更新」
         subscriptionLastOK = now
-        if CommandLine.arguments.contains("--preview-quota-pace") {
+        if showcase || CommandLine.arguments.contains("--preview-quota-pace") {
             // 同一张卡呈现比匀速多、少两种状态。
             usage.fiveHour = LimitEntry(label: "5 小时窗口", isFiveHour: true, limit: 10000, used: 1800,
                                         remaining: 8200, usedRatio: 0.18, reset: now.addingTimeInterval(10800))
@@ -97,7 +97,7 @@ extension AppDelegate {
         usage.dailyTokens = (newZCode && empty) || CommandLine.arguments.contains("--preview-daily-unavailable")
             ? nil : previewDailyBuckets()
         // 头部邮箱预览（假数据；生产邮箱只来自现有凭据库且不可得即隐藏）
-        if CommandLine.arguments.contains("--preview-email") {
+        if showcase || CommandLine.arguments.contains("--preview-email") {
             usage.accountEmailIsZCode = CommandLine.arguments.contains("--preview-email-zcode")
             usage.accountEmail = CommandLine.arguments.contains("--preview-email-long")
                 ? "long-username.glm.account@example-mail.cn" : "preview@example.com"
@@ -140,13 +140,54 @@ extension AppDelegate {
             .sevenDays: stats7d,
             .thirtyDays: stats7d
         ]
+        localModelStatsLastOK = now
         if empty {
+            localModelStatsLastOK = nil
             localModelStats = [:]
             localModelStatsError = nil
         }
         if CommandLine.arguments.contains("--preview-errors") {
             localModelStatsError = "模拟本机数据读取失败"
         }
+        if showcase {
+            // 演示时三个汇总周期要可区分，今日总量与日图一致。
+            let today = usage.dailyTokens?.last?.tokens ?? 0
+            func totals(days: Int, calls: Double) -> ModelUsage {
+                let sum = usage.dailyTokens?.suffix(days).compactMap { $0.tokens }.reduce(0, +) ?? today
+                return ModelUsage(totalTokens: sum, totalCalls: calls,
+                                  byModel: [("GLM-5.3-Flash", sum * 0.7), ("glm-5.3-flashx", sum * 0.3)])
+            }
+            usage.tokensToday = totals(days: 1, calls: 142)
+            usage.tokens7d = totals(days: 7, calls: 721)
+            usage.tokens30d = totals(days: 30, calls: 3024)
+        }
+        if CommandLine.arguments.contains("--preview-reset-expiring") { previewScene = .expiring }
+        if CommandLine.arguments.contains("--preview-reset-none") { previewScene = .empty }
+        if CommandLine.arguments.contains("--preview-reset-waiting") { previewScene = .waiting }
+        if CommandLine.arguments.contains("--preview-failures") { previewScene = .failures }
+        switch previewScene {
+        case .ordinary: break
+        case .expiring:
+            usage.resetCards = ResetCards(fiveHour: [now.addingTimeInterval(84600), now.addingTimeInterval(604800)],
+                                          week: [now.addingTimeInterval(1920), now.addingTimeInterval(216000)])
+        case .empty:
+            usage.resetCards = ResetCards(fiveHour: [], week: [])
+        case .waiting:
+            usage.week?.reset = now.addingTimeInterval(-10)
+        case .failures:
+            let earlier = now.addingTimeInterval(-300)
+            weekLastOK = earlier
+            fiveHourCardsLastOK = earlier
+            tokensTodayLastOK = earlier
+            usage.weekError = "模拟网络超时"
+            usage.fiveHourCardsError = "模拟 ZCode 登录过期"
+            usage.tokensTodayError = "模拟统计服务暂时不可用"
+        }
+        if CommandLine.arguments.contains("--preview-compare") {
+            dailyBaselineDay = usage.dailyTokens?.dropFirst(22).first?.day
+            dailySelectedIndex = 25
+        }
+        if CommandLine.arguments.contains("--preview-show-failures") { showingFailureDetails = true }
     }
 
     /// 合成每日桶（仅预览/离线测试）：确定性伪随机高度 + 固定零日/缺日位点，

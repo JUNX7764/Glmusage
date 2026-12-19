@@ -85,8 +85,8 @@ enum GLMRemainingColor {
     }
 }
 final class GLMPanelCard: NSView {
-    static let contentInset: CGFloat = 14
-    static let verticalInset: CGFloat = 12
+    static let contentInset: CGFloat = 10
+    static let verticalInset: CGFloat = 8
     static let cornerRadius: CGFloat = 12
 
     let material: GLMPanelMaterial
@@ -219,63 +219,19 @@ final class GLMAccentDotView: NSView {
     override func viewDidChangeEffectiveAppearance() { super.viewDidChangeEffectiveAppearance(); needsDisplay = true }
 }
 
-// 峰谷卡状态胶囊：非高峰绿 / 高峰低饱和暖色，浅底深字（色值与 GLMRemainingColor 同源，共用其动态色解码）
-// 主题绿 accent 统一在此定义，全面板所有绿色元素（图标/count badge/token 列/subtle 按钮/prominent 按钮）均引用此值
+// 面板强调色仅用于重要数值、操作和选中状态。
 enum GLMPeakTint {
-    static var accent: NSColor { GLMRemainingColor.dynamic(0x96CDA7, 0x3E8660) }   // 主题绿：折扣数字、非高峰胶囊、图标 tint、按钮底色
-    static var warm: NSColor { GLMRemainingColor.dynamic(0xE5A37D, 0xB46539) }     // 低饱和暖色：高峰胶囊
+    static var accent: NSColor { GLMRemainingColor.dynamic(0x96CDA7, 0x3E8660) }
+    static var warm: NSColor { GLMRemainingColor.dynamic(0xE5A37D, 0xB46539) }
     // prominent 按钮深色底（与 accent 同色系，更深）
     static var prominentFill: NSColor { NSColor(srgbRed: 0.04, green: 0.32, blue: 0.22, alpha: 1) }
 }
 
-// 只读胶囊，不接收鼠标事件；底色与文字色在 updateLayer 内按当前外观解析，明暗切换即时生效
-final class GLMPeakBadge: NSView {
-    private let textField: NSTextField
-    private let dotView = NSView()
-    let isPeak: Bool
-
-    init(isPeak: Bool, text: String) {
-        self.isPeak = isPeak
-        textField = NSTextField(labelWithString: text)
-        textField.font = .systemFont(ofSize: 10, weight: .semibold)
-        super.init(frame: .zero)
-        translatesAutoresizingMaskIntoConstraints = false
-        wantsLayer = true
-        layer?.cornerRadius = 8.5
-        layer?.masksToBounds = true
-        dotView.translatesAutoresizingMaskIntoConstraints = false
-        dotView.wantsLayer = true
-        dotView.layer?.cornerRadius = 2.5
-        addSubview(dotView)
-        textField.translatesAutoresizingMaskIntoConstraints = false
-        addSubview(textField)
-        NSLayoutConstraint.activate([
-            dotView.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 8),
-            dotView.centerYAnchor.constraint(equalTo: textField.centerYAnchor),
-            dotView.widthAnchor.constraint(equalToConstant: 5),
-            dotView.heightAnchor.constraint(equalToConstant: 5),
-            textField.topAnchor.constraint(equalTo: topAnchor, constant: 2.5),
-            textField.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -2.5),
-            textField.leadingAnchor.constraint(equalTo: dotView.trailingAnchor, constant: 4),
-            textField.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -8)
-        ])
-        setAccessibilityLabel(isPeak ? "当前高峰，积分全价" : "当前非高峰，积分 5 折")
+extension GLMPanelSnapshot.QuotaCard.Window {
+    var detailColor: NSColor {
+        guard let delta = comparison?.difference, delta != 0 else { return .labelColor }
+        return delta > 0 ? GLMPeakTint.accent : GLMPeakTint.warm
     }
-
-    required init?(coder: NSCoder) { fatalError() }
-    override var wantsUpdateLayer: Bool { true }
-
-    override func updateLayer() {
-        effectiveAppearance.performAsCurrentDrawingAppearance {
-            let dark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
-            let tint = isPeak ? GLMPeakTint.warm : GLMPeakTint.accent
-            layer?.backgroundColor = tint.withAlphaComponent(dark ? 0.16 : 0.13).cgColor
-            dotView.layer?.backgroundColor = tint.cgColor
-            textField.textColor = tint
-        }
-    }
-
-    override func viewDidChangeEffectiveAppearance() { super.viewDidChangeEffectiveAppearance(); needsDisplay = true }
 }
 
 final class GLMQuotaBar: NSView {
@@ -361,7 +317,7 @@ final class GLMQuotaBar: NSView {
         var fill = track
         fill.size.width = 0
         if let remaining, remaining > 0 {
-            GLMRemainingColor.color(remaining).setFill()
+            (windowSnapshot.muted ? NSColor.secondaryLabelColor : GLMRemainingColor.color(remaining)).setFill()
             fill.size.width = track.width * CGFloat(min(1, remaining))
             NSBezierPath(roundedRect: fill, xRadius: radius, yRadius: radius).fill()
         }
@@ -389,7 +345,7 @@ final class GLMQuotaBar: NSView {
 
         if let gap = GLMQuotaBarGeometry.comparisonGapFrame(
             width: bounds.width, remaining: remaining, pacePermille: pacePermille, showsDetail: showsDetail) {
-            GLMPeakTint.accent.setFill()
+            windowSnapshot.detailColor.setFill()
             backingAlignedRect(gap, options: .alignAllEdgesNearest).fill()
         }
 

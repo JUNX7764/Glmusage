@@ -45,7 +45,7 @@ if CommandLine.arguments.contains("--peak-test") {
 if let i = CommandLine.arguments.firstIndex(of: "--preview-menubar"), CommandLine.arguments.count > i + 1 {
     let line1 = StackImage.Line(badge: "🔥", label: "5H", value: "88%", remaining: 0.88)
     let line2 = StackImage.Line(badge: "", label: "7D", value: "45%", remaining: 0.45)
-    let img = StackImage.make(line1: line1, line2: line2)
+    let img = StackImage.make(line1: line1, line2: line2, expiringCard: CommandLine.arguments.contains("--preview-reset-expiring"))
     if let tiff = img.tiffRepresentation, let rep = NSBitmapImageRep(data: tiff),
        let png = rep.representation(using: .png, properties: [:]) {
         let path = CommandLine.arguments[i + 1]

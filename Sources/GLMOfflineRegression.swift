@@ -20,6 +20,7 @@ enum GLMOfflineRegression {
             try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
             defer { try? FileManager.default.removeItem(at: root) }
             let now = Date(timeIntervalSince1970: 1_800_000_000)
+            try testResetCardPresentation(now: now)
 
             for flag in ["--preview", "--preview-screenshot", "--preview-update-test", "--preview-quota-history",
                          "--preview-background=solid", "--preview-future"] {
@@ -97,6 +98,9 @@ enum GLMOfflineRegression {
                        && GLMRefreshReceipt.comparing(before: receiptBefore,
                        after: receiptBaseline(3, 75, 60), hasFailures: true) == nil,
                        "receipt must require same connection, valid windows and no failures")
+            try expect(GLMRefreshReceipt.comparing(before: receiptBefore,
+                       after: receiptBaseline(3, 75, 55), hasFailures: false)?.changedWindows == [.fiveHour, .sevenDay],
+                       "both changed percentages must be emphasized")
             let sensitiveFailure = GLMRefreshFailureItem(category: "5H 额度",
                 error: "Authorization: Bearer fixture-secret", lastSuccess: "12:00")
             let ordinaryFailure = GLMRefreshFailureItem(category: "MCP", error: "模拟失败", lastSuccess: nil)
@@ -1190,15 +1194,15 @@ enum GLMOfflineRegression {
 
                 let saved = GLMQuotaPresentation.comparison(
                     percentText: "82%", pacePermille: 600, kind: .fiveHour, resetPhase: .scheduled)
-                try expect(saved?.difference == 22 && saved?.detailText == "还可用 4 小时 6 分 · 节余 22%",
+                try expect(saved?.difference == 22 && saved?.detailText == "折合 4 小时 6 分 · 比匀速多 22 个百分点",
                            "five-hour allowance and savings")
                 let ahead = GLMQuotaPresentation.comparison(
                     percentText: "32%", pacePermille: 500, kind: .sevenDay, resetPhase: .scheduled)
-                try expect(ahead?.difference == -18 && ahead?.detailText == "还可用 2 天 6 小时 · 超前消耗 18%",
+                try expect(ahead?.difference == -18 && ahead?.detailText == "折合 2 天 6 小时 · 比匀速少 18 个百分点",
                            "seven-day allowance and ahead consumption")
                 try expect(GLMQuotaPresentation.comparison(
                     percentText: "50%", pacePermille: 500, kind: .fiveHour,
-                    resetPhase: .scheduled)?.detailText == "还可用 2 小时 30 分 · 进度正常",
+                    resetPhase: .scheduled)?.detailText == "折合 2 小时 30 分 · 进度正常",
                            "normal pace and hour/minute rounding")
                 try expect(GLMQuotaPresentation.comparison(
                     percentText: "<1%", pacePermille: 600, kind: .fiveHour, resetPhase: .scheduled) == nil
@@ -1292,7 +1296,7 @@ enum GLMOfflineRegression {
             try expect(baseSnapshot != dataSnapshot && !baseSnapshot.containsStructuralChange(to: dataSnapshot),
                        "footer delayed-busy state captured")
             dataSnapshot = baseSnapshot
-            dataSnapshot.refreshReceipt = GLMRefreshReceipt(text: "额度无变化", changedWindow: nil)
+            dataSnapshot.refreshReceipt = GLMRefreshReceipt(text: "额度无变化", changedWindows: [])
             try expect(baseSnapshot != dataSnapshot && !baseSnapshot.containsStructuralChange(to: dataSnapshot),
                        "footer refresh receipt captured")
             dataSnapshot = baseSnapshot

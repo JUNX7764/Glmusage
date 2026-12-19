@@ -13,6 +13,8 @@ extension AppDelegate {
     func bindResetCardSession(_ session: String) {
         guard resetCardSession != session else { return }
         resetCardSession = session
+        inventory.clearSession()
+        resetDetailsExpanded = nil
         usage.resetCards = nil
         usage.fiveHourCardsError = nil; usage.weekCardsError = nil; usage.resetCardsError = nil
         fiveHourCardsLastOK = nil; weekCardsLastOK = nil
@@ -28,6 +30,7 @@ extension AppDelegate {
                 if let self {
                     if let results {
                         self.localModelStats = results
+                        self.localModelStatsLastOK = Date()
                         self.localModelStatsError = nil
                     } else {
                         self.localModelStatsError = "本机数据读取失败"
@@ -115,8 +118,9 @@ extension AppDelegate {
             let remaining = reset.timeIntervalSince(now)
             guard remaining > 0, remaining <= kind.duration else { return nil }
             let ratio = entry.usedRemainingRatio
-            guard ratio.isFinite, (0...1).contains(ratio) else { return nil }
-            return .init(remainingPercent: Int((ratio * 100).rounded()), resetAt: reset)
+            guard ratio.isFinite, (0...1).contains(ratio),
+                  let percent = Int(Fmt.pct(ratio).dropLast()) else { return nil }
+            return .init(remainingPercent: percent, resetAt: reset)
         }
         return .init(connection: planConnectionGeneration,
             fiveHour: window(usage.fiveHour, usage.fiveHourError, usage.fiveHourWarning, fiveHourLastOK, .fiveHour),
@@ -243,7 +247,7 @@ extension AppDelegate {
 
         // 各通道完成即在主线程应用，不能让本机库或其他慢请求拖住已完成的数据。
         // 每次提交都核对连接，避免旧连接的在途回调污染新连接。
-        func submit(_ section: SlowSection, resetSession: String? = nil) {
+        func submit(_ section: SlowSection, resetSession: String? = nil, inventoryRevision: UInt64? = nil) {
             DispatchQueue.main.async { [weak self] in
                 defer { group.leave() }
                 guard let self else { return }
@@ -267,7 +271,15 @@ extension AppDelegate {
                         return
                     }
                 }
-                self.applySlowRefresh(accumulator.snapshot(), section: section)
+                let response = accumulator.snapshot()
+                if let inventoryRevision {
+                    guard self.inventory.revision == inventoryRevision else {
+                        retryResetSessionAfterFinish = true
+                        return
+                    }
+                    self.inventory.received(response, revision: inventoryRevision)
+                }
+                self.applySlowRefresh(response, section: section)
             }
         }
 
@@ -327,6 +339,7 @@ extension AppDelegate {
         if let (jwt, maas) = resetCredential.tokens {
             let resetSession = GLMResetIdentity.session(jwt: jwt, maas: maas)
             bindResetCardSession(resetSession)
+            let inventoryRevision = inventory.revision
             group.enter()
             Fetcher.fetchResetCards(jwt: jwt, maas: maas) { r in
                 accumulator.update { current in
@@ -336,7 +349,7 @@ extension AppDelegate {
                     let errors = [r.fiveHourError, r.weekError].compactMap { $0 }
                     current.resetCardsError = errors.isEmpty ? nil : errors.joined(separator: "; ")
                 }
-                submit(.cards, resetSession: resetSession)
+                submit(.cards, resetSession: resetSession, inventoryRevision: inventoryRevision)
             }
         } else {
             accumulator.update { current in

@@ -5,7 +5,7 @@ enum GLMPanelCardID: String, CaseIterable, Codable {
 
     var title: String {
         switch self {
-        case .quota: return "用量进度"
+        case .quota: return "剩余额度"
         case .peak: return "峰谷状态"
         case .resetCards: return "重置卡"
         case .usage: return "用量情况"
@@ -248,7 +248,6 @@ final class GLMCardSettingsView: NSView, NSTableViewDataSource, NSTableViewDeleg
     private let onDone: () -> Void
     let table = GLMCardSettingsTableView()
     private var resetButton: NSButton!
-    private var backButton: NSButton!
     private var doneButton: NSButton!
     private var layoutBeforeReset: GLMPanelLayout?
     private var drag: Drag?
@@ -279,25 +278,19 @@ final class GLMCardSettingsView: NSView, NSTableViewDataSource, NSTableViewDeleg
 
         let title = NSTextField(labelWithString: "卡片显示与排序")
         title.font = .systemFont(ofSize: 13, weight: .semibold)
-        let hint = NSTextField(labelWithString: "勾选显示；拖动手柄或使用箭头调整顺序，Esc 取消拖动")
+        let hint = NSTextField(wrappingLabelWithString: "拖动或用箭头排序，Esc 取消拖动。改动自动保存。")
         hint.font = .systemFont(ofSize: 10)
         hint.textColor = .secondaryLabelColor
         let reset = NSButton(title: "恢复默认卡片布局", target: self, action: #selector(resetLayout))
         reset.identifier = NSUserInterfaceItemIdentifier("CardResetOrUndo")
         reset.isEnabled = layout != .default
-        // 「返回」与「完成」同为退出设置页回面板：改动经 onChange 即时生效，无可丢弃的待定修改，
-        // 因此语义相同；保留两个出口是降低「完成=提交」的心理负担，视觉上用默认灰底区别于蓝色主按钮。
-        let back = NSButton(title: "返回", target: self, action: #selector(back))
-        back.bezelStyle = .rounded
-        back.controlSize = .regular
         let done = NSButton(title: "完成", target: self, action: #selector(done))
         done.keyEquivalent = "\r"
         done.bezelStyle = .rounded
         done.controlSize = .regular
         self.resetButton = reset
-        self.backButton = back
         self.doneButton = done
-        let actions = NSStackView(views: [reset, NSView(), back, done])
+        let actions = NSStackView(views: [reset, NSView(), done])
         actions.orientation = .horizontal
         actions.alignment = .centerY
 
@@ -313,6 +306,7 @@ final class GLMCardSettingsView: NSView, NSTableViewDataSource, NSTableViewDeleg
             stack.bottomAnchor.constraint(equalTo: bottomAnchor),
             stack.leadingAnchor.constraint(equalTo: leadingAnchor),
             stack.trailingAnchor.constraint(equalTo: trailingAnchor),
+            hint.widthAnchor.constraint(equalTo: stack.widthAnchor),
             table.widthAnchor.constraint(equalTo: stack.widthAnchor),
             table.heightAnchor.constraint(equalToConstant: CGFloat(GLMPanelCardID.allCases.count) * 36),
             actions.widthAnchor.constraint(equalTo: stack.widthAnchor)
@@ -327,7 +321,7 @@ final class GLMCardSettingsView: NSView, NSTableViewDataSource, NSTableViewDeleg
         wireKeyLoop()
     }
 
-    /// 设置页 key view loop：表格 → 每行复选框 → 上移/下移 → 恢复默认 → 返回 → 完成 → 回到表格。
+    /// 设置页 key view loop：表格 → 每行复选框 → 上移/下移 → 恢复默认 → 完成 → 回到表格。
     /// 不接线时 Space 会落到进入设置页前的残留焦点（如「···」按钮），把菜单再弹出来并关掉 transient Popover。
     private func wireKeyLoop() {
         var chain: [NSView] = [table]
@@ -338,7 +332,6 @@ final class GLMCardSettingsView: NSView, NSTableViewDataSource, NSTableViewDeleg
             chain.append(rowView.downButton)
         }
         chain.append(resetButton)
-        chain.append(backButton)
         chain.append(doneButton)
         for (current, next) in zip(chain, chain.dropFirst()) {
             current.nextKeyView = next
@@ -379,7 +372,6 @@ final class GLMCardSettingsView: NSView, NSTableViewDataSource, NSTableViewDeleg
         }
         commit()
     }
-    @objc private func back() { onDone() }
     @objc private func done() { onDone() }
 
     func numberOfRows(in tableView: NSTableView) -> Int { layout.order.count }
