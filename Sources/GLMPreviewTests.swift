@@ -975,14 +975,14 @@ extension AppDelegate {
         restoreDefaultPanelLayout()
         guard cardOrder() == expectedDefault, panelLayout.expandedDetails.isEmpty else { fail("restore default \(cardOrder())") }
         // 统一 ⚙ 菜单：原生子菜单、卡片设置、通用开关和退出，背景选择仍即时生效。
-        let panelMenu = makePanelSettingsMenu()
-        let menuTitles = panelMenu.items.map(\.title)
+        let menuItems = makePanelSettingsMenu().items
+        let menuTitles = menuItems.map(\.title)
         guard menuTitles == ["外观与布局", "面板样式\t经典", "背景样式\t\(backgroundStyle.title)", "卡片显示与排序…",
                              "", "通用设置", "悬停自动展开", "悬停时隐藏账号信息", "开机自启", "", "退出 GlmUsage"],
-              panelMenu.items[4].isSeparatorItem, panelMenu.items[9].isSeparatorItem,
-              panelMenu.items.allSatisfy({ $0.view == nil && $0.image == nil })
+              menuItems[4].isSeparatorItem, menuItems[9].isSeparatorItem,
+              menuItems.allSatisfy({ $0.view == nil && $0.image == nil })
         else { fail("panel menu structure \(menuTitles)") }
-        let styleRows = panelMenu.items[1...2].compactMap(\.attributedTitle)
+        let styleRows = menuItems[1...2].compactMap(\.attributedTitle)
         guard styleRows.count == 2, styleRows[0].size().width == styleRows[1].size().width,
               styleRows.allSatisfy({ row in
                   let paragraph = row.attribute(.paragraphStyle, at: 0, effectiveRange: nil) as? NSParagraphStyle
@@ -991,7 +991,7 @@ extension AppDelegate {
                   guard let name, let value else { return false }
                   return paragraph?.tabStops.first?.alignment == .right && value.pointSize < name.pointSize
               }) else { fail("settings style columns") }
-        guard let backgroundMenu = panelMenu.items[2].submenu,
+        guard let backgroundMenu = menuItems[2].submenu,
               backgroundMenu.items.filter({ $0.state == .on }).map({ $0.representedObject as? String }) == [backgroundStyle.rawValue]
         else { fail("background submenu selection") }
         guard backgroundMenu.items.map(\.title).contains("纯色") else { fail("solid background missing") }
@@ -1000,11 +1000,11 @@ extension AppDelegate {
             selectBackgroundStyle(item)
             guard backgroundStyle == style else { fail("background selection \(style.rawValue)") }
         }
-        guard panelMenu.items[3].isEnabled, panelMenu.items[3].action == #selector(showCardSettings) else { fail("settings entry disabled outside settings") }
-        guard !panelMenu.items[0].isEnabled, !panelMenu.items[5].isEnabled else { fail("group headers must be disabled") }
-        guard panelMenu.items[8].state == (isLoginItemEnabled() ? .on : .off) else { fail("login item state must reflect plist") }
-        guard panelMenu.items[10].action == #selector(onQuit), panelMenu.items[10].keyEquivalent == "q",
-              panelMenu.items[10].keyEquivalentModifierMask == .command else { fail("menu quit wiring") }
+        guard menuItems[3].isEnabled, menuItems[3].action == #selector(showCardSettings) else { fail("settings entry disabled outside settings") }
+        guard !menuItems[0].isEnabled, !menuItems[5].isEnabled else { fail("group headers must be disabled") }
+        guard menuItems[8].state == (isLoginItemEnabled() ? .on : .off) else { fail("login item state must reflect plist") }
+        guard menuItems[10].action == #selector(onQuit), menuItems[10].keyEquivalent == "q",
+              menuItems[10].keyEquivalentModifierMask == .command else { fail("menu quit wiring") }
         // 底栏单行化：版本胶囊 / 更新时间 / 刷新按钮标识齐备，退出按钮移除（退出仅存 ⚙ 菜单）
         func allFooterButtons() -> [NSButton] { allViews(panelFooterSlot).compactMap { $0 as? NSButton } }
         guard let versionPill = allFooterButtons().first(where: { $0.identifier?.rawValue == "GLMRole.footer.version" }),

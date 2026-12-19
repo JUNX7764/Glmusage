@@ -1347,15 +1347,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     func makePanelSettingsMenu() -> NSMenu {
         let menu = NSMenu()
         menu.autoenablesItems = false
+        let labelFont = NSFont.menuFont(ofSize: 0)
         // 为缩进的勾选列预留空间，避免切换悬停开关后菜单边缘和箭头左右跳动。
-        menu.minimumWidth = NSFont.menuFont(ofSize: 0).pointSize * 20
+        menu.minimumWidth = labelFont.pointSize * 20
 
-        // 禁用分组标题：小字次级色、无 action、不可点无高亮
-        func groupHeader(_ title: String) -> NSMenuItem {
-            let item = NSMenuItem(title: title, action: nil, keyEquivalent: "")
+        func addHeader(_ title: String) {
+            let item = menu.addItem(withTitle: title, action: nil, keyEquivalent: "")
             item.isEnabled = false
             item.attributedTitle = NSAttributedString(string: title, attributes: [
                 .font: NSFont.systemFont(ofSize: 11, weight: .semibold), .foregroundColor: NSColor.secondaryLabelColor])
+        }
+
+        func addAction(_ title: String, _ action: Selector, key: String = "") -> NSMenuItem {
+            let item = menu.addItem(withTitle: title, action: action, keyEquivalent: key)
+            item.target = self
             return item
         }
 
@@ -1363,54 +1368,29 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             addPreviewScenes(to: menu)
             menu.addItem(.separator())
         }
-        menu.addItem(groupHeader("外观与布局"))
-        menu.addItem(designMenuItem())
-
-        let background = styleMenuItem("背景样式", value: backgroundStyle.title)
-        let backgroundMenu = NSMenu()
-        backgroundMenu.autoenablesItems = false
-        for style in GLMPanelBackgroundStyle.allCases {
-            let unavailable = style == .liquidGlass && !Self.supportsLiquidGlass
-            let item = NSMenuItem(title: unavailable ? "液态玻璃（需 macOS 26+）" : style.title, action: #selector(selectBackgroundStyle(_:)), keyEquivalent: "")
-            item.target = self; item.representedObject = style.rawValue; item.state = style == backgroundStyle ? .on : .off; item.isEnabled = !unavailable
-            backgroundMenu.addItem(item)
-        }
-        background.submenu = backgroundMenu
-        menu.addItem(background)
-
-        let cards = NSMenuItem(title: "卡片显示与排序…", action: #selector(showCardSettings), keyEquivalent: "")
-        cards.target = self
+        addHeader("外观与布局")
+        addStyleMenuItems(to: menu, labelFont: labelFont)
+        let cards = addAction("卡片显示与排序…", #selector(showCardSettings))
         cards.isEnabled = !showingCardSettings
-        menu.addItem(cards)
 
-        menu.addItem(NSMenuItem.separator())
+        menu.addItem(.separator())
+        addHeader("通用设置")
+        let hoverEnabled = panelHoverEnabled
+        let hover = addAction("悬停自动展开", #selector(toggleHoverPanel))
+        hover.state = hoverEnabled ? .on : .off
 
-        menu.addItem(groupHeader("通用设置"))
-
-        let hover = NSMenuItem(title: "悬停自动展开", action: #selector(toggleHoverPanel), keyEquivalent: "")
-        hover.target = self
-        hover.state = panelHoverEnabled ? .on : .off
-        menu.addItem(hover)
-
-        let privacy = NSMenuItem(title: "悬停时隐藏账号信息", action: #selector(toggleHoverPrivacy), keyEquivalent: "")
-        privacy.target = self
+        let privacy = addAction("悬停时隐藏账号信息", #selector(toggleHoverPrivacy))
         privacy.indentationLevel = 1
-        privacy.isEnabled = panelHoverEnabled
+        privacy.isEnabled = hoverEnabled
         privacy.state = hoverAccountMaskEnabled ? .on : .off
         privacy.toolTip = "仅悬停临时打开时匿名显示；点击固定后恢复真实账号信息"
-        menu.addItem(privacy)
 
-        let loginItem = NSMenuItem(title: "开机自启", action: #selector(onToggleLoginFromMenu(_:)), keyEquivalent: "")
-        loginItem.target = self
-        loginItem.state = isLoginItemEnabled() ? .on : .off
-        menu.addItem(loginItem)
+        let login = addAction("开机自启", #selector(onToggleLoginFromMenu(_:)))
+        login.state = isLoginItemEnabled() ? .on : .off
 
-        menu.addItem(NSMenuItem.separator())
-
-        let quit = NSMenuItem(title: "退出 GlmUsage", action: #selector(onQuit), keyEquivalent: "q")
-        quit.target = self
+        menu.addItem(.separator())
+        let quit = addAction("退出 GlmUsage", #selector(onQuit), key: "q")
         quit.keyEquivalentModifierMask = .command
-        menu.addItem(quit)
         return menu
     }
 

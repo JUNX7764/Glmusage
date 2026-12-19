@@ -81,42 +81,59 @@ extension GLMPanelSnapshot {
 }
 
 extension AppDelegate {
-    /// 两行共用右对齐制表位，按最长选项留宽。箭头、高亮和键盘导航仍由 NSMenu 绘制和处理。
-    func styleMenuItem(_ title: String, value: String) -> NSMenuItem {
-        let labelFont = NSFont.menuFont(ofSize: 0)
+    private var canSwitchPanelDesign: Bool {
+        !showingCardSettings && !showingFailureDetails && updateConfirmation == nil
+    }
+
+    func addStyleMenuItems(to menu: NSMenu, labelFont: NSFont) {
+        let designTitle = "面板样式"
+        let backgroundTitle = "背景样式"
         let valueFont = NSFont.menuFont(ofSize: labelFont.pointSize - 1)
         let options = GLMPanelDesign.allCases.map(\.title) + GLMPanelBackgroundStyle.allCases.map(\.title)
         func widest(_ strings: [String], font: NSFont) -> CGFloat {
             strings.map { ($0 as NSString).size(withAttributes: [.font: font]).width }.max() ?? 0
         }
-        let end = ceil(widest(["面板样式", "背景样式"], font: labelFont) + 32 + widest(options, font: valueFont))
+        // 两行共用按最长选项计算的制表位，切换样式时保持当前值右边缘不动。
+        let end = ceil(widest([designTitle, backgroundTitle], font: labelFont) + 32 + widest(options, font: valueFont))
         let paragraph = NSMutableParagraphStyle()
         paragraph.tabStops = [NSTextTab(textAlignment: .right, location: end, options: [:])]
-        let text = NSMutableAttributedString(string: title + "\t", attributes: [.font: labelFont])
-        text.append(NSAttributedString(string: value, attributes: [
-            .font: valueFont, .foregroundColor: NSColor.secondaryLabelColor]))
-        text.addAttribute(.paragraphStyle, value: paragraph, range: NSRange(location: 0, length: text.length))
-        let item = NSMenuItem(title: title, action: nil, keyEquivalent: "")
-        item.attributedTitle = text
-        return item
-    }
 
-    func designMenuItem() -> NSMenuItem {
-        let root = styleMenuItem("面板样式", value: panelDesign.title)
-        root.isEnabled = !showingCardSettings && !showingFailureDetails && updateConfirmation == nil
-        let menu = NSMenu()
+        func addSubmenu(_ title: String, value: String, enabled: Bool = true) -> NSMenu {
+            let text = NSMutableAttributedString(string: title + "\t", attributes: [.font: labelFont])
+            text.append(NSAttributedString(string: value, attributes: [
+                .font: valueFont, .foregroundColor: NSColor.secondaryLabelColor]))
+            text.addAttribute(.paragraphStyle, value: paragraph, range: NSRange(location: 0, length: text.length))
+            let item = menu.addItem(withTitle: title, action: nil, keyEquivalent: "")
+            item.attributedTitle = text
+            item.isEnabled = enabled
+            let submenu = NSMenu()
+            item.submenu = submenu
+            return submenu
+        }
+
+        let designs = addSubmenu(designTitle, value: panelDesign.title, enabled: canSwitchPanelDesign)
         for design in GLMPanelDesign.allCases {
-            let item = menu.addItem(withTitle: design.title, action: #selector(selectDesign(_:)), keyEquivalent: "")
+            let item = designs.addItem(withTitle: design.title, action: #selector(selectDesign(_:)), keyEquivalent: "")
             item.target = self
             item.representedObject = design.rawValue
             item.state = design == panelDesign ? .on : .off
         }
-        root.submenu = menu
-        return root
+
+        let backgrounds = addSubmenu(backgroundTitle, value: backgroundStyle.title)
+        backgrounds.autoenablesItems = false
+        for style in GLMPanelBackgroundStyle.allCases {
+            let unavailable = style == .liquidGlass && !Self.supportsLiquidGlass
+            let title = unavailable ? "液态玻璃（需 macOS 26+）" : style.title
+            let item = backgrounds.addItem(withTitle: title, action: #selector(selectBackgroundStyle(_:)), keyEquivalent: "")
+            item.target = self
+            item.representedObject = style.rawValue
+            item.state = style == backgroundStyle ? .on : .off
+            item.isEnabled = !unavailable
+        }
     }
 
     @objc func selectDesign(_ item: NSMenuItem) {
-        guard !showingCardSettings, !showingFailureDetails, updateConfirmation == nil,
+        guard canSwitchPanelDesign,
               let raw = item.representedObject as? String, let next = GLMPanelDesign(rawValue: raw),
               next != panelDesign else { return }
         if panelDesign == .classic { classicReadingPosition = capturePanelReadingPosition() }

@@ -46,8 +46,14 @@ extension AppDelegate {
             else { fail("key event \(code) without focus") }
             NSApp.sendEvent(event)
         }
+        func designMenuItem() -> NSMenuItem {
+            guard let item = makePanelSettingsMenu().item(withTitle: "面板样式\t" + panelDesign.title) else {
+                fail("missing panel design menu")
+            }
+            return item
+        }
         func select(_ design: GLMPanelDesign) {
-            guard let sub = makePanelSettingsMenu().item(withTitle: "面板样式\t" + panelDesign.title)?.submenu,
+            guard let sub = designMenuItem().submenu,
                   sub.items.map(\.title) == ["经典", "流光 · 探索版"],
                   sub.items.filter({ $0.state == .on }).map(\.title) == [panelDesign.title],
                   let entry = sub.item(withTitle: design.title), let action = entry.action,
