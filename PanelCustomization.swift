@@ -91,8 +91,8 @@ struct GLMPanelLayout: Equatable {
         return Self(order: result, hidden: savedHidden.intersection(known))
     }
 
-    static func decode(_ data: Data?) -> Self {
-        guard let data, let stored = try? JSONDecoder().decode(Stored.self, from: data) else { return .default }
+    static func decode(_ data: Data?, fallback: Self = .default) -> Self {
+        guard let data, let stored = try? JSONDecoder().decode(Stored.self, from: data) else { return fallback }
         var layout = normalized(order: stored.order.compactMap(GLMPanelCardID.init),
                                 hidden: Set(stored.hidden.compactMap(GLMPanelCardID.init)))
         // 旧版已保存的布局保持原有展开状态。新用户和恢复默认从折叠状态开始。
@@ -120,9 +120,9 @@ struct GLMPanelLayout: Equatable {
         decode(defaults.data(forKey: defaultsKey))
     }
 
-    func save(to defaults: UserDefaults = .standard) {
+    func save(to defaults: UserDefaults = .standard, key: String = Self.defaultsKey) {
         guard let data = try? encoded() else { return }
-        defaults.set(data, forKey: Self.defaultsKey)
+        defaults.set(data, forKey: key)
     }
 }
 
@@ -244,6 +244,7 @@ final class GLMCardSettingsView: NSView, NSTableViewDataSource, NSTableViewDeleg
         var active = false
     }
     private(set) var layout: GLMPanelLayout
+    private let defaultLayout: GLMPanelLayout
     private let onChange: (GLMPanelLayout) -> Void
     private let onDone: () -> Void
     let table = GLMCardSettingsTableView()
@@ -256,8 +257,9 @@ final class GLMCardSettingsView: NSView, NSTableViewDataSource, NSTableViewDeleg
     /// 打开设置页时的初始焦点视图：Space 等按键应作用于设置控件，而不是残留的上一次点击目标。
     var initialKeyView: NSView { table }
 
-    init(layout: GLMPanelLayout, onChange: @escaping (GLMPanelLayout) -> Void, onDone: @escaping () -> Void) {
+    init(layout: GLMPanelLayout, defaultLayout: GLMPanelLayout = .default, onChange: @escaping (GLMPanelLayout) -> Void, onDone: @escaping () -> Void) {
         self.layout = layout
+        self.defaultLayout = defaultLayout
         self.onChange = onChange
         self.onDone = onDone
         super.init(frame: .zero)
@@ -283,7 +285,7 @@ final class GLMCardSettingsView: NSView, NSTableViewDataSource, NSTableViewDeleg
         hint.textColor = .secondaryLabelColor
         let reset = NSButton(title: "恢复默认卡片布局", target: self, action: #selector(resetLayout))
         reset.identifier = NSUserInterfaceItemIdentifier("CardResetOrUndo")
-        reset.isEnabled = layout != .default
+        reset.isEnabled = layout != defaultLayout
         let done = NSButton(title: "完成", target: self, action: #selector(done))
         done.keyEquivalent = "\r"
         done.bezelStyle = .rounded
@@ -355,7 +357,7 @@ final class GLMCardSettingsView: NSView, NSTableViewDataSource, NSTableViewDeleg
         cancelDrag()
         resetButton.title = layoutBeforeReset == nil ? "恢复默认卡片布局" : "撤销恢复"
         resetButton.setAccessibilityLabel(resetButton.title)
-        resetButton.isEnabled = layoutBeforeReset != nil || layout != .default
+        resetButton.isEnabled = layoutBeforeReset != nil || layout != defaultLayout
         table.reloadData()
         wireKeyLoop()
         onChange(layout)
@@ -366,9 +368,9 @@ final class GLMCardSettingsView: NSView, NSTableViewDataSource, NSTableViewDeleg
             layout = previous
             layoutBeforeReset = nil
         } else {
-            guard layout != .default else { return }
+            guard layout != defaultLayout else { return }
             layoutBeforeReset = layout
-            layout = .default
+            layout = defaultLayout
         }
         commit()
     }

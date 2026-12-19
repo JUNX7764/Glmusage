@@ -10,6 +10,9 @@ extension AppDelegate {
         let resetLoginUnsupported = usage.resetCardsError == CredStore.newCredentialMessage
         var s = GLMPanelSnapshot()
         // 结构层
+        s.design = panelDesign
+        s.flowDetails = flowDetails
+        s.flowPeakExpanded = flowPeakExpanded
         s.layout = panelLayout
         s.showingCardSettings = showingCardSettings
         s.updateProgressActive = UpdateProgressController.shared.isActive
@@ -166,6 +169,16 @@ extension AppDelegate {
         }
         s.history.status = historyNotes.isEmpty ? nil : historyNotes.joined(separator: " · ")
         // MCP 工具卡
+        if s.isFlow, let tools = usage.tools30d, usage.toolsError == nil, !toolsStale,
+           tools.networkSearch + tools.webRead > 0 {
+            let total = tools.networkSearch + tools.webRead
+            if mcpExpanded {
+                s.mcp.rows = [("网络搜索", tools.networkSearch), ("网页读取", tools.webRead)].map { name, calls in
+                    let share = calls / total
+                    return .init(name: name, statA: "\(Fmt.count(calls)) 次", statB: Fmt.pct(share), ratio: share)
+                }
+            } else { s.mcp.searchShare = tools.networkSearch / total }
+        }
         if mcpExpanded {
             s.mcp.contentLine = usage.tools30d.map {
                 "网络搜索 \(Fmt.count($0.networkSearch)) 次 · 网页读取 \(Fmt.count($0.webRead)) 次"
@@ -185,6 +198,9 @@ extension AppDelegate {
             var card = GLMPanelSnapshot.StatsCard(period: period, errorLine: localModelStatsError)
             guard panelLayout.expandedDetails.contains(id) else {
                 card.summary = card.foldedSummary(for: id, snapshot: localModelStats[period])
+                if s.isFlow, id == .cache, card.errorLine == nil {
+                    card.hitRate = localModelStats[period]?.overall?.cacheHitRate
+                }
                 return card
             }
             guard let snapshot = localModelStats[period] else {
@@ -205,11 +221,13 @@ extension AppDelegate {
                 }
                 if let overall = snapshot.overall {
                     let stat = GLMLocalModelStats.cacheStat(overall)
-                    card.rows.append(.init(name: "整体", statA: stat.hit, statB: stat.input))
+                    card.rows.append(.init(name: "整体", statA: stat.hit, statB: stat.input,
+                                            ratio: s.isFlow && card.errorLine == nil ? overall.cacheHitRate : nil))
                 }
                 card.rows += rows.map {
                     let stat = GLMLocalModelStats.cacheStat($0)
-                    return .init(name: $0.name, statA: stat.hit, statB: stat.input)
+                    return .init(name: $0.name, statA: stat.hit, statB: stat.input,
+                                 ratio: s.isFlow && card.errorLine == nil ? $0.cacheHitRate : nil)
                 }
             }
             return card

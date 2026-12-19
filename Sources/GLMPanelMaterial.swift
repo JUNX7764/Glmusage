@@ -146,16 +146,19 @@ final class GLMPanelMaterialFace: NSView {
     private var glass: AnyObject?
     private var glassContent: NSView?
 
-    init(material: GLMPanelMaterial) {
+    private let continuous: Bool
+
+    init(material: GLMPanelMaterial, continuous: Bool = false) {
         self.material = material
-        rim = material.isLiquid && !material.increasedContrast ? (CAGradientLayer(), CAShapeLayer()) : nil
+        self.continuous = continuous
+        rim = !continuous && material.isLiquid && !material.increasedContrast ? (CAGradientLayer(), CAShapeLayer()) : nil
         super.init(frame: .zero)
         wantsLayer = true
         setAccessibilityElement(false)
 
         if #available(macOS 26.0, *), material.isLiquid {
             let glass = NSGlassEffectView(frame: bounds)
-            glass.cornerRadius = GLMPanelCard.cornerRadius
+            glass.cornerRadius = continuous ? 0 : GLMPanelCard.cornerRadius
             glass.style = .regular
             let content = NSView(frame: bounds)
             content.wantsLayer = true
@@ -167,7 +170,7 @@ final class GLMPanelMaterialFace: NSView {
             addSubview(glass)
         }
         body.cornerCurve = .continuous
-        body.cornerRadius = GLMPanelCard.cornerRadius
+        body.cornerRadius = continuous ? 0 : GLMPanelCard.cornerRadius
         body.startPoint = CGPoint(x: 0.28, y: 1)
         body.endPoint = CGPoint(x: 0.64, y: 0)
         let contentLayer = glassContent?.layer ?? layer
@@ -221,7 +224,7 @@ final class GLMPanelMaterialFace: NSView {
             let shine: [CGFloat] = dark ? [0.30, 0.08, 0.025, 0.12] : [0.88, 0.48, 0.16, 0.58]
             rim.gradient.colors = shine.map { NSColor.white.withAlphaComponent($0).cgColor }
         }
-        layer?.shadowOpacity = material.isLiquid ? (dark ? 0.15 : 0.09) : (dark ? 0.10 : 0.045)
+        layer?.shadowOpacity = continuous ? 0 : material.isLiquid ? (dark ? 0.15 : 0.09) : (dark ? 0.10 : 0.045)
         layer?.shadowColor = (dark ? NSColor.black : GLMPanelMaterial.rgb(0x23362B)).cgColor
         CATransaction.commit()
     }

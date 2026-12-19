@@ -78,15 +78,18 @@ final class GLMDailyChartCanvas: NSView {
         onSelect?(next)
     }
 
-    private var accent: NSColor { GLMPeakTint.accent }
+    var flow = false
+    private var accent: NSColor { flow ? GLMFlowPalette.accent : GLMPeakTint.accent }
 
     override func draw(_ dirtyRect: NSRect) {
-        NSColor.labelColor.withAlphaComponent(0.15).setFill()
-        NSRect(x: 0, y: 0, width: bounds.width, height: 1).fill()
+        if !flow {
+            NSColor.labelColor.withAlphaComponent(0.15).setFill()
+            NSRect(x: 0, y: 0, width: bounds.width, height: 1).fill()
+        }
         guard !buckets.isEmpty else { return }
         let maxTokens = buckets.compactMap { $0.tokens }.max() ?? 0
         let chartHeight = bounds.height - 3
-        let width = min(6, columnWidth)
+        let width = flow ? min(6.5, columnWidth * 0.68) : min(6, columnWidth)
         let inset = (columnWidth - width) / 2
         for (index, bucket) in buckets.enumerated() {
             guard let tokens = bucket.tokens else { continue }   // 缺失日 = 缺口，不画、不当 0
@@ -96,7 +99,9 @@ final class GLMDailyChartCanvas: NSView {
             } else if index == selectedIndex {
                 accent.setFill()
             } else {
-                NSColor.labelColor.withAlphaComponent(0.25).setFill()
+                if flow {
+                    accent.withAlphaComponent(NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast ? 0.55 : 0.35).setFill()
+                } else { NSColor.labelColor.withAlphaComponent(0.25).setFill() }
             }
             if tokens == 0 {
                 GLMPanelVisuals.dailyPath(in: NSRect(x: x, y: 1, width: width, height: 2), isZero: true).fill()   // 有记录的零日 = 基线短柱
@@ -256,13 +261,13 @@ final class GLMComparisonStrip: NSView {
     private var dividerHeights: [NSLayoutConstraint] = []
     private var isTwoRows = false
 
-    init(pairs: [(label: String, outcome: GLMUsageComparison.Outcome)]) {
+    init(pairs: [(label: String, outcome: GLMUsageComparison.Outcome)], continuous: Bool = false) {
         super.init(frame: .zero)
         translatesAutoresizingMaskIntoConstraints = false
         stripHeight = heightAnchor.constraint(equalToConstant: 30)
         stripHeight.isActive = true
         let background = GLMPillBackground()
-        background.radius = 6; background.backgroundAlpha = 0.02
+        background.radius = 6; background.backgroundAlpha = continuous ? 0 : 0.02
         background.translatesAutoresizingMaskIntoConstraints = false
         addSubview(background)
         NSLayoutConstraint.activate([
@@ -286,6 +291,7 @@ final class GLMComparisonStrip: NSView {
         for (index, pair) in pairs.enumerated() {
             if index > 0 {
                 let divider = NSBox(); divider.boxType = .separator
+                divider.alphaValue = continuous ? 0 : 1
                 divider.translatesAutoresizingMaskIntoConstraints = false
                 stack.addArrangedSubview(divider)
                 let h = divider.heightAnchor.constraint(equalToConstant: 18)
@@ -301,15 +307,18 @@ final class GLMComparisonStrip: NSView {
                 half.widthAnchor.constraint(equalTo: firstHalf.widthAnchor).isActive = true
             } else { firstHalf = half }
             let caption = NSTextField(labelWithString: pair.label)
-            caption.font = .systemFont(ofSize: 10)
+            caption.font = .systemFont(ofSize: continuous ? 11.5 : 10)
             caption.textColor = .secondaryLabelColor
             let chip = GLMDeltaChip(text: pair.outcome.text)
+            if continuous { chip.valueLabel.font = .monospacedDigitSystemFont(ofSize: 11.5, weight: .medium) }
             let row = NSStackView(views: [caption, chip])
             row.orientation = .horizontal; row.alignment = .centerY; row.spacing = 4
             row.translatesAutoresizingMaskIntoConstraints = false
             half.addSubview(row)
             NSLayoutConstraint.activate([
-                row.centerXAnchor.constraint(equalTo: half.centerXAnchor),
+                continuous ? (index == 0 ? row.leadingAnchor.constraint(equalTo: half.leadingAnchor, constant: -4)
+                                        : row.trailingAnchor.constraint(equalTo: half.trailingAnchor, constant: 4))
+                    : row.centerXAnchor.constraint(equalTo: half.centerXAnchor),
                 row.centerYAnchor.constraint(equalTo: half.centerYAnchor),
                 row.widthAnchor.constraint(lessThanOrEqualTo: half.widthAnchor)
             ])
@@ -320,7 +329,7 @@ final class GLMComparisonStrip: NSView {
     required init?(coder: NSCoder) { fatalError("init(coder:) not supported") }
 
     /// 共用环比条原有的 30 / 44 pt 高度，选基准日不会移动已命中的柱子。
-    func bindComparison(to canvas: GLMDailyChartCanvas) {
+    func bindComparison(to canvas: GLMDailyChartCanvas, replacing ticks: NSView? = nil) {
         let label = NSTextField(wrappingLabelWithString: "")
         label.identifier = GLMDailyUsageSectionView.comparisonLabelIdentifier
         label.font = .monospacedDigitSystemFont(ofSize: 11, weight: .regular)
@@ -351,6 +360,10 @@ final class GLMComparisonStrip: NSView {
         canvas.onComparisonChange = { [weak self, weak canvas] text in
             if text == nil, let window = exit.window, window.firstResponder === exit {
                 canvas?.restoreFocusAfterComparison()
+            }
+            if let ticks {
+                ticks.isHidden = text != nil
+                self?.isHidden = text == nil
             }
             self?.metrics.isHidden = text != nil
             label.isHidden = text == nil

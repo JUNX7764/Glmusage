@@ -168,7 +168,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     var speedExpanded: Bool { panelLayout.expandedDetails.contains(.speed) }
     var cacheExpanded: Bool { panelLayout.expandedDetails.contains(.cache) }
     // 面板九张内容卡的显隐与纵向顺序；preview 进程强制默认基线且不落盘生产偏好
-    var panelLayout = GLMPanelLayout.load()
+    var panelDesign = GLMPanelDesign.flow
+    private var classicLayout = GLMPanelLayout.default
+    private var flowLayout = GLMPanelLayout.flowDefault
+    var panelLayout: GLMPanelLayout {
+        get { panelDesign == .flow ? flowLayout : classicLayout }
+        set {
+            if panelDesign == .flow { flowLayout = newValue } else { classicLayout = newValue }
+        }
+    }
+    var flowDetails = false
+    var flowPeakExpanded = false
+    var classicReadingPosition: GLMPanelReadingPosition?
+    let flowHeaderBackdrop = GLMFlowHeaderBackdrop()
+    weak var headerRule: NSBox?
+    var flowBodyGlass: GLMPanelMaterialFace?
     var showingCardSettings = false
     var showingFailureDetails = false
     var resetDetailsExpanded: Bool?
@@ -188,7 +202,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     var panelCardRefreshCounts: [GLMPanelCardID: Int] = [:]
 
     func persistPanelLayout() {
-        if !preview { panelLayout.save() }
+        if !preview { panelLayout.save(key: panelDesign.layoutKey) }
     }
 
     @objc func onSpeedPeriod(_ sender: NSButton) {
@@ -238,6 +252,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.mainMenu = Self.makeMainMenu()
+        if preview {
+            panelDesign = GLMPanelDesign.preview(CommandLine.arguments)
+            flowDetails = CommandLine.arguments.contains("--preview-flow-details")
+            flowPeakExpanded = CommandLine.arguments.contains("--preview-flow-peak")
+        } else {
+            panelDesign = .load()
+            classicLayout = .load()
+            flowLayout = .decode(UserDefaults.standard.data(forKey: GLMPanelDesign.flowLayoutKey),
+                                 fallback: classicLayout.flowSeed)
+        }
         // 预览固定默认开启且不读写生产偏好；生产单独恢复脱敏开关。
         hoverAccountMaskEnabled = preview ? true : GLMHoverPrivacyPreference.load()
         // 恢复上次「结果未知」遗留的幂等 key：跨重启防重复扣卡
@@ -293,7 +317,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             if CommandLine.arguments.contains("--preview-appearance-test") { try? FileManager.default.removeItem(atPath: "/tmp/glm_appearance_test_result.txt") }
             installPreviewData()
             // 卡片设置回归的基线必须是默认布局：忽略生产 UserDefaults 里可能存在的自定义顺序
-            panelLayout = .default
+            panelLayout = panelDesign.defaultLayout
+            if CommandLine.arguments.contains("--preview-flow-expanded") {
+                for id in [GLMPanelCardID.mcp, .speed, .cache] { panelLayout.toggleDetail(id) }
+                panelLayout.toggleSection(.history)
+            }
             // popover 几何回归的逐项开/收以 7 卡时代的固定高度为前提（每步都保持在非截断区）；
             // 9 卡基线会顶到屏幕高度上限，让窗口高度差恒为 0。该模式隐藏两张新卡保持原有几何
             // 前提，两卡的渲染与显隐/排序由 --preview-card-settings-test 在默认 9 卡基线覆盖。
@@ -335,6 +363,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
                     if CommandLine.arguments.contains("--preview-popover-test") {
                         // 等初始 Popover 布局稳定后再量高，避免把打开时的尺寸校正算成展开明细。
                         DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { self.testPreviewPopover() }
+                    }
+                    if CommandLine.arguments.contains("--preview-flow-test") {
+                        // 用计时器进入测试，使嵌套循环可处理刷新和悬停固定的主队列回调。
+                        let timer = Timer(timeInterval: 0.5, repeats: false) { [weak self] _ in self?.testFlowPanel() }
+                        RunLoop.main.add(timer, forMode: .default)
                     }
                     if CommandLine.arguments.contains("--preview-daily-test") {
                         DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { self.testDailyInteraction() }
@@ -398,6 +431,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
                         fputs("GLM preview screenshot: FAIL no preview window\n", stderr); exit(1)
                     }
                     view.layoutSubtreeIfNeeded()
+                    if let self, self.panelDesign == .flow {
+                        guard abs(view.bounds.width - self.panelContentWidth) < 1,
+                              self.panelHeaderSlot.frame.height <= 42,
+                              self.panelScroll.contentView.bounds.height > 1,
+                              self.panelScroll.contentView.bounds.height + 2 >= self.panelRoot.frame.height else {
+                            fputs("GLM preview screenshot: FAIL flow layout header=\(self.panelHeaderSlot.frame) clip=\(self.panelScroll.contentView.bounds) root=\(self.panelRoot.frame)\n", stderr)
+                            exit(1)
+                        }
+                    }
                     var region = view.bounds
                     if CommandLine.arguments.contains("--preview-quota-only"),
                        let card = self?.panelCardView(.quota) {
@@ -748,7 +790,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     }
 
     @objc func restoreDefaultPanelLayout() {
-        panelLayout = .default
+        panelLayout = panelDesign.defaultLayout
         persistPanelLayout()
         showingCardSettings = false
         rebuildPanel(force: true)
@@ -806,6 +848,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     /// 原位恢复面板展示反馈，避免触发额外网络刷新。
     private func openPanel(byHover: Bool, refreshData: Bool = true) {
         panelPresentedByHover = byHover
+        if panelDesign == .flow, refreshData {
+            flowDetails = preview && CommandLine.arguments.contains("--preview-flow-details")
+            flowPeakExpanded = preview && CommandLine.arguments.contains("--preview-flow-peak")
+            savedPanelReadingPosition = nil
+        }
         resetDetailsExpanded = nil
         dailySelectedIndex = nil
         dailyBaselineDay = nil
@@ -1315,6 +1362,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             menu.addItem(.separator())
         }
         menu.addItem(groupHeader("外观与布局"))
+        menu.addItem(designMenuItem())
 
         let cards = NSMenuItem(title: "卡片显示与排序…", action: #selector(showCardSettings), keyEquivalent: "")
         cards.target = self
@@ -1363,9 +1411,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     }
 
     @objc func showPanelSettingsMenu(_ sender: NSButton) {
+        presentPanelMenu(makePanelSettingsMenu(), from: sender)
+    }
+
+    func presentPanelMenu(_ menu: NSMenu, from sender: NSButton) {
         let hadMonitors = !showcase && (localClickMonitor != nil || globalClickMonitor != nil)
         if hadMonitors { removeClickMonitors() }
-        makePanelSettingsMenu().popUp(positioning: nil, at: NSPoint(x: sender.bounds.maxX, y: -6), in: sender)
+        menu.popUp(positioning: nil, at: NSPoint(x: sender.bounds.maxX, y: -6), in: sender)
         if hadMonitors && popover.isShown { installClickMonitors() }
     }
 

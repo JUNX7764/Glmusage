@@ -983,17 +983,17 @@ extension AppDelegate {
         // 统一 ⚙ 菜单：分组标题 + 卡片设置 + 背景样式子菜单 + 通用开关 + 退出，背景选择仍即时生效
         let panelMenu = makePanelSettingsMenu()
         let menuTitles = panelMenu.items.map(\.title)
-        guard menuTitles == ["外观与布局", "卡片显示与排序…", "背景样式（\(backgroundStyle.title)）", "", "通用设置", "悬停自动展开", "悬停时隐藏账号信息", "开机自启", "", "退出 GlmUsage"] else { fail("panel menu structure \(menuTitles)") }
-        guard let backgroundMenu = panelMenu.items[2].submenu else { fail("background submenu") }
+        guard menuTitles == ["外观与布局", "面板样式（经典）", "卡片显示与排序…", "背景样式（\(backgroundStyle.title)）", "", "通用设置", "悬停自动展开", "悬停时隐藏账号信息", "开机自启", "", "退出 GlmUsage"] else { fail("panel menu structure \(menuTitles)") }
+        guard let backgroundMenu = panelMenu.items[3].submenu else { fail("background submenu") }
         guard backgroundMenu.items.map(\.title).contains("纯色") else { fail("solid background missing") }
         for style in GLMPanelBackgroundStyle.allCases where style != .liquidGlass || Self.supportsLiquidGlass {
             guard let item = backgroundMenu.items.first(where: { $0.representedObject as? String == style.rawValue }) else { fail("background item \(style.rawValue)") }
             selectBackgroundStyle(item)
             guard backgroundStyle == style else { fail("background selection \(style.rawValue)") }
         }
-        guard panelMenu.items[1].isEnabled else { fail("settings entry disabled outside settings") }
-        guard !panelMenu.items[0].isEnabled, !panelMenu.items[4].isEnabled else { fail("group headers must be disabled") }
-        guard panelMenu.items[9].action == #selector(onQuit), panelMenu.items[9].keyEquivalent == "q" else { fail("menu quit wiring") }
+        guard panelMenu.items[2].isEnabled else { fail("settings entry disabled outside settings") }
+        guard !panelMenu.items[0].isEnabled, !panelMenu.items[5].isEnabled else { fail("group headers must be disabled") }
+        guard panelMenu.items[10].action == #selector(onQuit), panelMenu.items[10].keyEquivalent == "q" else { fail("menu quit wiring") }
         // 底栏单行化：版本胶囊 / 更新时间 / 刷新按钮标识齐备，退出按钮移除（退出仅存 ⚙ 菜单）
         func allFooterButtons() -> [NSButton] { allViews(panelFooterSlot).compactMap { $0 as? NSButton } }
         guard let versionPill = allFooterButtons().first(where: { $0.identifier?.rawValue == "GLMRole.footer.version" }),

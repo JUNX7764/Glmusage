@@ -21,6 +21,7 @@ enum GLMOfflineRegression {
             defer { try? FileManager.default.removeItem(at: root) }
             let now = Date(timeIntervalSince1970: 1_800_000_000)
             try testResetCardPresentation(now: now)
+            try testFlowDesign()
 
             for flag in ["--preview", "--preview-screenshot", "--preview-update-test", "--preview-quota-history",
                          "--preview-background=solid", "--preview-future"] {
@@ -2258,5 +2259,73 @@ enum GLMOfflineRegression {
             fputs("GlmUsage --self-test: FAIL: \(error)\n", stderr)
             return 1
         }
+    }
+}
+
+extension GLMOfflineRegression {
+    private static func testFlowDesign() throws {
+        let name = "GLMDesignTests.\(UUID().uuidString)"
+        guard let prefs = UserDefaults(suiteName: name) else { throw Failure(description: "flow test preferences") }
+        defer { prefs.removePersistentDomain(forName: name) }
+        try expect(GLMPanelDesign.load(from: prefs) == .flow && GLMPanelDesign.preview(["--preview"]) == .flow,
+                   "new installations and previews open flow")
+        var previous = GLMPanelLayout.default
+        previous.setVisible(false, for: .mcp)
+        previous.move(.usage, to: 0)
+        previous.toggleSection(.daily)
+        previous.save(to: prefs)
+        try expect(GLMPanelDesign.load(from: prefs) == .flow && previous.flowSeed == previous,
+                   "upgrades keep custom order, visibility and explicit folding")
+        for design in GLMPanelDesign.allCases {
+            prefs.set(design.rawValue, forKey: GLMPanelDesign.defaultsKey)
+            try expect(GLMPanelDesign.load(from: prefs) == design, "explicit design should persist")
+        }
+        prefs.set("unknown", forKey: GLMPanelDesign.defaultsKey)
+        try expect(GLMPanelDesign.load(from: prefs) == .flow, "unsupported design falls back to flow")
+        var flow = GLMPanelLayout.flowDefault
+        flow.toggleDetail(.speed)
+        flow.save(to: prefs, key: GLMPanelDesign.flowLayoutKey)
+        try expect(GLMPanelLayout.load(from: prefs) == previous &&
+                   GLMPanelLayout.decode(prefs.data(forKey: GLMPanelDesign.flowLayoutKey)) == flow,
+                   "flow must not overwrite classic layout")
+        var state = GLMPanelSnapshot()
+        state.design = .flow
+        state.layout = .flowDefault
+        let compact: [GLMPanelCardID] = [.quota, .peak, .daily, .resetCards]
+        try expect(state.displayedCards == compact && !flow.expandedSections.contains(.history),
+                   "summary and collapsed history")
+        var detail = state
+        detail.flowDetails = true
+        try expect(state.containsStructuralChange(to: detail) && detail.displayedCards == detail.layout.visibleOrder
+                   && state.layout == detail.layout, "details are transient and restore full order")
+        state.structure.dailyExpanded = false
+        try expect(!state.displayedCards.contains(.daily), "folded daily is omitted from overview")
+        state.layout.setVisible(false, for: .quota)
+        try expect(!state.offersFlowDetails && state.displayedCards == state.layout.visibleOrder, "quota hidden")
+        for id in GLMPanelCardID.allCases { state.layout.setVisible(id == .quota, for: id) }
+        try expect(!state.offersFlowDetails && state.displayedCards == [.quota], "no empty disclosure")
+        var changed = detail
+        changed.usage.today.totalCallsText = "31"
+        try expect(changed.cardDiffers(from: detail, id: .daily) && changed.flowTodayCalls == "31 次调用",
+                   "today's calls must refresh the chart")
+        changed.usage.today.errorLine = "unknown"
+        try expect(changed.flowTodayCalls == nil, "do not show stale calls")
+        changed = detail
+        changed.flowPeakExpanded.toggle()
+        try expect(!changed.containsStructuralChange(to: detail) && changed.cardDiffers(from: detail, id: .peak)
+                   && !changed.cardDiffers(from: detail, id: .quota), "peak only redraws its own section")
+        changed.design = .classic
+        try expect(changed.containsStructuralChange(to: detail), "switching designs must install new chrome")
+        var window = state.quota.fiveHour
+        try expect(window.flowPower == 0, "unknown reading is neutral")
+        window.bandPercent = 0; window.barFill = 0
+        try expect(window.flowPower > 0, "exhaustion is distinct from unknown")
+        window.bandPercent = 100; window.barFill = 200
+        try expect(window.flowPower == 1, "full power")
+        window.muted = true
+        try expect(window.flowPower == 0, "unverified reading is neutral")
+        let mode = GLMPreviewMode(arguments: ["--preview-flow-test"])
+        try expect(mode.enabled && mode.autoOpen && mode.testingPopover, "native flow regression must stay offline")
+        print("GLM flow defaults, upgrade, layout isolation, snapshot and freshness: PASS")
     }
 }

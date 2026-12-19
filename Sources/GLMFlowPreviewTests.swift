@@ -1,0 +1,223 @@
+import AppKit
+
+extension AppDelegate {
+    /// 真实 Popover、焦点和菜单动作，输入为预览夹具。任何时候都不读取生产账号或发送用卡。
+    func testFlowPanel() {
+        func fail(_ message: String) -> Never {
+            fputs("GLM flow test: FAIL \(message)\n", stderr)
+            exit(1)
+        }
+        func settle(_ seconds: Double = 0.08) {
+            RunLoop.current.run(until: Date().addingTimeInterval(seconds))
+            panelController.view.layoutSubtreeIfNeeded()
+        }
+        guard preview, previewPopover, historyCoordinator == nil else { fail("preview isolation") }
+        NSApp.activate(ignoringOtherApps: true)
+        settle(0.2)
+        if panelController.view.window?.isKeyWindow != true {
+            popover.performClose(nil); settle(0.3); togglePanel(); settle(0.5)
+        }
+        guard popover.isShown, let window = panelController.view.window, window.isKeyWindow else {
+            fail("no key window; keyboard interaction unverified")
+        }
+        func view<T: NSView>(_ id: String, as type: T.Type = T.self) -> T {
+            guard let result = findPanelView(panelController.view, identifier: id) as? T else { fail("missing \(id)") }
+            return result
+        }
+        func click(_ id: String) {
+            let button: NSButton = view(id)
+            guard button.isEnabled, !button.isHiddenOrHasHiddenAncestor else { fail("disabled \(id)") }
+            if id == "GLMRole.footer.details" {
+                let point = button.convert(NSPoint(x: button.bounds.midX, y: button.bounds.midY), to: nil)
+                guard window.contentView?.hitTest(point) === button else { fail("details hit testing") }
+                for type in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
+                    guard let event = NSEvent.mouseEvent(with: type, location: point, modifierFlags: [],
+                        timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
+                        context: nil, eventNumber: 0, clickCount: 1, pressure: 1) else { fail("mouse event") }
+                    NSApp.sendEvent(event)
+                }
+            } else { button.performClick(nil) }
+            settle()
+        }
+        func key(_ code: UInt16, _ text: String) {
+            guard window.isKeyWindow, let event = NSEvent.keyEvent(with: .keyDown, location: .zero,
+                modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
+                context: nil, characters: text, charactersIgnoringModifiers: text, isARepeat: false, keyCode: code)
+            else { fail("key event \(code) without focus") }
+            NSApp.sendEvent(event)
+        }
+        func select(_ design: GLMPanelDesign) {
+            guard let sub = makePanelSettingsMenu().items.first(where: { $0.title.hasPrefix("面板样式（") })?.submenu,
+                  sub.items.map(\.title) == ["经典", "流光 · 探索版"],
+                  sub.items.filter({ $0.state == .on }).map(\.title) == [panelDesign.title],
+                  let entry = sub.item(withTitle: design.title), let action = entry.action,
+                  NSApp.sendAction(action, to: entry.target, from: entry) else { fail("style menu") }
+            settle()
+            guard panelDesign == design, popover.isShown, panelController.view.window === window else { fail("style change") }
+        }
+        func canvas() -> GLMDailyChartCanvas { view("GLMRole.daily.canvas") }
+        func frame(_ v: NSView) -> CGRect {
+            let r = v.convert(v.bounds, to: panelController.view)
+            return CGRect(x: r.minX, y: panelController.view.bounds.height - r.maxY, width: r.width, height: r.height)
+        }
+        func verifyGeometry() {
+            guard panelHeaderSlot.bounds.height <= 42, panelScroll.contentView.bounds.height > 80,
+                  abs(panelScroll.contentView.bounds.width - panelContentWidth) < 1,
+                  abs(panelRoot.frame.width - panelScroll.contentView.bounds.width) < 1 else {
+                fail("viewport \(panelHeaderSlot.frame), \(panelScroll.contentView.bounds), \(panelRoot.frame)")
+            }
+            for id in lastPanelSnapshot?.displayedCards ?? [] {
+                guard let card = panelCardView(id), card.bounds.height > 1, card.flow != nil,
+                      abs(card.bounds.width - panelRoot.bounds.width) < 1 else { fail("section \(id)") }
+            }
+        }
+
+        let summaryOrder: [GLMPanelCardID] = [.quota, .peak, .daily, .resetCards]
+        guard lastPanelSnapshot?.displayedCards == summaryOrder, panelCardView(.usage) == nil,
+              view("GLMRole.footer.details", as: NSButton.self).title == "查看明细",
+              findPanelView(panelRoot, identifier: "GLMRole.reset.use") == nil,
+              !flowHeaderBackdrop.isHidden else { fail("default overview") }
+        verifyGeometry()
+        let top = window.frame.maxY
+        let dailyFrame = frame(canvas())
+        let five: GLMQuotaBar = view("GLMRole.quota.fiveHour")
+        let seven: GLMQuotaBar = view("GLMRole.quota.sevenDay")
+        let reset: NSTextField = view("GLMRole.quota.fiveHour.reset")
+        let time = reset.stringValue
+        _ = window.makeFirstResponder(window)
+        for _ in 0..<30 where window.firstResponder !== five { key(48, "\t") }
+        guard window.firstResponder === five, five.showsDetail,
+              reset.stringValue == time, five.dotCountForTesting == 4, seven.dotCountForTesting == 6 else {
+            fail("Tab to 5H without losing reset")
+        }
+        key(48, "\t")
+        guard window.firstResponder === seven, seven.showsDetail else { fail("Tab to week") }
+        guard window.makeFirstResponder(canvas()) else { fail("daily focus") }
+        key(123, "\u{F702}")
+        key(49, " ")
+        let index = canvas().selectedIndex
+        guard let baseline = dailyBaselineDay, canvas().baselineDayForTesting == baseline,
+              view("GLMRole.daily.summary", as: NSTextField.self).stringValue == "近 30 天" else {
+            fail("daily baseline or stale calls")
+        }
+        click("GLMRole.footer.details")
+        let after = frame(canvas())
+        guard abs(window.frame.maxY - top) < 1, abs(dailyFrame.minX - after.minX) < 1,
+              abs(dailyFrame.minY - after.minY) < 1, dailyFrame.size == after.size,
+              canvas().selectedIndex == index, canvas().baselineDayForTesting == baseline,
+              panelCardView(.usage) != nil, lastPanelSnapshot?.displayedCards == GLMPanelLayout.flowDefault.visibleOrder,
+              view("GLMRole.footer.details", as: NSButton.self).title == "收起明细" else {
+            fail("detail jump \(dailyFrame) → \(after), anchor \(top) → \(window.frame.maxY)")
+        }
+        verifyGeometry()
+        key(53, "\u{1b}")
+        guard dailyBaselineDay == nil, popover.isShown else { fail("Escape must cancel comparison first") }
+        let chart = canvas()
+        let builds = panelRebuildCount
+        let currentQuota = panelCardView(.quota)
+        guard let cap = usage.fiveHour?.limit else { fail("5h fixture") }
+        usage.fiveHour?.usedRatio = 0.94
+        usage.fiveHour?.remaining = cap * 0.06
+        usage.fiveHour?.used = cap * 0.94
+        rebuildPanel()
+        settle()
+        guard panelRebuildCount == builds, panelCardView(.quota) !== currentQuota,
+              canvas() === chart, canvas().selectedIndex == index,
+              findPanelView(panelRoot, identifier: "GLMRole.quota.fiveHour.paceWarning") != nil else {
+            fail("incremental quota")
+        }
+        usage.tokensToday?.totalCalls = 211
+        rebuildPanel()
+        settle()
+        guard canvas() !== chart, canvas().selectedIndex == index else { fail("daily readout lost selection") }
+        click("GLMRole.peak.toggle")
+        guard flowPeakExpanded else { fail("peak explanation") }
+        click("GLMRole.peak.toggle")
+        click("GLMRole.reset.toggle")
+        guard !view("GLMRole.reset.use", as: NSButton.self).isEnabled else { fail("preview reset enabled") }
+        click("GLMRole.reset.toggle")
+        click("GLMRole.usage.window.0")
+        guard expandedModelWindows.contains(0) else { fail("models") }
+        click("GLMRole.history.section")
+        click("GLMRole.mcp.section")
+        guard lastPanelSnapshot?.mcp.rows.count == 2, lastPanelSnapshot?.mcp.rows.first?.statA == "36 次" else {
+            fail("MCP tool distribution")
+        }
+        click("SpeedCollapse")
+        click("CacheCollapse")
+        guard lastPanelSnapshot?.cache.rows.first?.ratio != nil else { fail("cache meters") }
+        let speedChoice: NSButton = view("SpeedPeriod.0")
+        speedChoice.scrollToVisible(speedChoice.bounds)
+        settle()
+        let point = speedChoice.convert(NSPoint(x: speedChoice.bounds.midX, y: speedChoice.bounds.midY), to: nil)
+        guard window.contentView?.hitTest(point) === speedChoice else { fail("period hidden behind header") }
+        click("SpeedPeriod.0")
+        click("CachePeriod.2")
+        guard speedStatsPeriod == .today, cacheStatsPeriod == .thirtyDays,
+              panelLayout.expandedDetails == [.mcp, .speed, .cache] else { fail("independent periods") }
+        verifyGeometry()
+        let flowLayout = panelLayout
+        let footer = frame(view("GLMRole.footer.details", as: NSButton.self))
+        panelScroll.contentView.scroll(to: NSPoint(x: 0, y: max(0, panelRoot.bounds.height - panelScroll.contentView.bounds.height)))
+        let offset = panelScroll.contentView.bounds.minY
+        guard frame(view("GLMRole.footer.details", as: NSButton.self)) == footer else { fail("fixed footer") }
+        showCardSettings()
+        settle()
+        guard cardSettingsEditor?.layout == flowLayout, !designMenuItem().isEnabled else { fail("layout editor") }
+        guard handlePanelEscape() else { fail("escape editor") }
+        settle()
+        guard abs(panelScroll.contentView.bounds.minY - offset) < 1 else { fail("settings lost position") }
+        click("GLMRole.footer.details")
+        guard panelScroll.contentView.bounds.minY < 1, lastPanelSnapshot?.flowSummary == true,
+              panelLayout == flowLayout else { fail("collapse overwrote layout") }
+        select(.classic)
+        guard flowHeaderBackdrop.isHidden, flowBodyGlass == nil, panelLayout == .default,
+              panelCardView(.quota)?.flow == nil, panelCardView(.history) != nil else { fail("classic isolation") }
+        select(.flow)
+        guard panelLayout == flowLayout, lastPanelSnapshot?.flowSummary == true else { fail("flow layout not restored") }
+        for style in GLMPanelBackgroundStyle.allCases where style != .liquidGlass || Self.supportsLiquidGlass {
+            backgroundStyle = style; applyBackgroundStyle(); settle()
+            verifyGeometry()
+            guard (flowBodyGlass != nil) == currentPanelMaterial().usesGlass else { fail("body material") }
+        }
+        previewMaterialCapabilities = (true, true, true)
+        applyBackgroundStyle(); settle()
+        guard flowBodyGlass == nil, lastPanelSnapshot?.material.style == .solid else { fail("reduce transparency") }
+        click("GLMRole.footer.refresh")
+        guard !view("GLMRole.footer.refresh", as: NSButton.self).isEnabled else { fail("manual refresh lock") }
+        settle(0.4)
+        guard view("GLMRole.footer.refresh", as: NSButton.self).isEnabled,
+              !manualRefreshInFlight else { fail("manual refresh completion") }
+        usage.fiveHourError = "模拟暂时失败"; usage.weekError = "模拟周读取失败"
+        rebuildPanel(); settle()
+        guard lastPanelSnapshot?.quota.fiveHour.flowPower == 0, lastPanelSnapshot?.quota.fiveHour.muted == true,
+              lastPanelSnapshot?.quota.fiveHour.pacePermille == nil else { fail("old reading presented as current") }
+        click("GLMRole.footer.failureDetails")
+        guard showingFailureDetails, !designMenuItem().isEnabled else { fail("failure details") }
+        click("GLMRole.footer.failureDetails")
+        guard !showingFailureDetails, lastPanelSnapshot?.flowSummary == true else { fail("return from failures") }
+        panelLayout.setVisible(false, for: .quota)
+        rebuildPanel(); settle()
+        guard !flowDetails, lastPanelSnapshot?.offersFlowDetails == false,
+              panelCardView(.usage) != nil, panelCardView(.quota) == nil else { fail("hidden quota") }
+        for id in GLMPanelCardID.allCases { panelLayout.setVisible(false, for: id) }
+        rebuildPanel(); settle()
+        guard findPanelView(panelRoot, identifier: "GLMPanelEmptyState") != nil else { fail("all hidden") }
+        restoreDefaultPanelLayout(); settle()
+        guard lastPanelSnapshot?.displayedCards == summaryOrder else { fail("restore default") }
+        click("GLMRole.footer.details")
+        usage.accountEmail = "preview@example.com"
+        usage.accountEmailIsZCode = true
+        popover.performClose(nil); settle(0.2)
+        panelHoverController?.performShow(); settle(0.3)
+        let masked: NSTextField = view("GLMRole.header.account")
+        guard panelPresentedByHover, masked.stringValue == "当前账号", masked.toolTip == "当前账号",
+              masked.accessibilityLabel() == "当前账号", lastPanelSnapshot?.flowSummary == true else { fail("hover privacy") }
+        togglePanel(); settle()
+        let unmasked: NSTextField = view("GLMRole.header.account")
+        guard !panelPresentedByHover, unmasked.stringValue == "ZCode · preview@example.com",
+              !flowDetails, dailySelectedIndex == nil, dailyBaselineDay == nil else { fail("pinned account") }
+        print("GLM flow test: PASS (key window, Tab, mouse, geometry, chart, incremental and manual refresh, sections, periods, settings, styles, failures, empty, privacy)")
+        exit(0)
+    }
+}

@@ -7,7 +7,7 @@ extension AppDelegate {
     // 组装函数、且一律从 GLMPanelSnapshot 渲染：杜绝「全量读原始状态、增量读快照」
     // 的两套口径漂移。原始 Date 已在快照构造时转为展示文案，组装函数不再触碰时间。
 
-    private var panelContentWidth: CGFloat { CommandLine.arguments.contains("--preview-narrow") ? 280 : 340 }
+    var panelContentWidth: CGFloat { CommandLine.arguments.contains("--preview-narrow") ? 280 : 340 }
 
     /// 参与焦点恢复/键盘链定位的稳定标识前缀（GLMRole.* 为统一命名，其余为既有回归依赖的标识）
     private static let panelFocusStablePrefixes = ["GLMRole.", "SpeedPeriod.", "CachePeriod.", "SpeedCollapse", "CacheCollapse", "GLMConnectionTitle"]
@@ -28,8 +28,9 @@ extension AppDelegate {
         if !s.showingFailureDetails { showingFailureDetails = false }
         let root = panelRoot
         for view in root.arrangedSubviews { root.removeArrangedSubview(view); view.removeFromSuperview() }
-        root.orientation = .vertical; root.alignment = .centerX; root.spacing = 8
-        root.edgeInsets = NSEdgeInsets(top: 8, left: 16, bottom: 8, right: 16)
+        root.orientation = .vertical; root.alignment = .centerX
+        root.spacing = s.continuousBody ? 0 : 8
+        root.edgeInsets = s.continuousBody ? NSEdgeInsets() : NSEdgeInsets(top: 8, left: 16, bottom: 8, right: 16)
         root.translatesAutoresizingMaskIntoConstraints = false
         if s.showingFailureDetails, let summary = s.failureSummary {
             cardSettingsEditor = nil
@@ -47,7 +48,7 @@ extension AppDelegate {
         } else if s.showingCardSettings {
             // 设置页原位替换内容区：不新增窗口，header/footer 与凭据恢复入口保持公共路径
             // 修改即时更新内存布局并（非 preview）保存，开关/排序只刷新表格行，不重建整个 editor
-            let editor = GLMCardSettingsView(layout: s.layout,
+            let editor = GLMCardSettingsView(layout: s.layout, defaultLayout: s.design.defaultLayout,
                 onChange: { [weak self] updated in
                     guard let self else { return }
                     self.panelLayout = updated
@@ -78,7 +79,11 @@ extension AppDelegate {
                 addToRoot(repair, in: root)
             }
             // 九张内容卡按快照布局的 visibleOrder 安装（自定义排序必须生效；全部隐藏时给可恢复空态）
-            let builtCards = s.layout.visibleOrder.map { makeCard($0, s) }
+            if s.continuousBody, !root.arrangedSubviews.isEmpty {
+                root.edgeInsets.top = 10
+                for banner in root.arrangedSubviews { root.setCustomSpacing(9, after: banner) }
+            }
+            let builtCards = s.displayedCards.map { makeCard($0, s) }
             if builtCards.isEmpty {
                 let emptyCard = GLMPanelCard()
                 emptyCard.identifier = NSUserInterfaceItemIdentifier("GLMPanelEmptyState")
@@ -118,6 +123,10 @@ extension AppDelegate {
             container.addSubview(panelMaterialVeil)
             applyBackgroundStyle()
             let headerLine = panelSeparator(); let footerLine = panelSeparator()
+            headerRule = headerLine
+            flowHeaderBackdrop.translatesAutoresizingMaskIntoConstraints = false
+            flowHeaderBackdrop.setAccessibilityElement(false)
+            container.addSubview(flowHeaderBackdrop)
             for v in [panelHeaderSlot, headerLine, scroll, footerLine, panelFooterSlot] { v.translatesAutoresizingMaskIntoConstraints = false; container.addSubview(v) }
             scroll.drawsBackground = false; scroll.hasVerticalScroller = true; scroll.autohidesScrollers = true
             // 固定 overlay 滚动条：legacy 滚动条样式下出现/消失会让文档宽度抖动（370↔362），
@@ -125,6 +134,10 @@ extension AppDelegate {
             scroll.scrollerStyle = .overlay
             scroll.documentView = root
             NSLayoutConstraint.activate([
+                flowHeaderBackdrop.topAnchor.constraint(equalTo: container.topAnchor),
+                flowHeaderBackdrop.leadingAnchor.constraint(equalTo: container.leadingAnchor),
+                flowHeaderBackdrop.trailingAnchor.constraint(equalTo: container.trailingAnchor),
+                flowHeaderBackdrop.bottomAnchor.constraint(equalTo: scroll.topAnchor),
                 root.topAnchor.constraint(equalTo: scroll.contentView.topAnchor), root.leadingAnchor.constraint(equalTo: scroll.contentView.leadingAnchor), root.trailingAnchor.constraint(equalTo: scroll.contentView.trailingAnchor),
                 panelHeaderSlot.topAnchor.constraint(equalTo: container.topAnchor, constant: 12), panelHeaderSlot.leadingAnchor.constraint(equalTo: container.leadingAnchor, constant: 16), panelHeaderSlot.trailingAnchor.constraint(equalTo: container.trailingAnchor, constant: -16),
                 headerLine.topAnchor.constraint(equalTo: panelHeaderSlot.bottomAnchor, constant: 12), headerLine.leadingAnchor.constraint(equalTo: container.leadingAnchor, constant: 16), headerLine.trailingAnchor.constraint(equalTo: container.trailingAnchor, constant: -16),
@@ -135,6 +148,7 @@ extension AppDelegate {
             if !preview || previewPopover { popover.contentViewController = panelController }
             panelConfigured = true
         }
+        updateFlowSurface(s)
         panelInstall(header, in: panelHeaderSlot)
         panelInstall(footer, in: panelFooterSlot)
         if !s.isSecondaryPage { wirePanelFocusChain(s) }
@@ -168,11 +182,13 @@ extension AppDelegate {
         let savedPosition = positionForLayout(next: new)
         let savedFocus = capturePanelFocus()
         var changed = false
+        if old.material != new.material { updateFlowSurface(new) }
         for id in GLMPanelCardID.allCases where old.cardDiffers(from: new, id: id) {
             if replacePanelCard(id, with: new) { changed = true }
         }
         if old.material != new.material || old.planTier != new.planTier || old.planPillTooltip != new.planPillTooltip ||
-            old.accountEmail != new.accountEmail || old.accountEmailIsZCode != new.accountEmailIsZCode {
+            old.accountEmail != new.accountEmail || old.accountEmailIsZCode != new.accountEmailIsZCode
+            || (new.isFlow && old.quota.subscriptionLine != new.quota.subscriptionLine) {
             panelInstall(makePanelHeader(new), in: panelHeaderSlot)
             changed = true
         }
@@ -206,7 +222,7 @@ extension AppDelegate {
         panelRoot.removeArrangedSubview(oldCard)
         oldCard.removeFromSuperview()
         panelRoot.insertArrangedSubview(newCard, at: index)
-        newCard.widthAnchor.constraint(equalTo: panelRoot.widthAnchor, constant: -32).isActive = true
+        newCard.widthAnchor.constraint(equalTo: panelRoot.widthAnchor, constant: newCard.flow == nil ? -32 : 0).isActive = true
         panelCardRefreshCounts[id, default: 0] += 1
         return true
     }
@@ -214,11 +230,11 @@ extension AppDelegate {
     private func makeCard(_ id: GLMPanelCardID, _ s: GLMPanelSnapshot) -> GLMPanelCard {
         let card: GLMPanelCard
         switch id {
-        case .quota: card = makeQuotaCard(s)
-        case .peak: card = makePeakCard(s)
+        case .quota: card = s.isFlow ? makeFlowQuota(s) : makeQuotaCard(s)
+        case .peak: card = s.isFlow ? makeFlowPeak(s) : makePeakCard(s)
         case .resetCards: card = makeResetCardsCard(s)
         case .usage: card = makeUsageCard(s)
-        case .daily: card = makeDailyCard(s)
+        case .daily: card = s.isFlow ? makeFlowDaily(s) : makeDailyCard(s)
         case .history: card = makeHistoryCard(s)
         case .mcp: card = makeMCPCard(s)
         case .speed, .cache: card = makeStatsCard(id, s)
@@ -272,7 +288,7 @@ extension AppDelegate {
         // 先让 AppKit 把新装入的标题等控件接回 Tab 顺序，再按卡片布局连接自定义控件。
         panelController.view.window?.recalculateKeyViewLoop()
         var chain: [NSView] = []
-        for id in s.layout.visibleOrder {
+        for id in s.displayedCards {
             guard let card = panelCardView(id) else { continue }
             switch id {
             case .quota:
@@ -309,7 +325,7 @@ extension AppDelegate {
                     }
                 }
             case .peak:
-                break
+                if let toggle = findPanelView(card, identifier: "GLMRole.peak.toggle") { chain.append(toggle) }
             }
         }
         for (current, next) in zip(chain, chain.dropFirst()) {
@@ -320,9 +336,15 @@ extension AppDelegate {
     /// 进入设置/失败详情时单独记住主页，返回时按卡片身份定位，避免短页面把偏移压到顶部。
     private func positionForLayout(next: GLMPanelSnapshot) -> GLMPanelReadingPosition? {
         guard panelDisplayed, let previous = lastPanelSnapshot else { return nil }
+        if previous.design != next.design {
+            return savedPanelReadingPosition ?? GLMPanelReadingPosition(cardID: nil, distance: 0, scrollY: 0)
+        }
         if previous.isSecondaryPage && !next.isSecondaryPage {
             defer { returnReadingPosition = nil }
             return returnReadingPosition
+        }
+        if !previous.isSecondaryPage, !next.isSecondaryPage, previous.flowSummary != next.flowSummary {
+            return GLMPanelReadingPosition(cardID: nil, distance: 0, scrollY: 0)
         }
         let position = capturePanelReadingPosition()
         if !previous.isSecondaryPage && next.isSecondaryPage {
@@ -343,10 +365,12 @@ extension AppDelegate {
         // scroll 以下的底部卡片（额度周期回顾/MCP）；窗口可超屏，离屏缓存渲染不受影响。
         let screenshotFull = preview && CommandLine.arguments.contains("--preview-screenshot") && !previewPopover
         let footerHeight = panelFooterSlot.subviews.first?.fittingSize.height ?? 0
-        let rawHeight = screenshotFull
-            ? max(250, root.fittingSize.height + footerHeight + 78)
-            : min(maxHeight * 0.82, max(250, root.fittingSize.height + footerHeight + 78))
-        let height = (rawHeight / 2).rounded(.down) * 2
+        let flow = panelDesign == .flow
+        // 流光页眉高度随账号行而变。加上页眉 12+12、页脚 8+12 和两条 1pt 分隔线。
+        let chrome = flow ? panelHeaderSlot.fittingSize.height + 46 : 78
+        let fullHeight = max(250, root.fittingSize.height + footerHeight + chrome)
+        let rawHeight = screenshotFull ? fullHeight : min(maxHeight * 0.82, fullHeight)
+        let height = (rawHeight / 2).rounded(flow && rawHeight == fullHeight ? .up : .down) * 2
         let desiredSize = NSSize(width: panelContentWidth, height: height)
         // 展开/收起明细时也更新已打开的 Popover；超过最大高度后仍由 scroll view 承接。
         panelController.preferredContentSize = desiredSize
@@ -387,7 +411,7 @@ extension AppDelegate {
     /// root（文档栈）安装：加入排列并约束与内容等宽。
     private func addToRoot(_ view: NSView, in root: NSStackView) {
         root.addArrangedSubview(view)
-        view.widthAnchor.constraint(equalTo: root.widthAnchor, constant: -32).isActive = true
+        view.widthAnchor.constraint(equalTo: root.widthAnchor, constant: (view as? GLMPanelCard)?.flow == nil ? -32 : 0).isActive = true
     }
 
     /// 头/底槽位安装：整体替换槽内视图并四边钉住。
@@ -397,23 +421,23 @@ extension AppDelegate {
         NSLayoutConstraint.activate([view.topAnchor.constraint(equalTo: slot.topAnchor), view.bottomAnchor.constraint(equalTo: slot.bottomAnchor), view.leadingAnchor.constraint(equalTo: slot.leadingAnchor), view.trailingAnchor.constraint(equalTo: slot.trailingAnchor)])
     }
 
-    private func addCardContent(_ v: NSView, to card: GLMPanelCard) {
+    func addCardContent(_ v: NSView, to card: GLMPanelCard) {
         card.content.addArrangedSubview(v)
         v.widthAnchor.constraint(equalTo: card.content.widthAnchor).isActive = true
     }
 
-    private func panelLabel(_ text: String, size: CGFloat = 11, bold: Bool = false, color: NSColor = .labelColor) -> NSTextField {
+    func panelLabel(_ text: String, size: CGFloat = 11, bold: Bool = false, color: NSColor = .labelColor) -> NSTextField {
         let f = NSTextField(wrappingLabelWithString: text); f.font = .systemFont(ofSize: size, weight: bold ? .semibold : .regular); f.textColor = GLMPanelUI.material.foreground(color)
         f.lineBreakMode = .byWordWrapping; f.maximumNumberOfLines = 0; return f
     }
 
-    private func panelRow() -> NSStackView { let r = NSStackView(); r.orientation = .horizontal; r.alignment = .centerY; r.spacing = 4; return r }
+    func panelRow() -> NSStackView { let r = NSStackView(); r.orientation = .horizontal; r.alignment = .centerY; r.spacing = 4; return r }
 
-    private func panelSpacer() -> NSView {
+    func panelSpacer() -> NSView {
         let v = NSView(); v.setContentHuggingPriority(.init(1), for: .horizontal); v.setContentCompressionResistancePriority(.init(1), for: .horizontal); return v
     }
 
-    private func panelSymbol(_ name: String, color: NSColor = .secondaryLabelColor) -> NSImageView {
+    func panelSymbol(_ name: String, color: NSColor = .secondaryLabelColor) -> NSImageView {
         let v = NSImageView(image: NSImage(systemSymbolName: name, accessibilityDescription: nil) ?? NSImage()); v.contentTintColor = GLMPanelUI.material.foreground(color)
         v.symbolConfiguration = NSImage.SymbolConfiguration(pointSize: 14, weight: .regular); v.setContentHuggingPriority(.required, for: .horizontal); return v
     }
@@ -433,11 +457,13 @@ extension AppDelegate {
 
     /// 整行共用一个按钮，摘要随标题一起响应点击。独立的筛选或用卡操作放在按钮之外。
     private func panelSection(_ title: String, icon: String, expanded: Bool, action: Selector,
-                              identifier: String, summary: GLMPanelSnapshot.SectionSummary? = nil) -> NSView {
+                              identifier: String, summary: GLMPanelSnapshot.SectionSummary? = nil,
+                              flow: Bool = false, graphic: GLMFlowPreview? = nil) -> NSView {
         let header = panelRow()
         header.spacing = 6
-        header.addArrangedSubview(panelSymbol(icon))
-        let name = panelLabel(title, size: 12, bold: true)
+        if !flow || icon == "ticket" { header.addArrangedSubview(panelSymbol(icon)) }
+        let name = panelLabel(title, size: flow ? 12.5 : 12, bold: true,
+                              color: flow && expanded ? GLMFlowPalette.ink : .labelColor)
         name.maximumNumberOfLines = 1
         name.lineBreakMode = .byTruncatingTail
         name.setContentCompressionResistancePriority(.init(900), for: .horizontal)
@@ -445,12 +471,17 @@ extension AppDelegate {
         header.addArrangedSubview(panelSpacer())
         let visibleSummary = expanded ? nil : summary
         if let visibleSummary {
+            if flow, let graphic { header.addArrangedSubview(GLMFlowSummaryView(graphic)) }
             func field(_ text: String, flexible: Bool = false) -> NSTextField {
-                let label = panelLabel(text, color: .secondaryLabelColor)
+                let label = panelLabel(text, size: flow ? 11.5 : 11, color: .secondaryLabelColor)
                 label.maximumNumberOfLines = 1
                 label.lineBreakMode = flexible ? .byTruncatingMiddle : .byTruncatingTail
                 label.alignment = .right
                 label.setContentCompressionResistancePriority(flexible ? .defaultLow : .defaultHigh, for: .horizontal)
+                if flow, icon == "ticket" {
+                    label.font = .systemFont(ofSize: panelContentWidth < 320 ? 10.5 : 11.5)
+                    label.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+                }
                 return label
             }
             switch visibleSummary {
@@ -475,8 +506,10 @@ extension AppDelegate {
         item.setAccessibilityExpanded(expanded)
         if let visibleSummary {
             item.setAccessibilityValue(visibleSummary.description)
-            item.toolTip = actionTitle + " · " + visibleSummary.description
-        } else {
+            if !flow || graphic != nil || visibleSummary.description.count > 18 {
+                item.toolTip = actionTitle + " · " + visibleSummary.description
+            }
+        } else if !flow {
             item.toolTip = actionTitle
         }
         header.translatesAutoresizingMaskIntoConstraints = false; item.addSubview(header)
@@ -618,16 +651,24 @@ extension AppDelegate {
     }
 
     private func makeResetCardsCard(_ s: GLMPanelSnapshot) -> GLMPanelCard {
-        let card = GLMPanelCard()
+        let card = s.sectionCard(.resetCards)
         let model = s.resetCards
         let head = panelRow()
         head.spacing = 6
         head.heightAnchor.constraint(equalToConstant: 24).isActive = true
-        if model.canExpand {
+        let compact = s.isFlow && model.canExpand && !model.expanded && model.summary != nil
+        if compact, let summary = model.summary {
+            let toggle = panelSection("重置卡", icon: "ticket", expanded: false, action: #selector(toggleResetDetails),
+                                      identifier: "GLMRole.reset.toggle", summary: .text(summary.name), flow: true)
+            toggle.toolTip = [summary.name, summary.detail, "展开查看到期时间及使用入口"].filter { !$0.isEmpty }.joined(separator: " · ")
+            toggle.setAccessibilityValue(toggle.toolTip)
+            head.addArrangedSubview(toggle)
+            toggle.widthAnchor.constraint(equalTo: head.widthAnchor).isActive = true
+        } else if model.canExpand {
             // 标题与使用分开命中，展开明细不会进入用卡流程。
             let title = model.countText.map { "重置卡 · \($0)" } ?? "重置卡"
             let toggle = panelSection(title, icon: "ticket", expanded: model.expanded,
-                                      action: #selector(toggleResetDetails), identifier: "GLMRole.reset.toggle")
+                                      action: #selector(toggleResetDetails), identifier: "GLMRole.reset.toggle", flow: s.isFlow)
             toggle.setContentHuggingPriority(.defaultLow, for: .horizontal)
             head.addArrangedSubview(toggle)
             toggle.widthAnchor.constraint(equalTo: head.widthAnchor, constant: -92).isActive = true
@@ -668,7 +709,7 @@ extension AppDelegate {
             let detail = panelLabel(row.detail, bold: row.warning, color: tint)
             detail.alignment = .right
             detail.toolTip = row.detail
-            let available = panelContentWidth - 32 - 2 * GLMPanelCard.contentInset
+            let available = panelContentWidth - (s.isFlow ? 2 * GLMFlowPalette.inset : 32 + 2 * GLMPanelCard.contentInset)
             // 长卡种名和临期倒计时在窄面板内分行，不能截掉到期时间。
             if row.detail.isEmpty || name.attributedStringValue.size().width + detail.attributedStringValue.size().width + 8 > available {
                 addCardContent(name, to: card)
@@ -681,7 +722,7 @@ extension AppDelegate {
                 addCardContent(line, to: card)
             }
         }
-        if let summary = model.summary { addRow(summary, summary: true) }
+        if let summary = model.summary, !compact { addRow(summary, summary: true) }
         for row in model.rows { addRow(row, summary: false) }
         for line in model.statusLines { addCardContent(panelLabel(line, color: GLMPeakTint.warm), to: card) }
         for line in model.errorLines { addCardContent(panelLabel(line, color: .systemRed), to: card) }
@@ -689,12 +730,12 @@ extension AppDelegate {
     }
 
     private func makeUsageCard(_ s: GLMPanelSnapshot) -> GLMPanelCard {
-        let card = GLMPanelCard()
+        let card = s.sectionCard(.usage)
         card.content.spacing = 4
         let inner = panelContentWidth - 32
         let usageSection = panelSection("用量情况", icon: "square.stack.3d.up.fill",
                                         expanded: s.structure.tokenExpanded, action: #selector(toggleToken),
-                                        identifier: "GLMRole.usage.section", summary: s.usage.summary)
+                                        identifier: "GLMRole.usage.section", summary: s.usage.summary, flow: s.isFlow)
         addCardContent(usageSection, to: card)
         guard s.structure.tokenExpanded else { return card }
         let windows: [(String, GLMPanelSnapshot.UsageCard.Window)] = [
@@ -702,14 +743,16 @@ extension AppDelegate {
         func tableCells(_ values: [String], header: Bool, modelDetail: Bool = false, outdated: Bool = false) -> NSStackView {
             let r = panelRow(); r.spacing = 4
             // 三列与两个间距填满卡片内容宽；展开指示仍保留在行首。
-            let tableWidth = inner - GLMPanelCard.contentInset * 2 - 8
+            let tableWidth = (s.isFlow ? panelContentWidth - 2 * GLMFlowPalette.inset
+                                       : inner - GLMPanelCard.contentInset * 2) - 8
             // 明细行将调用次数列之前的空间更多留给模型名；Token 右边缘保持与汇总行对齐。
             let widths = modelDetail
                 ? [tableWidth * 0.46, tableWidth * 0.20, tableWidth * 0.34]
                 : [tableWidth * 0.32, tableWidth * 0.34, tableWidth * 0.34]
             for (index, text) in values.enumerated() {
                 let subdued = header || modelDetail || outdated
-                let f = panelLabel(text, size: header ? 10 : 11, bold: !subdued && index > 0,
+                let flowSize: CGFloat = header || modelDetail ? 11 : (index == 1 ? 13 : 12)
+                let f = panelLabel(text, size: s.isFlow ? flowSize : (header ? 10 : 11), bold: !subdued && index > 0,
                                    color: subdued ? .secondaryLabelColor : .labelColor)
                 if index > 0 { f.alignment = .right }
                 if modelDetail {
@@ -785,7 +828,7 @@ extension AppDelegate {
     }
 
     private func makeDailyCard(_ s: GLMPanelSnapshot) -> GLMPanelCard {
-        let card = GLMPanelCard()
+        let card = s.sectionCard(.daily)
         card.content.spacing = 6
         // 每日用量：标题、选中行、图表和比较条作为一个完整模块进入独立卡片。
         let dailySection = GLMDailyUsageSectionView(
@@ -807,7 +850,7 @@ extension AppDelegate {
     }
 
     private func makeHistoryCard(_ s: GLMPanelSnapshot) -> GLMPanelCard {
-        let card = GLMPanelCard()
+        let card = s.sectionCard(.history)
         card.content.spacing = 3
         let summary: String
         if s.history.pending { summary = "窗口变化待确认" }
@@ -818,7 +861,8 @@ extension AppDelegate {
         } else { summary = "暂无记录" }
         let historyHeader = panelSection("额度周期回顾", icon: GLMPanelVisuals.historySymbol,
                                          expanded: s.structure.historyExpanded, action: #selector(toggleHistory),
-                                         identifier: "GLMRole.history.section", summary: .text(summary))
+                                         identifier: "GLMRole.history.section", summary: .text(summary), flow: s.isFlow,
+                                         graphic: s.isFlow ? .history(s.history) : nil)
         addCardContent(historyHeader, to: card)
         if s.structure.historyExpanded {
             let historyView = GLMQuotaHistorySectionView(records: s.history.records, browser: s.history.browser,
@@ -840,15 +884,24 @@ extension AppDelegate {
     }
 
     private func makeMCPCard(_ s: GLMPanelSnapshot) -> GLMPanelCard {
-        let card = GLMPanelCard()
+        let card = s.sectionCard(.mcp)
         card.content.spacing = 4
         let expanded = s.layout.expandedDetails.contains(.mcp)
         let mcpSection = panelSection(expanded ? "MCP 工具（近 30 天）" : "MCP 工具", icon: "square.stack.3d.up",
                                       expanded: expanded, action: #selector(toggleMCP),
-                                      identifier: "GLMRole.mcp.section", summary: s.mcp.summary)
+                                      identifier: "GLMRole.mcp.section", summary: s.mcp.summary, flow: s.isFlow,
+                                      graphic: s.mcp.searchShare.map(GLMFlowPreview.search))
         addCardContent(mcpSection, to: card)
         guard expanded else { return card }
-        if let line = s.mcp.contentLine { addCardContent(panelLabel(line, color: .secondaryLabelColor), to: card) }
+        if !s.mcp.rows.isEmpty {
+            card.content.spacing = 8
+            for row in s.mcp.rows {
+                addCardContent(statsLine(row.name, row.statA, row.statB, aWidth: 67, bWidth: 40,
+                                         meter: row.ratio, tool: true), to: card)
+            }
+        } else if let line = s.mcp.contentLine {
+            addCardContent(panelLabel(line, color: .secondaryLabelColor), to: card)
+        }
         if let line = s.mcp.lastOKLine { addCardContent(panelLabel(line, color: .secondaryLabelColor), to: card) }
         else if let line = s.mcp.errorLine { addCardContent(panelLabel(line, color: .systemRed), to: card) }
         else if let line = s.mcp.staleLine { addCardContent(panelLabel(line, color: .systemOrange), to: card) }
@@ -857,14 +910,21 @@ extension AppDelegate {
 
     // 模型速度 / 缓存命中：同一份本机只读统计喂两张卡（周期选择相互独立、行样式拆列对齐）。
     private func statsPeriodSelector(_ current: GLMLocalModelStats.Period, prefix: String,
-                                     action: Selector, cardName: String) -> NSView {
+                                     action: Selector, cardName: String, flow: Bool) -> NSView {
         let stack = NSStackView()
         stack.orientation = .horizontal
         stack.alignment = .centerY
-        stack.spacing = 4
+        stack.spacing = flow ? 2 : 4
         stack.distribution = .fillEqually
+        if flow {
+            stack.wantsLayer = true
+            stack.layer?.cornerRadius = 8
+            stack.layer?.backgroundColor = GLMFlowPalette.ink.withAlphaComponent(0.08).cgColor
+            stack.edgeInsets = NSEdgeInsets(top: 2, left: 2, bottom: 2, right: 2)
+        }
         for period in GLMLocalModelStats.Period.allCases {
-            let item = GLMPanelAction(title: period.label, target: self, action: action)
+            let shortLabel = period == .today ? "今日" : (period == .sevenDays ? "7 天" : "30 天")
+            let item = GLMPanelAction(title: flow ? shortLabel : period.label, target: self, action: action)
             item.isBordered = false
             item.focusRingType = .default
             item.tag = period.rawValue
@@ -874,7 +934,7 @@ extension AppDelegate {
             item.subtleBackground = period == current
             item.wantsLayer = true
             item.layer?.cornerRadius = 7
-            item.heightAnchor.constraint(equalToConstant: 24).isActive = true
+            item.heightAnchor.constraint(equalToConstant: flow ? 20 : 24).isActive = true
             item.setAccessibilityLabel("\(cardName)周期\(period.label)" + (period == current ? "，已选中" : ""))
             item.toolTip = "切换\(cardName)统计周期"
             stack.addArrangedSubview(item)
@@ -885,7 +945,8 @@ extension AppDelegate {
     // 统计列宽（11pt monospacedDigit 实测自然宽 + 一档量级余量，保证当前数据与合理
     // 下一档都不截断）：速度列A 58 / 列B 54；缓存列A 58 / 列B 60。两卡列A同宽。
     private func statsLine(_ name: String, _ statA: String, _ statB: String,
-                           aWidth: CGFloat, bWidth: CGFloat, boldName: Bool = false, outdated: Bool = false) -> NSView {
+                           aWidth: CGFloat, bWidth: CGFloat, boldName: Bool = false, outdated: Bool = false,
+                           meter: Double? = nil, tool: Bool = false) -> NSView {
         let line = panelRow()
         let nameCell = panelLabel(name, bold: boldName && !outdated,
                                   color: outdated ? .secondaryLabelColor : .labelColor)
@@ -907,6 +968,16 @@ extension AppDelegate {
         let columnB = statCell(statB, width: bWidth)
         line.addArrangedSubview(nameCell)
         line.addArrangedSubview(panelSpacer())
+        if let meter, (0...1).contains(meter) {
+            if tool || panelContentWidth >= 320 {
+                let bar = GLMFlowSummaryView(.meter(meter))
+                bar.widthAnchor.constraint(equalToConstant: tool ? (panelContentWidth < 320 ? 36 : 60) : 28).isActive = true
+                line.addArrangedSubview(bar)
+            }
+            let label = tool ? columnB : columnA
+            label.textColor = GLMFlowPalette.ink
+            label.font = .monospacedDigitSystemFont(ofSize: 11, weight: .medium)
+        }
         line.addArrangedSubview(columnA)
         line.setCustomSpacing(11, after: columnA)
         line.addArrangedSubview(columnB)
@@ -917,16 +988,35 @@ extension AppDelegate {
         let isSpeed = id == .speed
         let stats = isSpeed ? s.speed : s.cache
         let prefix = isSpeed ? "Speed" : "Cache"
-        let card = GLMPanelCard()
+        let card = s.sectionCard(id)
         card.content.spacing = 4
         let expanded = s.layout.expandedDetails.contains(id)
         let head = panelSection(id.title, icon: isSpeed ? "speedometer" : "arrow.triangle.2.circlepath", expanded: expanded,
             action: isSpeed ? #selector(toggleSpeed) : #selector(toggleCache),
-            identifier: prefix + "Collapse", summary: stats.summary)
-        addCardContent(head, to: card)
-        guard expanded else { return card }
-        addCardContent(statsPeriodSelector(stats.period, prefix: prefix + "Period",
-            action: isSpeed ? #selector(onSpeedPeriod(_:)) : #selector(onCachePeriod(_:)), cardName: id.title), to: card)
+            identifier: prefix + "Collapse", summary: stats.summary, flow: s.isFlow,
+            graphic: stats.hitRate.map(GLMFlowPreview.cache))
+        guard expanded else { addCardContent(head, to: card); return card }
+        let periods = statsPeriodSelector(stats.period, prefix: prefix + "Period",
+            action: isSpeed ? #selector(onSpeedPeriod(_:)) : #selector(onCachePeriod(_:)), cardName: id.title, flow: s.isFlow)
+        if s.isFlow {
+            // 选择器在标题按钮上方，单独命中；点击周期不会同时折叠分区。
+            let header = NSView()
+            for child in [head, periods] { child.translatesAutoresizingMaskIntoConstraints = false; header.addSubview(child) }
+            NSLayoutConstraint.activate([
+                head.leadingAnchor.constraint(equalTo: header.leadingAnchor),
+                head.trailingAnchor.constraint(equalTo: header.trailingAnchor),
+                head.topAnchor.constraint(equalTo: header.topAnchor),
+                head.bottomAnchor.constraint(equalTo: header.bottomAnchor),
+                periods.trailingAnchor.constraint(equalTo: header.trailingAnchor, constant: -23),
+                periods.centerYAnchor.constraint(equalTo: header.centerYAnchor),
+                periods.widthAnchor.constraint(equalToConstant: panelContentWidth < 320 ? 126 : 138)
+            ])
+            addCardContent(header, to: card)
+            card.content.spacing = 8
+        } else {
+            addCardContent(head, to: card)
+            addCardContent(periods, to: card)
+        }
         if let error = stats.errorLine {
             addCardContent(panelLabel(error, color: .systemOrange), to: card)
         }
@@ -935,7 +1025,8 @@ extension AppDelegate {
         } else {
             for row in stats.rows {
                 addCardContent(statsLine(row.name, row.statA, row.statB, aWidth: 58, bWidth: isSpeed ? 54 : 60,
-                                         boldName: !isSpeed && row.name == "整体", outdated: stats.errorLine != nil), to: card)
+                                         boldName: !isSpeed && row.name == "整体", outdated: stats.errorLine != nil,
+                                         meter: row.ratio), to: card)
             }
         }
         return card
@@ -944,6 +1035,7 @@ extension AppDelegate {
     // MARK: 头部 / 底部（快照渲染；增量路径按需原位重建）
 
     private func makePanelHeader(_ s: GLMPanelSnapshot) -> NSView {
+        if s.isFlow { return makeFlowHeader(s) }
         let inner = panelContentWidth - 32
         let header = panelRow(); header.spacing = 12
         let icon = NSImageView(image: NSApp.applicationIconImage); icon.widthAnchor.constraint(equalToConstant: 32).isActive = true; icon.heightAnchor.constraint(equalToConstant: 32).isActive = true; header.addArrangedSubview(icon)
@@ -1012,17 +1104,7 @@ extension AppDelegate {
         return header
     }
 
-    // 底栏单行（2026-11-22）：版本胶囊 … spacer … 更新时间 + 刷新按钮；updateMessage 出现时
-    // footer 自然增高（不做 hard 高度约束，面板高度按 fittingSize 计算）。退出仅存 ⚙ 菜单，
-    // ⌘Q 由 GLMPanelRootView 兜底。
-    private func makePanelFooter(_ s: GLMPanelSnapshot) -> NSView {
-        let footer = GLMPanelStack(); footer.orientation = .vertical; footer.alignment = .leading; footer.spacing = 8
-        footer.edgeInsets = NSEdgeInsets()   // NSStackView 默认 6pt insets 会让单行不贴 slot 边缘
-        // 单行不用 NSStackView：gravityAreas 在固定行宽 + 弹性 spacer 下行尾不保证贴右
-        // （实测按钮右缘距 slot 右缘 ~13pt，左右边缘间距不对称），改为普通视图手排约束
-        let meta = NSView(); meta.translatesAutoresizingMaskIntoConstraints = false
-        // 版本胶囊（左，pillNeutral 新视觉态：常驻 6% / hover 12%，不影响其他按钮的 0/8%），
-        // 右上角 6px 更新圆点钉挂（越出边界 2pt；hitTest 由胶囊整体承接）
+    private func addClassicVersion(to meta: NSView, updateVisible: Bool) -> GLMPanelAction {
         let shortVersion = BuildInfo.version.split(separator: "-").first.map(String.init) ?? BuildInfo.version
         let version = GLMPanelAction(title: shortVersion, target: self, action: #selector(manualUpdate))
         version.isBordered = false; version.focusRingType = .default; version.wantsLayer = true
@@ -1038,13 +1120,33 @@ extension AppDelegate {
         version.widthAnchor.constraint(greaterThanOrEqualToConstant: ceil(version.attributedTitle.size().width) + 20).isActive = true
         let dot = GLMAccentDotView(); dot.translatesAutoresizingMaskIntoConstraints = false
         dot.wantsLayer = true; dot.layer?.cornerRadius = 3; dot.layer?.masksToBounds = true
-        dot.isHidden = !s.updateButtonVisible
+        dot.isHidden = !updateVisible
         meta.addSubview(version)
         meta.addSubview(dot)
         NSLayoutConstraint.activate([
             dot.widthAnchor.constraint(equalToConstant: 6), dot.heightAnchor.constraint(equalToConstant: 6),
             dot.topAnchor.constraint(equalTo: version.topAnchor, constant: -2),
             dot.trailingAnchor.constraint(equalTo: version.trailingAnchor, constant: -2)])
+        return version
+    }
+
+    // 底栏单行（2026-11-22）：版本胶囊 … spacer … 更新时间 + 刷新按钮；updateMessage 出现时
+    // footer 自然增高（不做 hard 高度约束，面板高度按 fittingSize 计算）。退出仅存 ⚙ 菜单，
+    // ⌘Q 由 GLMPanelRootView 兜底。
+    private func makePanelFooter(_ s: GLMPanelSnapshot) -> NSView {
+        let footer = GLMPanelStack(); footer.orientation = .vertical; footer.alignment = .leading; footer.spacing = 8
+        footer.edgeInsets = NSEdgeInsets()   // NSStackView 默认 6pt insets 会让单行不贴 slot 边缘
+        // 单行不用 NSStackView：gravityAreas 在固定行宽 + 弹性 spacer 下行尾不保证贴右
+        // （实测按钮右缘距 slot 右缘 ~13pt，左右边缘间距不对称），改为普通视图手排约束
+        let meta = NSView(); meta.translatesAutoresizingMaskIntoConstraints = false
+        // 流光把版本入口移到固定页眉，经典保留原版本胶囊。
+        let leading: GLMPanelAction
+        if s.isFlow {
+            leading = flowDetailsButton(s)
+            meta.addSubview(leading)
+        } else {
+            leading = addClassicVersion(to: meta, updateVisible: s.updateButtonVisible)
+        }
         // 更新时间（右一）：成功 → 「额度 HH:mm 更新」；主额度失败 → 红字「刷新失败」，tooltip 保留
         // 完整 errorLine（含「最后成功 …」原成功时间，时间口径绝不跳到失败时刻）；无数据 → 「—」
         let updatedAt: NSTextField
@@ -1056,7 +1158,8 @@ extension AppDelegate {
             updatedAt.font = .monospacedDigitSystemFont(ofSize: 11, weight: .medium)
             updatedAt.toolTip = "本次手动刷新结果：\(receipt.text)"
         } else if !s.quotaLastOKText.isEmpty {
-            updatedAt = panelLabel("额度 \(s.quotaLastOKText) 更新", size: 11, color: .secondaryLabelColor)
+            let prefix = s.isFlow ? "7 天额度" : "额度"
+            updatedAt = panelLabel("\(prefix) \(s.quotaLastOKText) 更新", size: 11, color: .secondaryLabelColor)
         } else {
             updatedAt = panelLabel("—", size: 11, color: .secondaryLabelColor)
         }
@@ -1069,16 +1172,17 @@ extension AppDelegate {
         // 自动 10s 轮询不置位；失败信号由更新时间红字承担，按钮文案不变
         let refresh = GLMPanelAction(title: "刷新", target: self, action: #selector(onRefresh))
         refresh.isBordered = false; refresh.focusRingType = .default; refresh.wantsLayer = true
-        refresh.layer?.cornerRadius = 6; refresh.subtleBackground = true
+        refresh.layer?.cornerRadius = 6; refresh.subtleBackground = !s.isFlow
         refresh.image = s.refreshBusy ? nil : NSImage(systemSymbolName: "arrow.clockwise", accessibilityDescription: "数据刷新")?
             .withSymbolConfiguration(NSImage.SymbolConfiguration(pointSize: 11, weight: .medium))
-        refresh.imagePosition = .imageLeft
+        refresh.imagePosition = s.isFlow ? .imageOnly : .imageLeft
         // isBordered=false 的 NSButton 内容默认左对齐：显式居中 + icon 紧贴 title，
         // 否则内容偏左、icon 与文字之间留出系统默认大间距
         refresh.alignment = .center
         refresh.imageHugsTitle = true
         refresh.contentTintColor = GLMPeakTint.accent
-        refresh.attributedTitle = NSAttributedString(string: s.refreshBusy ? "     刷新中…" : "刷新", attributes: [
+        let refreshTitle = s.isFlow ? "" : (s.refreshBusy ? "     刷新中…" : "刷新")
+        refresh.attributedTitle = NSAttributedString(string: refreshTitle, attributes: [
             .foregroundColor: GLMPeakTint.accent,
             .font: NSFont.systemFont(ofSize: 12, weight: .medium)])
         refresh.isEnabled = !s.refreshInFlight
@@ -1086,7 +1190,7 @@ extension AppDelegate {
         refresh.keyEquivalent = "r"; refresh.keyEquivalentModifierMask = .command
         refresh.identifier = NSUserInterfaceItemIdentifier("GLMRole.footer.refresh")
         refresh.heightAnchor.constraint(equalToConstant: 28).isActive = true
-        refresh.widthAnchor.constraint(equalToConstant: 80).isActive = true
+        refresh.widthAnchor.constraint(equalToConstant: s.isFlow ? 28 : 80).isActive = true
         meta.addSubview(refresh)
         if s.refreshBusy {
             let spinner = NSProgressIndicator()
@@ -1102,17 +1206,17 @@ extension AppDelegate {
                 spinner.heightAnchor.constraint(equalToConstant: 12)])
             if !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion { spinner.startAnimation(nil) }
         }
-        for v in [version, updatedAt, refresh] { v.translatesAutoresizingMaskIntoConstraints = false }
+        for v in [leading, updatedAt, refresh] { v.translatesAutoresizingMaskIntoConstraints = false }
         footer.addArrangedSubview(meta)
         NSLayoutConstraint.activate([
             // 左：胶囊贴左缘；右：按钮贴右缘；更新时间贴按钮左侧 —— 与 slot 左右内缩对称
-            version.leadingAnchor.constraint(equalTo: meta.leadingAnchor),
-            version.centerYAnchor.constraint(equalTo: meta.centerYAnchor),
+            leading.leadingAnchor.constraint(equalTo: meta.leadingAnchor, constant: s.isFlow ? 3 : 0),
+            leading.centerYAnchor.constraint(equalTo: meta.centerYAnchor),
             refresh.trailingAnchor.constraint(equalTo: meta.trailingAnchor),
             refresh.centerYAnchor.constraint(equalTo: meta.centerYAnchor),
             updatedAt.trailingAnchor.constraint(equalTo: refresh.leadingAnchor, constant: -8),
             updatedAt.centerYAnchor.constraint(equalTo: meta.centerYAnchor),
-            updatedAt.leadingAnchor.constraint(greaterThanOrEqualTo: version.trailingAnchor, constant: 8),
+            updatedAt.leadingAnchor.constraint(greaterThanOrEqualTo: leading.trailingAnchor, constant: 8),
             meta.heightAnchor.constraint(equalToConstant: 28)])
         meta.widthAnchor.constraint(equalTo: footer.widthAnchor).isActive = true
         if let failure = s.failureSummary, !s.showingCardSettings {
@@ -1125,7 +1229,7 @@ extension AppDelegate {
             label.setAccessibilityLabel(failure.text + "。详情：" + failure.details.replacingOccurrences(of: "\n", with: "；"))
             row.addArrangedSubview(label)
             row.addArrangedSubview(panelSpacer())
-            let details = panelButton(s.showingFailureDetails ? "返回面板" : "查看详情", #selector(toggleFailureDetails))
+            let details = panelButton(s.showingFailureDetails ? "返回面板" : (s.isFlow ? "失败原因" : "查看详情"), #selector(toggleFailureDetails))
             details.identifier = NSUserInterfaceItemIdentifier("GLMRole.footer.failureDetails")
             details.subtleBackground = true
             details.widthAnchor.constraint(equalToConstant: 78).isActive = true

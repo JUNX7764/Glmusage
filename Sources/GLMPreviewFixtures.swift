@@ -54,6 +54,14 @@ extension AppDelegate {
             usage.subscription = SubscriptionInfo(name: "GLM Coding Pro", expireDate: Date(timeIntervalSince1970: 1_820_000_000))
             subscriptionLastOK = now
         }
+        if let option = CommandLine.arguments.first(where: { $0.hasPrefix("--preview-flow-value=") }),
+           let percent = Double(option.dropFirst("--preview-flow-value=".count)), (0...100).contains(percent) {
+            usage.fiveHour = LimitEntry(label: "5 小时窗口", isFiveHour: true, limit: 12000,
+                used: 120 * (100 - percent), remaining: 120 * percent, usedRatio: 1 - percent / 100,
+                reset: now.addingTimeInterval(12600))
+            usage.week = LimitEntry(label: "7 天额度", isFiveHour: false, limit: 60000,
+                used: 40800, remaining: 19200, usedRatio: 0.68, reset: now.addingTimeInterval(229824))
+        }
         if empty {
             usage.tokensToday = nil
             usage.tokens7d = ModelUsage(totalTokens: 0, totalCalls: 0, byModel: [])
@@ -149,7 +157,7 @@ extension AppDelegate {
         if CommandLine.arguments.contains("--preview-errors") {
             localModelStatsError = "模拟本机数据读取失败"
         }
-        if showcase {
+        if showcase || (panelDesign == .flow && !empty && !newZCode && !CommandLine.arguments.contains("--preview-long")) {
             // 演示时三个汇总周期要可区分，今日总量与日图一致。
             let today = usage.dailyTokens?.last?.tokens ?? 0
             func totals(days: Int, calls: Double) -> ModelUsage {
@@ -160,6 +168,36 @@ extension AppDelegate {
             usage.tokensToday = totals(days: 1, calls: 142)
             usage.tokens7d = totals(days: 7, calls: 721)
             usage.tokens30d = totals(days: 30, calls: 3024)
+        }
+        if CommandLine.arguments.contains("--preview-flow-week-low") {
+            usage.week = LimitEntry(label: "7 天额度", isFiveHour: false, limit: 60000, used: 57000, remaining: 3000,
+                                    usedRatio: 0.95, reset: now.addingTimeInterval(259200))
+        }
+        if panelDesign == .flow, CommandLine.arguments.contains("--preview-quota-history-state=normal"),
+           CommandLine.arguments.contains("--preview-quota-history"), let week = usage.week, let reset = week.reset {
+            // 演示当前周期、上方周余量和重置日使用同一读数。此处只构造内存中的预览数据。
+            var history = GLMQuotaCycleState()
+            for (i, percent) in [93.0, 74, 62, 86, 54, 91, 79, 38, 73, 56, 96, 82].enumerated() {
+                let end = reset.addingTimeInterval(-Double(12 - i) * 604800)
+                let used = week.limit * percent / 100
+                let observation = GLMQuotaObservation(requestStartedAt: end.addingTimeInterval(-60),
+                    observedAt: end.addingTimeInterval(-59), limitCredits: week.limit,
+                    reportedUsedCredits: used, remainingCredits: week.limit - used, resetAt: end, planLevel: "PRO")
+                let start = end.addingTimeInterval(-604800)
+                let initial = GLMQuotaObservation(requestStartedAt: start, observedAt: start.addingTimeInterval(1),
+                    limitCredits: week.limit, reportedUsedCredits: 0, remainingCredits: week.limit, resetAt: end, planLevel: "PRO")
+                var record = GLMQuotaCycleRecord(initial, startKind: .observedTransition)
+                record.lastObservation = observation
+                record.end = .natural
+                history.closed.append(record)
+            }
+            history.current = GLMQuotaCycleRecord(.init(requestStartedAt: now, observedAt: now, limitCredits: week.limit,
+                reportedUsedCredits: week.used, remainingCredits: week.remaining, resetAt: reset, planLevel: "PRO"),
+                startKind: .firstObserved)
+            historySnapshot = GLMQuotaCycleSnapshot(state: history, isVolatile: false, isProtected: false, isUnsaved: false)
+        }
+        if CommandLine.arguments.contains("--preview-flow-expanded") {
+            expandedModelWindows = [0]
         }
         if CommandLine.arguments.contains("--preview-reset-expiring") { previewScene = .expiring }
         if CommandLine.arguments.contains("--preview-reset-none") { previewScene = .empty }
@@ -196,6 +234,8 @@ extension AppDelegate {
     private func previewDailyBuckets() -> [GLMDayBucket] {
         let cal = Calendar.current
         let todayStart = cal.startOfDay(for: Date())
+        let reference = CommandLine.arguments.contains { $0.hasPrefix("--preview-flow-value=") }
+        let amounts = [96,158,116,91,173,111,107,148,186,124,133,175,229,78,125,145,103,119,96,206,159,185,145,65,136,104,152,187,92,184]
         var buckets: [GLMDayBucket] = []
         for index in 0..<30 {
             guard let day = cal.date(byAdding: .day, value: index - 29, to: todayStart) else { continue }
@@ -203,6 +243,7 @@ extension AppDelegate {
             if index == 10 || index == 24 { tokens = 0 }                       // 有记录的零日
             if index == 29 { tokens = 2_000_000 }                              // 今日（部分累计，较昨日当前项）
             if index == 28 { tokens = 1_000_000 }                              // 昨日（较昨日基准）
+            if reference { tokens = Double(amounts[index]) * 10_000 }
             if CommandLine.arguments.contains("--preview-daily-gaps"), index == 3 || index == 4 || index == 17 {
                 tokens = nil                                                   // 缺失日（缺口）
             }

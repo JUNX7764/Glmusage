@@ -46,8 +46,9 @@
 - **开机自启**：偏好记录 = `~/Library/LaunchAgents/com.local.glm-usage.plist` 的存在与否，入口为面板页头 ⚙ 设置菜单（item 状态反映 plist 实况，点击即翻转）。**默认开启**（2026-11-22）：仅当用户从未显式选择（UserDefaults `login.explicitChoiceRecorded` 缺失）且无 plist 时，启动静默写入偏好——不 bootstrap（当前实例已在运行，bootstrap 会拉起第二实例叠位），下次登录由 launchd 接管、更新时由 update.sh 接管；任何显式 toggle 落盘都会记录选择标记，此后启动不再自动写，显式关闭过的用户永不被静默重新开启。切换时 App 只读探测（`launchctl print` + plist 存在性，决策矩阵见 `Sources/GLMLaunchAgent.swift`）；需要立即生效的两种结果弹三键确认（立即重启并生效 / 仅保存偏好 / ESC 取消），受控重启固定为「写/删 plist → 派生 detach helper → App 正常 exit(0) → helper 等进程消失并以 `pgrep -x` 按真实可执行进程名防双实例守卫后 bootstrap（ON）或 bootout+`open -n`（OFF）」，App 内绝不直接 bootstrap/bootout 自己；helper 失败写固定回执文件，下次启动提示一次后清除。已加载任务指向其他副本（身份不匹配）时只落盘偏好并报错，绝不碰别人的 job。
 - **自启保存失败**：偏好写入或移除失败时显示提示，不记为已保存，不派生重启助手。
 - **更新脚本接管规则**：`scripts/update.sh` 的 bootout 判定保持「已加载且身份匹配」；替换后的启动判定为 plist 偏好存在或原 job 已加载 → bootstrap（回滚同规则），两者皆无 → `open -n`。曾加载但偏好缺失的遗留状态按 App 同款定义恢复 plist 保守保留托管语义；plist 指向其他副本一律中止。
-- **刷新**：额度每 10 秒，慢项每 5 分钟；系统休眠唤醒后延迟 2.5 秒自动补刷一次全量数据（走既有 `RefreshGate` 去重）；失败保留旧值与原成功时间，并显示错误或过期状态。手动刷新立即禁点，超过 200 ms 才显示忙碌；额度与慢项（含本机统计）双通道完成后才结算，20 秒兜底只解除状态，不伪报成功。回执仅比较同连接、未过期且无错误或警告、带有效重置时间的官方 5H／7D 剩余比例；单窗变化显示旧值→新值，无变化与多窗变化分别提示「额度无变化」「额度已更新」，回执保留 2 秒，发生变化的百分比同步高亮。多项失败集中到底栏，点「查看详情」进入面板内的脱敏错误列表，Esc 返回。卡片继续标明旧值及原成功时间。已到重置时间时主百分比显示「—」，上次读数单列。
-- **阅读与悬停隐私**：主动点击关闭时只保存首个可见卡片 ID、卡内距离与滚动 Y；重开优先恢复同卡同距离，卡片消失时回退旧 Y 并钳制。悬停临时打开始终回顶部，不覆盖主动阅读位置；默认仅显示「当前账号」，点击固定后异步恢复真实账号。「悬停自动展开」与「悬停时隐藏账号信息」是独立偏好，后者默认开启，预览不读写生产偏好。
+- **刷新**：额度每 10 秒，慢项每 5 分钟；系统休眠唤醒后延迟 2.5 秒自动补刷一次全量数据（走既有 `RefreshGate` 去重）；失败保留旧值与原成功时间，并显示错误或过期状态。手动刷新立即禁点，超过 200 ms 才显示忙碌；额度与慢项（含本机统计）双通道完成后才结算，20 秒兜底只解除状态，不伪报成功。回执仅比较同连接、未过期且无错误或警告、带有效重置时间的官方 5H／7D 剩余比例；单窗变化显示旧值→新值，无变化与多窗变化分别提示「额度无变化」「额度已更新」，回执保留 2 秒，发生变化的百分比同步高亮。多项失败集中到底栏，点「失败原因」或经典版的「查看详情」进入面板内的脱敏错误列表，Esc 返回。卡片继续标明旧值及原成功时间。已到重置时间时主百分比显示「—」，上次读数单列。
+- **面板样式**　`panel.design.v1` 缺失或未知时使用 `flow`，显式选择 `classic` 会保留。经典布局沿用 `panelCardLayout.v1`，流光布局保存在 `panelCardLayout.flow.v1`。流光首次继承经典的自定义排序和显隐，默认每日图在重置卡之前，周期回顾收起。只展开明细不会写回布局。关闭后正常重开流光面板显示概览，切回经典时恢复原阅读位置。
+- **阅读与悬停隐私**：经典版主动点击关闭时只保存首个可见卡片 ID、卡内距离与滚动 Y；重开优先恢复同卡同距离，卡片消失时回退旧 Y 并钳制。悬停临时打开始终回顶部，不覆盖主动阅读位置；默认仅显示「当前账号」，点击固定后异步恢复真实账号。「悬停自动展开」与「悬停时隐藏账号信息」是独立偏好，后者默认开启，预览不读写生产偏好。
 
 凭据保存在本机，但查询智谱／ZCode 时会作为必要认证信息发送给对应服务；不会上传到开发者自有服务器。更新检查会连接 GitHub。应用只读取 ZCode 凭据，不修改凭据文件。
 
@@ -66,6 +67,21 @@ tests/keychain-upgrade/run.sh --migration
 ```
 
 连续升级验证范围、结果和复测步骤见[授权演练记录](verification/2026-12-19-keychain-service.md)。
+
+## 流光面板验证
+
+普通离线预览默认流光。历史测试命令默认使用经典版验证原几何和交互。下列各项也须逐个运行，退出后间隔至少 5 秒。截图使用工作区下已经建好的 `.tmp/` 目录。
+
+```bash
+app=./GlmUsage.app/Contents/MacOS/GlmUsage
+"$app" --preview-flow-test --preview-email --preview-quota-pace --preview-quota-history --preview-quota-history-state=normal
+"$app" --preview-flow-test --preview-dark --preview-narrow --preview-email --preview-email-long --preview-background=liquidGlass
+"$app" --preview-flow-value=66 --preview-email --preview-email-zcode --preview-screenshot .tmp/flow.png
+"$app" --preview-flow-details --preview-flow-value=66 --preview-email --preview-email-zcode --preview-quota-history --preview-quota-history-state=normal --preview-screenshot .tmp/details.png
+"$app" --preview-classic --preview-email --preview-quota-pace --preview-screenshot .tmp/classic.png
+```
+
+`--preview-flow-value=0…100` 仅改变预览夹具。可追加 `--preview-flow-week-low`、`--preview-flow-peak`、`--preview-flow-expanded`（搭配明细）或既有故障、过期和缺口参数。交互回归必须取得实际键盘焦点。检查日图原位展开、基准日期保留、刷新按分区替换、重置卡预览禁用、布局隔离、滚动、材质及系统回退。概览隐藏折叠的日图，隐藏额度时展示完整列表。
 
 ## 调试与自检
 
@@ -173,6 +189,7 @@ mkdir -p .tmp
 | `Sources/GLMReset*.swift`、`GLMPendingResetStore.swift` | 用卡确认、账号校验和防重记录 |
 | `Sources/GLMPanel*.swift`、`GLMDailyChart.swift` | 面板快照、组装、组件和每日图 |
 | `Sources/GLMQuotaGeometry.swift`、`GLMQuotaPresentation.swift` | 额度分段圆点与碰撞几何、可用时长、消耗进度比较和重置阶段文案 |
+| `Sources/GLMPanelDesign.swift`、`Sources/GLMFlow*.swift` | 样式偏好、概览与明细、原生玻璃标志、额度区、每日读数、摘要及交互回归 |
 | `Sources/GLMDailyComparison.swift` | 每日基准日选择、有效性校验、取消与绝对 Token 差纯逻辑 |
 | `Sources/GLMPanelPresentation.swift` | 首个可见卡片阅读锚点、移动恢复与隐藏回退几何 |
 | `Sources/GLMRefreshFeedback.swift` | 手动刷新双通道状态机、额度回执与失败汇总脱敏 |

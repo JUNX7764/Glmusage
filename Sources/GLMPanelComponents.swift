@@ -91,17 +91,26 @@ final class GLMPanelCard: NSView {
 
     let material: GLMPanelMaterial
     let content = GLMPanelStack()
+    let flow: GLMFlowSurface?
     private(set) var materialFace: GLMPanelMaterialFace?
 
-    init(material: GLMPanelMaterial = GLMPanelUI.material) {
+    init(material: GLMPanelMaterial = GLMPanelUI.material, flow: GLMFlowSurface? = nil) {
         self.material = material
+        self.flow = flow
         super.init(frame: .zero)
         translatesAutoresizingMaskIntoConstraints = false
         wantsLayer = true
-        layer?.cornerRadius = Self.cornerRadius
-        layer?.cornerCurve = .continuous
-        layer?.borderWidth = 0.5
-        if material.usesGlass {
+        if let flow {
+            let backing = GLMFlowSurfaceView(flow)
+            backing.frame = bounds
+            backing.autoresizingMask = [.width, .height]
+            addSubview(backing)
+        } else {
+            layer?.cornerRadius = Self.cornerRadius
+            layer?.cornerCurve = .continuous
+            layer?.borderWidth = 0.5
+        }
+        if flow == nil, material.usesGlass {
             let face = GLMPanelMaterialFace(material: material)
             face.translatesAutoresizingMaskIntoConstraints = false
             materialFace = face
@@ -118,11 +127,12 @@ final class GLMPanelCard: NSView {
         content.spacing = 6
         content.translatesAutoresizingMaskIntoConstraints = false
         addSubview(content)
+        let side = flow == nil ? Self.contentInset : GLMFlowPalette.inset
         NSLayoutConstraint.activate([
-            content.topAnchor.constraint(equalTo: topAnchor, constant: Self.verticalInset),
-            content.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -Self.verticalInset),
-            content.leadingAnchor.constraint(equalTo: leadingAnchor, constant: Self.contentInset),
-            content.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -Self.contentInset)
+            content.topAnchor.constraint(equalTo: topAnchor, constant: flow?.top ?? Self.verticalInset),
+            content.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -(flow?.bottom ?? Self.verticalInset)),
+            content.leadingAnchor.constraint(equalTo: leadingAnchor, constant: side),
+            content.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -side)
         ])
     }
 
@@ -130,6 +140,7 @@ final class GLMPanelCard: NSView {
     override var wantsUpdateLayer: Bool { true }
 
     override func updateLayer() {
+        guard flow == nil else { return }
         effectiveAppearance.performAsCurrentDrawingAppearance {
             layer?.backgroundColor = material.cardFill.cgColor
             layer?.borderColor = material.cardBorder.cgColor
@@ -235,7 +246,8 @@ extension GLMPanelSnapshot.QuotaCard.Window {
 }
 
 final class GLMQuotaBar: NSView {
-    private static let barHeight: CGFloat = 8
+    private var barHeight: CGFloat { flow ? (kind == .fiveHour ? 7 : 6) : 8 }
+    private let flow: Bool
     private let remaining: Double?
     private let pacePermille: Int?
     private let kind: GLMQuotaWindowKind
@@ -248,8 +260,8 @@ final class GLMQuotaBar: NSView {
 
     var dotCountForTesting: Int { kind.divisions - 1 }
     var visibleDotFramesForTesting: [CGRect] {
-        let track = NSRect(x: 0, y: bounds.midY - Self.barHeight / 2,
-                           width: bounds.width, height: Self.barHeight)
+        let track = NSRect(x: 0, y: bounds.midY - barHeight / 2,
+                           width: bounds.width, height: barHeight)
         let marker = pacePermille.flatMap {
             GLMQuotaBarGeometry.markerFrame(width: bounds.width, barY: bounds.minY,
                                             height: bounds.height, pacePermille: $0)
@@ -264,7 +276,8 @@ final class GLMQuotaBar: NSView {
                                                pacePermille: pacePermille, showsDetail: showsDetail)
     }
 
-    init(name: String, window: GLMPanelSnapshot.QuotaCard.Window) {
+    init(name: String, window: GLMPanelSnapshot.QuotaCard.Window, flow: Bool = false) {
+        self.flow = flow
         self.windowSnapshot = window
         remaining = window.barFill.map { Double($0) / 200 }
         pacePermille = window.pacePermille
@@ -272,9 +285,9 @@ final class GLMQuotaBar: NSView {
         detailText = window.interactionDetail
         super.init(frame: .zero)
         translatesAutoresizingMaskIntoConstraints = false
-        heightAnchor.constraint(equalToConstant: 14).isActive = true
+        heightAnchor.constraint(equalToConstant: flow ? 18 : 14).isActive = true
         focusRingType = .default
-        toolTip = window.barHint + (detailText == nil ? "" : "；悬停或 Tab 聚焦查看匀速折算详情")
+        toolTip = flow ? nil : window.barHint + (detailText == nil ? "" : "；悬停或 Tab 聚焦查看匀速折算详情")
         setAccessibilityElement(true)
         setAccessibilityRole(.image)
         setAccessibilityLabel([name, window.barHint, window.comparison?.detailText]
@@ -310,16 +323,25 @@ final class GLMQuotaBar: NSView {
     }
 
     override func draw(_ dirtyRect: NSRect) {
-        let radius = Self.barHeight / 2
-        let track = NSRect(x: 0, y: bounds.midY - radius, width: bounds.width, height: Self.barHeight)
-        NSColor.labelColor.withAlphaComponent(0.12).setFill()
+        let radius = barHeight / 2
+        let track = NSRect(x: 0, y: bounds.midY - radius, width: bounds.width, height: barHeight)
+        (flow ? NSColor.white.withAlphaComponent(0.23) : NSColor.labelColor.withAlphaComponent(0.12)).setFill()
         NSBezierPath(roundedRect: track, xRadius: radius, yRadius: radius).fill()
         var fill = track
         fill.size.width = 0
         if let remaining, remaining > 0 {
-            (windowSnapshot.muted ? NSColor.secondaryLabelColor : GLMRemainingColor.color(remaining)).setFill()
             fill.size.width = track.width * CGFloat(min(1, remaining))
-            NSBezierPath(roundedRect: fill, xRadius: radius, yRadius: radius).fill()
+            let path = NSBezierPath(roundedRect: fill, xRadius: radius, yRadius: radius)
+            if flow && !windowSnapshot.muted {
+                let low = windowSnapshot.persistentPaceWarning != nil || (kind == .sevenDay && remaining <= 0.10)
+                let start = GLMFlowPalette.color(low ? 0xFFE3BA : 0xCEFFED)
+                let end = GLMFlowPalette.color(low ? 0xFFA47E : (kind == .fiveHour ? 0x83EFBF : 0x8FDDC7))
+                NSGradient(starting: start, ending: end)?.draw(in: path, angle: 0)
+            } else {
+                let dim = flow ? NSColor.white.withAlphaComponent(0.4) : NSColor.secondaryLabelColor
+                (windowSnapshot.muted ? dim : GLMRemainingColor.color(remaining)).setFill()
+                path.fill()
+            }
         }
 
         let marker = pacePermille.flatMap {
@@ -327,8 +349,10 @@ final class GLMQuotaBar: NSView {
                                             height: bounds.height, pacePermille: $0)
         }
         let dark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
-        let trackDot = (dark ? NSColor.white : NSColor.black).withAlphaComponent(0.35)
-        let fillDot = (dark ? NSColor.black : NSColor.white).withAlphaComponent(0.55)
+        let trackDot = flow ? NSColor.white.withAlphaComponent(0.74)
+            : (dark ? NSColor.white : NSColor.black).withAlphaComponent(0.35)
+        let fillDot = flow ? GLMFlowPalette.base.withAlphaComponent(0.75)
+            : (dark ? NSColor.black : NSColor.white).withAlphaComponent(0.55)
         for dot in GLMQuotaBarGeometry.dotFrames(in: track, divisions: kind.divisions)
         where !GLMQuotaBarGeometry.dot(dot, collidesWith: marker) {
             trackDot.setFill()
@@ -345,15 +369,15 @@ final class GLMQuotaBar: NSView {
 
         if let gap = GLMQuotaBarGeometry.comparisonGapFrame(
             width: bounds.width, remaining: remaining, pacePermille: pacePermille, showsDetail: showsDetail) {
-            windowSnapshot.detailColor.setFill()
+            (flow ? windowSnapshot.flowDeltaTint : windowSnapshot.detailColor).setFill()
             backingAlignedRect(gap, options: .alignAllEdgesNearest).fill()
         }
 
         // 窗口背景色描边把竖线与同色填充分开。两端将整根竖线收在轨道宽度内。
         guard let marker else { return }
-        NSColor.windowBackgroundColor.setFill()
+        (flow ? GLMFlowPalette.header : NSColor.windowBackgroundColor).setFill()
         NSBezierPath(roundedRect: marker, xRadius: 1, yRadius: 1).fill()
-        NSColor.labelColor.setFill()
+        (flow ? NSColor.white : NSColor.labelColor).setFill()
         marker.insetBy(dx: 1, dy: 1).fill()
     }
     override func viewDidChangeEffectiveAppearance() { super.viewDidChangeEffectiveAppearance(); needsDisplay = true }

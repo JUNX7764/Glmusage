@@ -29,6 +29,9 @@ struct GLMPanelSnapshot: Equatable {
         var notes: String
     }
 
+    var design = GLMPanelDesign.classic
+    var flowDetails = false
+    var flowPeakExpanded = false
     var layout = GLMPanelLayout.default
     var showingCardSettings = false
     var updateProgressActive = false
@@ -215,6 +218,8 @@ struct GLMPanelSnapshot: Equatable {
     // MARK: MCP 工具卡
 
     struct MCPCard: Equatable {
+        var searchShare: Double?
+        var rows: [StatsCard.Row] = []
         var countText: String?
         var contentLine: String?              // nil = 收起（展开收起走结构层，此处冗余记录便于核对）
         var errorLine: String?
@@ -231,6 +236,7 @@ struct GLMPanelSnapshot: Equatable {
     // MARK: 模型速度 / 缓存命中卡
 
     struct StatsCard: Equatable {
+        var hitRate: Double?
         var period = GLMLocalModelStats.Period.sevenDays
         var errorLine: String?
         var summary: SectionSummary?
@@ -240,6 +246,7 @@ struct GLMPanelSnapshot: Equatable {
             var name: String
             var statA: String
             var statB: String
+            var ratio: Double?
         }
 
         func foldedSummary(for id: GLMPanelCardID, snapshot: GLMLocalModelStats.Snapshot?) -> SectionSummary {
@@ -283,7 +290,8 @@ struct GLMPanelSnapshot: Equatable {
     /// 结构性变化：布局/设置页/横幅/进度行/更新按钮/恢复入口/展开收起/周期切换。
     /// 任一成立必须整棵重建，不得逐卡短路。
     func containsStructuralChange(to other: GLMPanelSnapshot) -> Bool {
-        layout != other.layout
+        design != other.design || flowDetails != other.flowDetails
+            || layout != other.layout
             || showingCardSettings != other.showingCardSettings
             || showingFailureDetails != other.showingFailureDetails
             || (showingFailureDetails && failureSummary != other.failureSummary)
@@ -301,10 +309,10 @@ struct GLMPanelSnapshot: Equatable {
         if material != other.material { return true }
         switch id {
         case .quota: return quota != other.quota
-        case .peak: return peak != other.peak
+        case .peak: return peak != other.peak || flowPeakExpanded != other.flowPeakExpanded
         case .resetCards: return resetCards != other.resetCards
         case .usage: return usage != other.usage
-        case .daily: return daily != other.daily
+        case .daily: return daily != other.daily || (isFlow && flowTodayCalls != other.flowTodayCalls)
         case .history: return history != other.history
         case .mcp: return mcp != other.mcp
         case .speed: return speed != other.speed
