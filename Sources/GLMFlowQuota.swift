@@ -6,7 +6,13 @@ extension AppDelegate {
         let card = s.sectionCard(.quota)
         let narrow = panelContentWidth < 320
         let highContrast = s.material.increasedContrast
-        let secondary = highContrast ? NSColor.white : GLMFlowPalette.secondary
+        let header = card.flow?.kind == .quota
+        let primary = header ? NSColor.white : s.material.foreground(.labelColor)
+        let secondary = header ? (highContrast ? NSColor.white : GLMFlowPalette.secondary)
+                               : s.material.foreground(.secondaryLabelColor)
+        let accent = header ? GLMFlowPalette.mint : GLMFlowPalette.accent
+        let warning = header ? GLMFlowPalette.warning : GLMRemainingColor.color(0.1)
+        let amber = header ? GLMFlowPalette.amber : GLMPeakTint.warm
         card.content.spacing = 6
 
         func label(_ text: String, _ size: CGFloat, _ weight: NSFont.Weight = .regular,
@@ -22,7 +28,7 @@ extension AppDelegate {
 
         func percent(_ w: GLMPanelSnapshot.QuotaCard.Window, role: String, size: CGFloat) -> NSTextField {
             let color = w.muted || w.barFill == nil ? secondary.withAlphaComponent(0.81)
-                : w.emphasized ? GLMFlowPalette.mint : .white
+                : w.emphasized ? accent : primary
             let text = w.percentText as NSString
             let value = NSMutableAttributedString(string: w.percentText, attributes: [
                 .foregroundColor: color,
@@ -42,7 +48,7 @@ extension AppDelegate {
 
         func reset(_ w: GLMPanelSnapshot.QuotaCard.Window, role: String) -> NSTextField {
             let field = label(w.resetText, narrow ? 11 : 11.5, w.resetPhase == .approaching ? .medium : .regular,
-                              w.resetPhase == .approaching ? GLMFlowPalette.mint : secondary)
+                              w.resetPhase == .approaching ? accent : secondary)
             field.identifier = .init("GLMRole.quota.\(role).reset")
             field.setAccessibilityLabel(w.resetText)
             field.toolTip = w.resetOriginalText
@@ -50,7 +56,7 @@ extension AppDelegate {
         }
 
         func track(_ w: GLMPanelSnapshot.QuotaCard.Window, role: String, name: String) -> GLMQuotaBar {
-            let bar = GLMQuotaBar(name: name, window: w, flow: true)
+            let bar = GLMQuotaBar(name: name, window: w, style: header ? .flowHeader : .flowBody)
             bar.identifier = .init("GLMRole.quota.\(role)")
             let area = GLMQuotaInteractionStack(progress: bar)
             area.addArrangedSubview(bar)
@@ -59,120 +65,135 @@ extension AppDelegate {
             return bar
         }
 
-        func note(_ text: String?, color: NSColor = GLMFlowPalette.amber, role: String? = nil) {
+        func note(_ text: String?, color: NSColor? = nil, role: String? = nil) {
             guard let text, !text.isEmpty else { return }
-            let field = panelLabel(text, size: 11, color: color)
+            let field = panelLabel(text, size: 11, color: color ?? amber)
             if let role { field.identifier = .init("GLMRole.quota.\(role).paceWarning") }
             addCardContent(field, to: card)
         }
 
-        func status(_ w: GLMPanelSnapshot.QuotaCard.Window, role: String) {
+        func status(_ w: GLMPanelSnapshot.QuotaCard.Window) {
             if w.resetPhase == .elapsed { note(w.remainingLine, color: secondary) }
-            note(w.lastOKLine ?? w.errorLine, color: w.lastOKLine == nil ? GLMFlowPalette.warning : secondary)
+            note(w.lastOKLine ?? w.errorLine, color: w.lastOKLine == nil ? warning : secondary)
             note(w.warningLine)
             note(w.staleLine)
         }
 
-        let five = s.quota.fiveHour
-        let first = NSView()
-        let mark = GLMFlowMark(window: five, highContrast: highContrast)
-        mark.identifier = .init("GLMRole.flow.mark")
-        let title = label(five.muted && five.barFill != nil ? "5 小时上次剩余" : "5 小时剩余",
-                          narrow ? 13 : 14, .medium)
-        let reading = percent(five, role: "fiveHour", size: narrow ? 48 : 57)
-        let normalCredit = five.resetPhase == .elapsed ? "上个窗口已结束" : five.remainingLine ?? "暂无数据"
-        let credits = label(normalCredit, narrow ? 11.5 : 12.5, .medium, secondary)
-        credits.identifier = .init("GLMRole.quota.fiveHour.balance")
-        credits.toolTip = normalCredit
-        let time = reset(five, role: "fiveHour")
-        let height: CGFloat = narrow ? 112 : 129
-        for v in [mark, title, reading, credits, time] {
-            v.translatesAutoresizingMaskIntoConstraints = false
-            first.addSubview(v)
-        }
-        for v in [title, reading, credits, time] {
-            v.leadingAnchor.constraint(equalTo: first.leadingAnchor).isActive = true
-            v.trailingAnchor.constraint(lessThanOrEqualTo: first.trailingAnchor,
-                                        constant: narrow ? -93 : -116).isActive = true
-        }
-        NSLayoutConstraint.activate([
-            first.heightAnchor.constraint(equalToConstant: height),
-            title.topAnchor.constraint(equalTo: first.topAnchor),
-            reading.topAnchor.constraint(equalTo: title.bottomAnchor, constant: narrow ? 0 : 2),
-            time.bottomAnchor.constraint(equalTo: first.bottomAnchor),
-            credits.bottomAnchor.constraint(equalTo: time.topAnchor, constant: -3),
-            mark.centerYAnchor.constraint(equalTo: first.centerYAnchor),
-            mark.trailingAnchor.constraint(equalTo: first.trailingAnchor, constant: 17),
-            mark.widthAnchor.constraint(equalToConstant: narrow ? 149 : 177),
-            mark.heightAnchor.constraint(equalToConstant: narrow ? 116 : 140)
-        ])
-        addCardContent(first, to: card)
-        let bar = track(five, role: "fiveHour", name: "5 小时")
-        if let comparison = five.comparison {
-            let originalTitle = title.stringValue
-            bar.onInteraction = { [weak title, weak credits] inspecting in
-                title?.stringValue = inspecting ? comparison.allowanceText : originalTitle
-                credits?.stringValue = inspecting ? comparison.statusText : normalCredit
-                credits?.textColor = inspecting ? five.flowDeltaTint : secondary
+        func addHeaderReading(_ five: GLMPanelSnapshot.QuotaCard.Window) {
+            let first = NSView()
+            let mark = GLMFlowMark(window: five, highContrast: highContrast)
+            mark.identifier = .init("GLMRole.flow.mark")
+            let title = label(five.muted && five.barFill != nil ? "5 小时上次剩余" : "5 小时剩余",
+                              narrow ? 13 : 14, .medium)
+            let reading = percent(five, role: "fiveHour", size: narrow ? 48 : 57)
+            let normalCredit = five.resetPhase == .elapsed ? "上个窗口已结束" : five.remainingLine ?? "暂无数据"
+            let credits = label(normalCredit, narrow ? 11.5 : 12.5, .medium, secondary)
+            credits.identifier = .init("GLMRole.quota.fiveHour.balance")
+            credits.toolTip = normalCredit
+            let time = reset(five, role: "fiveHour")
+            let height: CGFloat = narrow ? 112 : 129
+            for v in [mark, title, reading, credits, time] {
+                v.translatesAutoresizingMaskIntoConstraints = false
+                first.addSubview(v)
             }
-        }
-        note(five.persistentPaceWarning, color: GLMFlowPalette.warning, role: "fiveHour")
-        status(five, role: "fiveHour")
-
-        let line = NSView()
-        line.wantsLayer = true
-        line.layer?.backgroundColor = GLMFlowPalette.divider.cgColor
-        line.heightAnchor.constraint(equalToConstant: 1).isActive = true
-        addCardContent(line, to: card)
-        card.content.setCustomSpacing(10, after: line)
-        let week = s.quota.week
-        let weekHead = panelRow()
-        weekHead.spacing = narrow ? 5 : 8
-        let weekTitle = label(week.muted && week.barFill != nil ? "7 天上次剩余" : "7 天剩余",
-                              narrow ? 12 : 13, .medium, secondary)
-        weekTitle.setContentCompressionResistancePriority(.required, for: .horizontal)
-        let weekTime = reset(week, role: "sevenDay")
-        weekTime.alignment = .right
-        let weekValue = percent(week, role: "sevenDay", size: narrow ? 22 : 26)
-        let width = panelContentWidth - 2 * GLMFlowPalette.inset
-        let timeBelow = weekTitle.intrinsicContentSize.width + weekTime.intrinsicContentSize.width
-            + weekValue.intrinsicContentSize.width + 3 * weekHead.spacing > width
-        weekHead.addArrangedSubview(weekTitle)
-        weekHead.addArrangedSubview(weekValue)
-        weekHead.addArrangedSubview(panelSpacer())
-        if !timeBelow { weekHead.addArrangedSubview(weekTime) }
-        addCardContent(weekHead, to: card)
-        if timeBelow {
-            weekTime.alignment = .left
-            addCardContent(weekTime, to: card)
-        }
-        let weekTrack = track(week, role: "sevenDay", name: "7 天")
-        if week.resetPhase != .elapsed {
-            let credit = label(week.remainingLine ?? "暂无数据", 11.5, .regular, secondary)
-            credit.identifier = .init("GLMRole.quota.sevenDay.balance")
-            credit.toolTip = credit.stringValue
-            let row = panelRow()
-            row.addArrangedSubview(credit)
-            row.addArrangedSubview(panelSpacer())
-            var secondLine: NSTextField?
-            if let comparison = week.comparison {
-                let urgent = week.persistentPaceWarning != nil
-                let value = urgent ? comparison.detailText : comparison.statusText
-                let delta = label(value, 11.5, urgent ? .semibold : .regular, week.flowDeltaTint)
-                if urgent { delta.identifier = .init("GLMRole.quota.sevenDay.paceWarning") }
-                let space = credit.intrinsicContentSize.width + delta.intrinsicContentSize.width + 9
-                if space > width {
-                    secondLine = delta
-                } else { row.addArrangedSubview(delta) }
-                let normal = credit.stringValue
-                weekTrack.onInteraction = { [weak credit] inspecting in
-                    credit?.stringValue = inspecting ? comparison.allowanceText : normal
+            for v in [title, reading, credits, time] {
+                v.leadingAnchor.constraint(equalTo: first.leadingAnchor).isActive = true
+                v.trailingAnchor.constraint(lessThanOrEqualTo: first.trailingAnchor,
+                                            constant: narrow ? -93 : -116).isActive = true
+            }
+            NSLayoutConstraint.activate([
+                first.heightAnchor.constraint(equalToConstant: height),
+                title.topAnchor.constraint(equalTo: first.topAnchor),
+                reading.topAnchor.constraint(equalTo: title.bottomAnchor, constant: narrow ? 0 : 2),
+                time.bottomAnchor.constraint(equalTo: first.bottomAnchor),
+                credits.bottomAnchor.constraint(equalTo: time.topAnchor, constant: -3),
+                mark.centerYAnchor.constraint(equalTo: first.centerYAnchor),
+                mark.trailingAnchor.constraint(equalTo: first.trailingAnchor, constant: 17),
+                mark.widthAnchor.constraint(equalToConstant: narrow ? 149 : 177),
+                mark.heightAnchor.constraint(equalToConstant: narrow ? 116 : 140)
+            ])
+            addCardContent(first, to: card)
+            let bar = track(five, role: "fiveHour", name: "5 小时")
+            if let comparison = five.comparison {
+                let originalTitle = title.stringValue
+                bar.onInteraction = { [weak title, weak credits] inspecting in
+                    title?.stringValue = inspecting ? comparison.allowanceText : originalTitle
+                    credits?.stringValue = inspecting ? comparison.statusText : normalCredit
+                    credits?.textColor = inspecting ? five.flowDeltaTint : secondary
                 }
             }
-            addCardContent(row, to: card)
-            if let secondLine { addCardContent(secondLine, to: card) }
+            note(five.persistentPaceWarning, color: GLMFlowPalette.warning, role: "fiveHour")
+            status(five)
         }
-        status(week, role: "sevenDay")
+
+        // 正文中的两个窗口与顶部周额度共用排版，窄屏按实际宽度折行。
+        func addWindow(_ w: GLMPanelSnapshot.QuotaCard.Window, name: String, role: String) {
+            let row = panelRow()
+            row.spacing = narrow ? 5 : 8
+            let old = w.muted && w.barFill != nil
+            let title = label(name + (old ? "上次剩余" : "剩余"), narrow ? 12 : 13,
+                              header ? .medium : .semibold, header ? secondary : primary)
+            title.setContentCompressionResistancePriority(.required, for: .horizontal)
+            let time = reset(w, role: role)
+            let valueSize: CGFloat = header ? (narrow ? 22 : 26) : (narrow ? 17 : 19)
+            let value = percent(w, role: role, size: valueSize)
+            let width = panelContentWidth - 2 * GLMFlowPalette.inset
+            let timeBelow = title.intrinsicContentSize.width + time.intrinsicContentSize.width
+                + value.intrinsicContentSize.width + 3 * row.spacing > width
+            row.addArrangedSubview(title)
+            row.addArrangedSubview(value)
+            row.addArrangedSubview(panelSpacer())
+            if !timeBelow {
+                time.alignment = .right
+                row.addArrangedSubview(time)
+            }
+            addCardContent(row, to: card)
+            if timeBelow { addCardContent(time, to: card) }
+            let bar = track(w, role: role, name: name)
+            if w.resetPhase != .elapsed {
+                let normal = w.remainingLine ?? "暂无数据"
+                let balanceSize: CGFloat = 11.5
+                let credit = label(normal, balanceSize, .regular, secondary)
+                credit.identifier = .init("GLMRole.quota.\(role).balance")
+                credit.toolTip = normal
+                let balance = panelRow()
+                balance.addArrangedSubview(credit)
+                balance.addArrangedSubview(panelSpacer())
+                var secondLine: NSTextField?
+                if let comparison = w.comparison {
+                    let urgent = w.persistentPaceWarning != nil
+                    let text = urgent ? comparison.detailText : comparison.statusText
+                    let foreground = header ? w.flowDeltaTint : (urgent ? warning : w.detailColor)
+                    let delta = label(text, balanceSize, urgent ? .semibold : .regular, foreground)
+                    if urgent { delta.identifier = .init("GLMRole.quota.\(role).paceWarning") }
+                    // 悬停时切到折合时长，预留两种文本中较宽的一项，避免挤掉差值。
+                    let allowance = (comparison.allowanceText as NSString)
+                        .size(withAttributes: [.font: NSFont.systemFont(ofSize: balanceSize)]).width
+                    let space = max(credit.intrinsicContentSize.width, allowance) + delta.intrinsicContentSize.width + 9
+                    if space > width { secondLine = delta } else { balance.addArrangedSubview(delta) }
+                    bar.onInteraction = { [weak credit] inspecting in
+                        credit?.stringValue = inspecting ? comparison.allowanceText : normal
+                    }
+                }
+                addCardContent(balance, to: card)
+                if let secondLine { addCardContent(secondLine, to: card) }
+            }
+            status(w)
+        }
+
+        if header {
+            addHeaderReading(s.quota.fiveHour)
+            let line = NSView()
+            line.wantsLayer = true
+            line.layer?.backgroundColor = GLMFlowPalette.divider.cgColor
+            line.heightAnchor.constraint(equalToConstant: 1).isActive = true
+            addCardContent(line, to: card)
+            card.content.setCustomSpacing(10, after: line)
+        } else {
+            addWindow(s.quota.fiveHour, name: "5 小时", role: "fiveHour")
+            if let last = card.content.arrangedSubviews.last { card.content.setCustomSpacing(12, after: last) }
+        }
+        addWindow(s.quota.week, name: "7 天", role: "sevenDay")
         if s.planTier.title == nil { note(s.quota.subscriptionLine, color: secondary) }
         note(s.quota.subscriptionErrorLine ?? s.quota.subscriptionStaleLine)
         return card
@@ -207,9 +228,7 @@ extension AppDelegate {
         change.maximumNumberOfLines = 1
         change.lineBreakMode = .byTruncatingTail
         row.addArrangedSubview(change)
-        let arrow = panelSymbol(s.flowPeakExpanded ? "chevron.up" : "chevron.down", color: secondary)
-        arrow.symbolConfiguration = .init(pointSize: 9, weight: .medium)
-        row.addArrangedSubview(arrow)
+        row.addArrangedSubview(panelDisclosure(expanded: s.flowPeakExpanded, color: secondary))
         button.addSubview(row)
         NSLayoutConstraint.activate([
             row.leadingAnchor.constraint(equalTo: button.leadingAnchor),

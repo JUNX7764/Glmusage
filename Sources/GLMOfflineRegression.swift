@@ -2312,6 +2312,7 @@ extension GLMOfflineRegression {
         let first = GLMFlowSurface(.peak, snapshot: reordered)
         try expect(first.kind == .section && !first.rule && reordered.drawsSectionRule(before: .daily),
                    "no leading rule or quota colors when quota is hidden")
+        try testFlowCardSurfaces()
         state.structure.dailyExpanded = false
         try expect(!state.displayedCards.contains(.daily), "folded daily is omitted from overview")
         state.layout.setVisible(false, for: .quota)
@@ -2341,5 +2342,43 @@ extension GLMOfflineRegression {
         let mode = GLMPreviewMode(arguments: ["--preview-flow-test"])
         try expect(mode.enabled && mode.autoOpen && mode.testingPopover, "native flow regression must stay offline")
         print("GLM flow defaults, upgrade, layout isolation, snapshot and freshness: PASS")
+    }
+
+    /// 逐一覆盖九张卡的显隐组合。移动额度、隐藏前卡或收起明细后都要按实际顺序重新取色。
+    private static func testFlowCardSurfaces() throws {
+        let ids = GLMPanelCardID.allCases
+        var moved = GLMPanelLayout.flowDefault
+        moved.move(.usage, to: 0)
+        var split = moved
+        split.move(.peak, to: 5)
+        for order in [GLMPanelLayout.flowDefault, moved, split] {
+            for mask in 0..<(1 << ids.count) {
+                var s = GLMPanelSnapshot()
+                s.design = .flow
+                s.layout = order
+                for (bit, id) in ids.enumerated() { s.layout.setVisible(mask & (1 << bit) != 0, for: id) }
+                for details in [false, true] {
+                    s.flowDetails = details
+                    let cards = s.displayedCards
+                    try expect(details ? cards == s.layout.visibleOrder : cards.allSatisfy(s.layout.isVisible),
+                               "hidden or missing flow card")
+                    let top = cards.first == .quota
+                    let joined = top && cards.dropFirst().first == .peak
+                    for (index, id) in cards.enumerated() {
+                        let surface = GLMFlowSurface(id, snapshot: s)
+                        let kind: GLMFlowSurface.Kind = top && index == 0 ? .quota
+                            : joined && index == 1 ? .attachedPeak : .section
+                        let firstBody = top && index == (joined ? 2 : 1)
+                        try expect(surface.kind == kind && surface.rule == (index > 0 && !firstBody),
+                                   "flow surface or divider: \(id) in \(cards)")
+                    }
+                }
+            }
+        }
+        var notice = GLMPanelSnapshot()
+        notice.design = .flow
+        notice.updateButtonVisible = true
+        try expect(!notice.hasFlowQuotaHeader && !notice.peakFollowsQuota, "banner separates quota from header")
+        print("GLM flow surfaces: PASS (512 visibility masks, 3 orders, overview and details)")
     }
 }

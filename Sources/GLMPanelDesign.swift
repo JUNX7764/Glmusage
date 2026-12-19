@@ -66,12 +66,17 @@ extension GLMPanelSnapshot {
         return cards[i - 1]
     }
 
-    /// 概览和明细可能顺序不同。峰谷只在紧接额度时延续额度底色。
-    var peakFollowsQuota: Bool { previousCard(before: .peak) == .quota }
+    /// 深色背景只从页眉向下延续。排序、显隐或前置横幅使额度离开页眉时，按正文分区渲染。
+    var hasFlowQuotaHeader: Bool {
+        isFlow && !isSecondaryPage && displayedCards.first == .quota
+            && !updateProgressActive && updateConfirmation == nil && !updateButtonVisible && recoveryAction == .none
+    }
+
+    var peakFollowsQuota: Bool { hasFlowQuotaHeader && previousCard(before: .peak) == .quota }
 
     func drawsSectionRule(before id: GLMPanelCardID) -> Bool {
         guard let previous = previousCard(before: id) else { return false }
-        return previous != .quota && !(previous == .peak && peakFollowsQuota)
+        return !hasFlowQuotaHeader || (previous != .quota && !(previous == .peak && peakFollowsQuota))
     }
 }
 

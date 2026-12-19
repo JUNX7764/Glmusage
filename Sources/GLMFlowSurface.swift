@@ -40,7 +40,7 @@ struct GLMFlowSurface {
         increasedContrast = s.material.increasedContrast
         strength = s.quota.fiveHour.flowPower
         switch id {
-        case .quota:
+        case .quota where s.hasFlowQuotaHeader:
             kind = .quota; top = 7; bottom = 12; rule = false
         case .peak:
             kind = s.peakFollowsQuota ? .attachedPeak : .section

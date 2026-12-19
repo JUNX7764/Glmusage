@@ -14,7 +14,8 @@ extension AppDelegate {
         card.content.spacing = 5
 
         let title = NSTextField(labelWithString: "每日用量")
-        title.font = .systemFont(ofSize: narrow ? 12 : 13, weight: .medium)
+        title.font = expanded ? .systemFont(ofSize: narrow ? 12 : 13, weight: .medium)
+                              : .systemFont(ofSize: 12.5, weight: .semibold)
         title.textColor = material.foreground(.labelColor)
         title.identifier = GLMDailyUsageSectionView.dateLabelIdentifier
         let value = NSTextField(labelWithString: "")
@@ -27,8 +28,9 @@ extension AppDelegate {
         period.lineBreakMode = .byTruncatingTail
         period.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         let head = panelRow()
-        head.spacing = 5
-        for field in [title, value] { head.addArrangedSubview(field) }
+        head.spacing = expanded ? 5 : 6
+        head.addArrangedSubview(title)
+        if expanded { head.addArrangedSubview(value) }
         head.addArrangedSubview(panelSpacer())
         head.addArrangedSubview(period)
         let toggle = GLMPanelAction(title: "", target: self, action: #selector(toggleDaily))
@@ -40,9 +42,7 @@ extension AppDelegate {
             head.heightAnchor.constraint(equalToConstant: 24).isActive = true
             addCardContent(head, to: card)
         } else {
-            let arrow = panelSymbol(expanded ? "chevron.down" : "chevron.right")
-            arrow.symbolConfiguration = .init(pointSize: 10, weight: .medium)
-            head.addArrangedSubview(arrow)
+            head.addArrangedSubview(panelDisclosure(expanded: expanded))
             head.translatesAutoresizingMaskIntoConstraints = false
             toggle.addSubview(head)
             NSLayoutConstraint.activate([

@@ -188,6 +188,31 @@ extension AppDelegate {
         settle(0.4)
         guard view("GLMRole.footer.refresh", as: NSButton.self).isEnabled,
               !manualRefreshInFlight else { fail("manual refresh completion") }
+
+        // 额度与峰谷一起下移时，两行都使用正文样式。隐藏前一张卡后自动衔接页眉。
+        panelLayout.move(.usage, to: 0)
+        rebuildPanel(); settle()
+        guard panelCardView(.quota)?.flow?.kind == .quota else { fail("overview lost quota header") }
+        click("GLMRole.footer.details")
+        guard panelCardView(.quota)?.flow?.kind == .section, panelCardView(.quota)?.flow?.rule == true,
+              panelCardView(.peak)?.flow?.kind == .section, panelCardView(.daily)?.flow?.rule == true,
+              findPanelView(panelRoot, identifier: "GLMRole.flow.mark") == nil else { fail("quota in body") }
+        let weekBar: GLMQuotaBar = view("GLMRole.quota.sevenDay")
+        let credit: NSTextField = view("GLMRole.quota.sevenDay.balance")
+        let originalBalance = credit.stringValue
+        if let detail = lastPanelSnapshot?.quota.week.comparison?.allowanceText, weekBar.acceptsFirstResponder {
+            weekBar.setRowHovered(true)
+            guard credit.stringValue == detail else { fail("inline quota inspection") }
+            weekBar.setRowHovered(false)
+            guard credit.stringValue == originalBalance else { fail("inline quota balance restore") }
+        }
+        panelLayout.setVisible(false, for: .usage)
+        rebuildPanel(); settle()
+        guard panelCardView(.quota)?.flow?.kind == .quota, panelCardView(.peak)?.flow?.kind == .attachedPeak,
+              findPanelView(panelRoot, identifier: "GLMRole.flow.mark") != nil else { fail("restored quota header") }
+        panelLayout = flowLayout
+        rebuildPanel(); settle()
+        click("GLMRole.footer.details")
         usage.fiveHourError = "模拟暂时失败"; usage.weekError = "模拟周读取失败"
         rebuildPanel(); settle()
         guard lastPanelSnapshot?.quota.fiveHour.flowPower == 0, lastPanelSnapshot?.quota.fiveHour.muted == true,
@@ -220,7 +245,12 @@ extension AppDelegate {
         rebuildPanel(); settle()
         guard !flowDetails, lastPanelSnapshot?.offersFlowDetails == false,
               panelCardView(.usage) != nil, panelCardView(.quota) == nil else { fail("hidden quota") }
-        for id in GLMPanelCardID.allCases { panelLayout.setVisible(false, for: id) }
+        for id in GLMPanelCardID.allCases { panelLayout.setVisible(id == .peak, for: id) }
+        rebuildPanel(); settle()
+        guard abs(panelScroll.contentView.bounds.height - panelRoot.frame.height) <= 2 else {
+            fail("single row leaves extra space")
+        }
+        panelLayout.setVisible(false, for: .peak)
         rebuildPanel(); settle()
         guard findPanelView(panelRoot, identifier: "GLMPanelEmptyState") != nil else { fail("all hidden") }
         restoreDefaultPanelLayout(); settle()
@@ -237,7 +267,7 @@ extension AppDelegate {
         let unmasked: NSTextField = view("GLMRole.header.account")
         guard !panelPresentedByHover, unmasked.stringValue == "ZCode · preview@example.com",
               !flowDetails, dailySelectedIndex == nil, dailyBaselineDay == nil else { fail("pinned account") }
-        print("GLM flow test: PASS (key window, Tab, mouse, geometry, chart, incremental and manual refresh, sections, periods, settings, styles, failures, empty, privacy)")
+        print("GLM flow test: PASS (key window, Tab, mouse, geometry, chart, incremental and manual refresh, sections, periods, settings, styles, reordered quota, failures, single row, empty, privacy)")
         exit(0)
     }
 }

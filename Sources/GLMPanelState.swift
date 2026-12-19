@@ -44,6 +44,7 @@ extension AppDelegate {
         s.refreshBusy = manualRefreshState.showsBusy
         s.refreshReceipt = manualRefreshReceipt
         // 额度卡
+        let flow = s.isFlow
         func quotaWindow(_ entry: LimitEntry?, _ error: String?, _ warning: String?, _ last: Date?, _ stale: Bool,
                          kind: GLMQuotaWindowKind) -> GLMPanelSnapshot.QuotaCard.Window {
             var window = GLMPanelSnapshot.QuotaCard.Window()
@@ -72,7 +73,8 @@ extension AppDelegate {
                     window.bandPercent = -1
                     window.barFill = nil
                 } else {
-                    window.remainingLine = fresh ? balance : "上次剩余 " + balance
+                    // 流光的窗口标题已标明“上次剩余”。不重复占用积分行的宽度。
+                    window.remainingLine = fresh || flow ? balance : "上次剩余 " + balance
                 }
                 window.comparison = GLMQuotaPresentation.comparison(
                     percentText: window.percentText, pacePermille: window.pacePermille,

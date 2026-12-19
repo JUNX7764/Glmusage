@@ -368,7 +368,8 @@ extension AppDelegate {
         let flow = panelDesign == .flow
         // 流光页眉高度随账号行而变。加上页眉 12+12、页脚 8+12 和两条 1pt 分隔线。
         let chrome = flow ? panelHeaderSlot.fittingSize.height + 46 : 78
-        let fullHeight = max(250, root.fittingSize.height + footerHeight + chrome)
+        let contentHeight = root.fittingSize.height + footerHeight + chrome
+        let fullHeight = flow ? contentHeight : max(250, contentHeight)
         let rawHeight = screenshotFull ? fullHeight : min(maxHeight * 0.82, fullHeight)
         let height = (rawHeight / 2).rounded(flow && rawHeight == fullHeight ? .up : .down) * 2
         let desiredSize = NSSize(width: panelContentWidth, height: height)
@@ -442,6 +443,15 @@ extension AppDelegate {
         v.symbolConfiguration = NSImage.SymbolConfiguration(pointSize: 14, weight: .regular); v.setContentHuggingPriority(.required, for: .horizontal); return v
     }
 
+    func panelDisclosure(expanded: Bool, color: NSColor = .secondaryLabelColor) -> NSImageView {
+        let arrow = NSImageView(image: NSImage(systemSymbolName: expanded ? "chevron.down" : "chevron.right", accessibilityDescription: nil) ?? NSImage())
+        arrow.contentTintColor = GLMPanelUI.material.foreground(color)
+        arrow.symbolConfiguration = .init(pointSize: 10, weight: .regular)
+        arrow.widthAnchor.constraint(equalToConstant: 14).isActive = true
+        arrow.heightAnchor.constraint(equalToConstant: 22).isActive = true
+        return arrow
+    }
+
     private func panelSeparator() -> NSBox { let line = NSBox(); line.boxType = .separator; line.heightAnchor.constraint(equalToConstant: 1).isActive = true; return line }
 
     func panelButton(_ title: String, _ action: Selector, prominent: Bool = false) -> GLMPanelAction {
@@ -495,9 +505,7 @@ extension AppDelegate {
                 header.addArrangedSubview(reading)
             }
         }
-        let arrow = NSImageView(image: NSImage(systemSymbolName: expanded ? "chevron.down" : "chevron.right", accessibilityDescription: nil) ?? NSImage())
-        arrow.contentTintColor = GLMPanelUI.material.foreground(.secondaryLabelColor); arrow.symbolConfiguration = NSImage.SymbolConfiguration(pointSize: 10, weight: .regular)
-        arrow.widthAnchor.constraint(equalToConstant: 14).isActive = true; arrow.heightAnchor.constraint(equalToConstant: 22).isActive = true; header.addArrangedSubview(arrow)
+        header.addArrangedSubview(panelDisclosure(expanded: expanded))
         let item = GLMPanelAction(title: "", target: self, action: action)
         item.isBordered = false; item.wantsLayer = true; item.layer?.cornerRadius = 6
         item.identifier = NSUserInterfaceItemIdentifier(identifier)
