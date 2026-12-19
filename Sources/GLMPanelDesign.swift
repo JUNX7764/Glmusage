@@ -81,8 +81,28 @@ extension GLMPanelSnapshot {
 }
 
 extension AppDelegate {
+    /// 两行共用右对齐制表位，按最长选项留宽。箭头、高亮和键盘导航仍由 NSMenu 绘制和处理。
+    func styleMenuItem(_ title: String, value: String) -> NSMenuItem {
+        let labelFont = NSFont.menuFont(ofSize: 0)
+        let valueFont = NSFont.menuFont(ofSize: labelFont.pointSize - 1)
+        let options = GLMPanelDesign.allCases.map(\.title) + GLMPanelBackgroundStyle.allCases.map(\.title)
+        func widest(_ strings: [String], font: NSFont) -> CGFloat {
+            strings.map { ($0 as NSString).size(withAttributes: [.font: font]).width }.max() ?? 0
+        }
+        let end = ceil(widest(["面板样式", "背景样式"], font: labelFont) + 32 + widest(options, font: valueFont))
+        let paragraph = NSMutableParagraphStyle()
+        paragraph.tabStops = [NSTextTab(textAlignment: .right, location: end, options: [:])]
+        let text = NSMutableAttributedString(string: title + "\t", attributes: [.font: labelFont])
+        text.append(NSAttributedString(string: value, attributes: [
+            .font: valueFont, .foregroundColor: NSColor.secondaryLabelColor]))
+        text.addAttribute(.paragraphStyle, value: paragraph, range: NSRange(location: 0, length: text.length))
+        let item = NSMenuItem(title: title, action: nil, keyEquivalent: "")
+        item.attributedTitle = text
+        return item
+    }
+
     func designMenuItem() -> NSMenuItem {
-        let root = NSMenuItem(title: "面板样式（\(panelDesign.title)）", action: nil, keyEquivalent: "")
+        let root = styleMenuItem("面板样式", value: panelDesign.title)
         root.isEnabled = !showingCardSettings && !showingFailureDetails && updateConfirmation == nil
         let menu = NSMenu()
         for design in GLMPanelDesign.allCases {

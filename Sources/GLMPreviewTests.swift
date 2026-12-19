@@ -406,38 +406,32 @@ extension AppDelegate {
         togglePanel()
         expectShown(false, "close-after-panel-pin")
 
-        // 7. ⚙ 设置菜单开关：运行时即时生效（preview 不落盘，断言只验证翻转本身）
-        let menu = makePanelSettingsMenu()
-        let hoverItem = menu.items.first { $0.title == "悬停自动展开" }
-        guard let hoverItem else { fail("settings menu missing hover item") }
-        guard menu.items.contains(where: { $0.title == "开机自启" }) else { fail("settings menu missing login item") }
-        guard menu.items.contains(where: { $0.title == "退出 GlmUsage" }) else { fail("settings menu missing quit item") }
-        guard menu.items.contains(where: { $0.title.hasPrefix("背景样式（") }) else { fail("settings menu missing background item") }
-        guard menu.items.contains(where: { $0.title == "卡片显示与排序…" }) else { fail("settings menu missing card settings item") }
-        guard let privacyItem = menu.items.first(where: { $0.title == "悬停时隐藏账号信息" }),
-              privacyItem.state == (hoverAccountMaskEnabled ? .on : .off) else { fail("settings menu missing privacy item") }
-        let loginItem = menu.items.first { $0.title == "开机自启" }!
-        guard loginItem.state == (isLoginItemEnabled() ? .on : .off) else { fail("login item state must reflect plist") }
-        let expectedState: NSControl.StateValue = panelHoverEnabled ? .on : .off
-        guard hoverItem.state == expectedState else { fail("menu item state mismatch") }
-        let wasEnabled = panelHoverController?.isEnabled == true
-        toggleHoverPanel()
-        guard panelHoverController?.isEnabled == !wasEnabled else { fail("toggle must flip runtime state") }
-        toggleHoverPanel()
-        guard panelHoverController?.isEnabled == wasEnabled else { fail("second toggle must restore") }
-        let privacyBefore = hoverAccountMaskEnabled
-        toggleHoverPrivacy()
-        guard hoverAccountMaskEnabled == !privacyBefore,
-              panelHoverController?.isEnabled == wasEnabled,
-              makePanelSettingsMenu().items.first(where: { $0.title == "悬停时隐藏账号信息" })?.state == (privacyBefore ? .off : .on) else {
-            fail("privacy toggle changed hover switch or menu did not refresh")
+        // 7. 菜单每次打开重新取运行时状态；禁用子项不改变单独保存的隐私偏好。
+        func checkMenu(enabled: Bool, masked: Bool) {
+            let menu = makePanelSettingsMenu()
+            guard hover.isEnabled == enabled, hoverAccountMaskEnabled == masked,
+                  let parent = menu.item(withTitle: "悬停自动展开"),
+                  let child = menu.item(withTitle: "悬停时隐藏账号信息"),
+                  parent.state == (enabled ? .on : .off), parent.isEnabled,
+                  child.indentationLevel == parent.indentationLevel + 1,
+                  child.isEnabled == enabled, child.state == (masked ? .on : .off),
+                  parent.action == #selector(toggleHoverPanel), child.action == #selector(toggleHoverPrivacy)
+            else { fail("hover menu enabled=\(enabled) masked=\(masked)") }
         }
-        toggleHoverPrivacy()
-        guard hoverAccountMaskEnabled == privacyBefore, panelHoverController?.isEnabled == wasEnabled else { fail("privacy toggle did not restore") }
-        print("GLM_HOVER_TEST independent-settings-toggles: ok")
+        for masked in [true, false] {
+            checkMenu(enabled: true, masked: masked)
+            toggleHoverPanel()
+            checkMenu(enabled: false, masked: masked)
+            toggleHoverPrivacy()
+            checkMenu(enabled: false, masked: masked)
+            toggleHoverPanel()
+            checkMenu(enabled: true, masked: masked)
+            toggleHoverPrivacy()
+            checkMenu(enabled: true, masked: !masked)
+        }
+        print("GLM_HOVER_TEST dependent-menu-preserves-privacy: ok")
 
-        // 8. 关闭开关时仍处 hover 呈现的面板应收起（toggleHoverPanel 委托的控制器行为）；
-        //    直接调控制器以隔离 preview 下「偏好值≠arg 启用态」的分叉
+        // 8. 关闭开关时仍处 hover 呈现的面板应收起（toggleHoverPanel 委托的控制器行为）。
         hover.iconEntered()
         wait(0.6)
         guard popover.isShown, panelPresentedByHover else { fail("reopen for disable test") }
@@ -980,20 +974,37 @@ extension AppDelegate {
         expandedModelWindows = []
         restoreDefaultPanelLayout()
         guard cardOrder() == expectedDefault, panelLayout.expandedDetails.isEmpty else { fail("restore default \(cardOrder())") }
-        // 统一 ⚙ 菜单：分组标题 + 卡片设置 + 背景样式子菜单 + 通用开关 + 退出，背景选择仍即时生效
+        // 统一 ⚙ 菜单：原生子菜单、卡片设置、通用开关和退出，背景选择仍即时生效。
         let panelMenu = makePanelSettingsMenu()
         let menuTitles = panelMenu.items.map(\.title)
-        guard menuTitles == ["外观与布局", "面板样式（经典）", "卡片显示与排序…", "背景样式（\(backgroundStyle.title)）", "", "通用设置", "悬停自动展开", "悬停时隐藏账号信息", "开机自启", "", "退出 GlmUsage"] else { fail("panel menu structure \(menuTitles)") }
-        guard let backgroundMenu = panelMenu.items[3].submenu else { fail("background submenu") }
+        guard menuTitles == ["外观与布局", "面板样式\t经典", "背景样式\t\(backgroundStyle.title)", "卡片显示与排序…",
+                             "", "通用设置", "悬停自动展开", "悬停时隐藏账号信息", "开机自启", "", "退出 GlmUsage"],
+              panelMenu.items[4].isSeparatorItem, panelMenu.items[9].isSeparatorItem,
+              panelMenu.items.allSatisfy({ $0.view == nil && $0.image == nil })
+        else { fail("panel menu structure \(menuTitles)") }
+        let styleRows = panelMenu.items[1...2].compactMap(\.attributedTitle)
+        guard styleRows.count == 2, styleRows[0].size().width == styleRows[1].size().width,
+              styleRows.allSatisfy({ row in
+                  let paragraph = row.attribute(.paragraphStyle, at: 0, effectiveRange: nil) as? NSParagraphStyle
+                  let name = row.attribute(.font, at: 0, effectiveRange: nil) as? NSFont
+                  let value = row.attribute(.font, at: row.length - 1, effectiveRange: nil) as? NSFont
+                  guard let name, let value else { return false }
+                  return paragraph?.tabStops.first?.alignment == .right && value.pointSize < name.pointSize
+              }) else { fail("settings style columns") }
+        guard let backgroundMenu = panelMenu.items[2].submenu,
+              backgroundMenu.items.filter({ $0.state == .on }).map({ $0.representedObject as? String }) == [backgroundStyle.rawValue]
+        else { fail("background submenu selection") }
         guard backgroundMenu.items.map(\.title).contains("纯色") else { fail("solid background missing") }
         for style in GLMPanelBackgroundStyle.allCases where style != .liquidGlass || Self.supportsLiquidGlass {
             guard let item = backgroundMenu.items.first(where: { $0.representedObject as? String == style.rawValue }) else { fail("background item \(style.rawValue)") }
             selectBackgroundStyle(item)
             guard backgroundStyle == style else { fail("background selection \(style.rawValue)") }
         }
-        guard panelMenu.items[2].isEnabled else { fail("settings entry disabled outside settings") }
+        guard panelMenu.items[3].isEnabled, panelMenu.items[3].action == #selector(showCardSettings) else { fail("settings entry disabled outside settings") }
         guard !panelMenu.items[0].isEnabled, !panelMenu.items[5].isEnabled else { fail("group headers must be disabled") }
-        guard panelMenu.items[10].action == #selector(onQuit), panelMenu.items[10].keyEquivalent == "q" else { fail("menu quit wiring") }
+        guard panelMenu.items[8].state == (isLoginItemEnabled() ? .on : .off) else { fail("login item state must reflect plist") }
+        guard panelMenu.items[10].action == #selector(onQuit), panelMenu.items[10].keyEquivalent == "q",
+              panelMenu.items[10].keyEquivalentModifierMask == .command else { fail("menu quit wiring") }
         // 底栏单行化：版本胶囊 / 更新时间 / 刷新按钮标识齐备，退出按钮移除（退出仅存 ⚙ 菜单）
         func allFooterButtons() -> [NSButton] { allViews(panelFooterSlot).compactMap { $0 as? NSButton } }
         guard let versionPill = allFooterButtons().first(where: { $0.identifier?.rawValue == "GLMRole.footer.version" }),

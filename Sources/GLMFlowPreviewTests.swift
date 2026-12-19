@@ -47,7 +47,7 @@ extension AppDelegate {
             NSApp.sendEvent(event)
         }
         func select(_ design: GLMPanelDesign) {
-            guard let sub = makePanelSettingsMenu().items.first(where: { $0.title.hasPrefix("面板样式（") })?.submenu,
+            guard let sub = makePanelSettingsMenu().item(withTitle: "面板样式\t" + panelDesign.title)?.submenu,
                   sub.items.map(\.title) == ["经典", "流光 · 探索版"],
                   sub.items.filter({ $0.state == .on }).map(\.title) == [panelDesign.title],
                   let entry = sub.item(withTitle: design.title), let action = entry.action,

@@ -1347,13 +1347,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     func makePanelSettingsMenu() -> NSMenu {
         let menu = NSMenu()
         menu.autoenablesItems = false
+        // 为缩进的勾选列预留空间，避免切换悬停开关后菜单边缘和箭头左右跳动。
+        menu.minimumWidth = NSFont.menuFont(ofSize: 0).pointSize * 20
 
         // 禁用分组标题：小字次级色、无 action、不可点无高亮
         func groupHeader(_ title: String) -> NSMenuItem {
             let item = NSMenuItem(title: title, action: nil, keyEquivalent: "")
             item.isEnabled = false
             item.attributedTitle = NSAttributedString(string: title, attributes: [
-                .font: NSFont.systemFont(ofSize: 11), .foregroundColor: NSColor.secondaryLabelColor])
+                .font: NSFont.systemFont(ofSize: 11, weight: .semibold), .foregroundColor: NSColor.secondaryLabelColor])
             return item
         }
 
@@ -1364,12 +1366,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         menu.addItem(groupHeader("外观与布局"))
         menu.addItem(designMenuItem())
 
-        let cards = NSMenuItem(title: "卡片显示与排序…", action: #selector(showCardSettings), keyEquivalent: "")
-        cards.target = self
-        cards.isEnabled = !showingCardSettings
-        menu.addItem(cards)
-
-        let background = NSMenuItem(title: "背景样式（\(backgroundStyle.title)）", action: nil, keyEquivalent: "")
+        let background = styleMenuItem("背景样式", value: backgroundStyle.title)
         let backgroundMenu = NSMenu()
         backgroundMenu.autoenablesItems = false
         for style in GLMPanelBackgroundStyle.allCases {
@@ -1380,6 +1377,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         }
         background.submenu = backgroundMenu
         menu.addItem(background)
+
+        let cards = NSMenuItem(title: "卡片显示与排序…", action: #selector(showCardSettings), keyEquivalent: "")
+        cards.target = self
+        cards.isEnabled = !showingCardSettings
+        menu.addItem(cards)
 
         menu.addItem(NSMenuItem.separator())
 
@@ -1392,6 +1394,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
 
         let privacy = NSMenuItem(title: "悬停时隐藏账号信息", action: #selector(toggleHoverPrivacy), keyEquivalent: "")
         privacy.target = self
+        privacy.indentationLevel = 1
+        privacy.isEnabled = panelHoverEnabled
         privacy.state = hoverAccountMaskEnabled ? .on : .off
         privacy.toolTip = "仅悬停临时打开时匿名显示；点击固定后恢复真实账号信息"
         menu.addItem(privacy)
@@ -1449,14 +1453,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         if !preview { UserDefaults.standard.set(style.rawValue, forKey: GLMPanelBackgroundStyle.defaultsKey) }
         applyBackgroundStyle()
     }
-    var panelHoverEnabled: Bool { GLMPanelHoverPreference.load() }
+    var panelHoverEnabled: Bool {
+        panelHoverController?.isEnabled ?? (preview ? false : GLMPanelHoverPreference.load())
+    }
     @objc func toggleHoverPanel() {
         // 运行时状态以控制器为准翻转；生产同步落盘偏好，preview 不写生产 UserDefaults
-        let next = !(panelHoverController?.isEnabled ?? panelHoverEnabled)
+        let next = !panelHoverEnabled
         if !preview { UserDefaults.standard.set(next, forKey: GLMPanelHoverPreference.defaultsKey) }
         panelHoverController?.setEnabled(next)
     }
     @objc func toggleHoverPrivacy() {
+        guard panelHoverEnabled else { return }
         hoverAccountMaskEnabled.toggle()
         if !preview { UserDefaults.standard.set(hoverAccountMaskEnabled, forKey: GLMHoverPrivacyPreference.defaultsKey) }
         rebuildPanel()
