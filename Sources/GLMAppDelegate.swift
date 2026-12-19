@@ -1102,6 +1102,34 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     }
 
     private var connectingPlan = false
+    private(set) var keychainInteractionInFlight = false
+    private let keychainQueue = DispatchQueue(label: "GlmUsage.keychain-interaction", qos: .userInitiated)
+
+    // 系统弹窗可能等待很久，不能让菜单栏主线程同步等待。授权期间合并重复点击。
+    private func performKeychainInteraction<T>(_ operation: @escaping () -> T,
+                                                finish: @escaping (AppDelegate, T) -> Void) {
+        guard !keychainInteractionInFlight, !preview else { return }
+        keychainInteractionInFlight = true
+        setUpdateMessage("正在等待钥匙串响应…")
+        keychainQueue.async { [weak self] in
+            let outcome = operation()
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                self.keychainInteractionInFlight = false
+                finish(self, outcome)
+            }
+        }
+    }
+
+    private func reconcileUnconfirmedPlanChange() {
+        // 传输中断后写操作可能已生效。停用旧缓存，下一轮只查询现状，不重发写入。
+        CredStore.invalidateUnconfirmedPlan()
+        clearPlanDisplay()
+        bindHistoryContext(nil)
+        setUpdateMessage("钥匙串操作结果待确认，正在重新读取", dismissAfter: 8)
+        updateUI()
+        refresh(tokens: true)
+    }
 
     @objc func onRepairConnection() {
         switch GLMConnectionRecovery.action(quotaError: usage.quotaError, resetError: usage.resetCardsError) {
@@ -1114,22 +1142,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     /// Interactive authorization is restricted to the credential source that is locked.
     @objc private func onUnlockCredentials() {
         if preview { setUpdateMessage("预览模式：解锁凭据，不访问真实钥匙串", dismissAfter: 3); return }
+        guard !connectingPlan, !keychainInteractionInFlight else { return }
         NSApp.activate(ignoringOtherApps: true)
-        let savedOK = usage.quotaError == CredStore.keychainUnavailableMessage && CredStore.unlockSavedKey()
+        let savedLocked = usage.quotaError == CredStore.keychainUnavailableMessage
         let systemLocked = usage.quotaError == CredStore.v2LockedMessage || usage.resetCardsError == CredStore.v2LockedMessage
-        let systemOK = systemLocked && CredStore.unlockZCodeKey()
-        if savedOK || systemOK {
-            setUpdateMessage("凭据已解锁，正在恢复自动读取", dismissAfter: 4)
-            presentPanelForFeedback(trigger: .modalReturn)
-            refresh(tokens: true, manual: true)
-        } else {
-            setUpdateMessage("钥匙串解锁被拒绝，可重试或点击顶部「GLM 用量」打开连接设置", dismissAfter: 8)
-            presentPanelForFeedback(trigger: .modalReturn)
+        performKeychainInteraction({
+            let savedOK = savedLocked && CredStore.unlockSavedKey()
+            let systemOK = systemLocked && CredStore.unlockZCodeKey()
+            return savedOK || systemOK
+        }) { app, unlocked in
+            if unlocked {
+                app.setUpdateMessage("凭据已解锁，正在恢复自动读取", dismissAfter: 4)
+                app.refresh(tokens: true, manual: true)
+            } else {
+                app.setUpdateMessage("暂时无法解锁钥匙串，可重试或点击「GLM 用量」检查连接", dismissAfter: 8)
+            }
+            app.presentPanelForFeedback(trigger: .asyncCallback)
         }
     }
 
     @objc func onConnectPlan() {
-        guard !connectingPlan else { return }
+        guard !connectingPlan, !keychainInteractionInFlight else { return }
         if showcase { setUpdateMessage("离线预览不连接账号", dismissAfter: 3); return }
         if !preview && CredStore.hasEnvironmentKey {
             setUpdateMessage("当前由 GLM_API_KEY 指定套餐，请先移除该环境变量再连接", dismissAfter: 6)
@@ -1162,17 +1195,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             return
         }
         if canDisconnect && response.rawValue == NSApplication.ModalResponse.alertFirstButtonReturn.rawValue + (canUnlock ? 4 : 3) {
-            guard CredStore.forgetSavedKey() else {
-                setUpdateMessage("未能从钥匙串移除套餐，已保留当前连接。请解锁后重试。", dismissAfter: 8)
-                presentPanelForFeedback(trigger: .modalReturn)
-                return
+            performKeychainInteraction({ CredStore.forgetSavedKey() }) { app, outcome in
+                switch outcome {
+                case .unknown: app.reconcileUnconfirmedPlanChange()
+                case .failed:
+                    app.setUpdateMessage("未能从钥匙串移除套餐，已保留当前连接。请解锁后重试。", dismissAfter: 8)
+                case .confirmed:
+                    app.clearPlanDisplay()
+                    app.bindHistoryContext(nil)
+                    app.updateUI()
+                    app.setUpdateMessage("已断开连接，改用 ZCode 凭据自动读取", dismissAfter: 5)
+                    app.refresh(tokens: true, manual: true)
+                }
+                app.presentPanelForFeedback(trigger: .asyncCallback)
             }
-            clearPlanDisplay()
-            bindHistoryContext(nil)
-            updateUI()
-            setUpdateMessage("已断开连接，改用 ZCode 凭据自动读取", dismissAfter: 5)
-            presentPanelForFeedback(trigger: .modalReturn)
-            refresh(tokens: true, manual: true)
             return
         }
         if preview { setUpdateMessage("预览模式：不连接真实套餐", dismissAfter: 3); return }
@@ -1200,25 +1236,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             DispatchQueue.main.async {
                 guard let self = self else { return }
                 self.connectingPlan = false
-                switch GLMPlanConnection.commit(result, key: key, save: GLMPlanKeychain.save) {
-                case .invalid:
-                    self.setUpdateMessage("验证失败，请检查套餐 API Key 和网络后重试", dismissAfter: 8)
-                    self.presentPanelForFeedback(trigger: .asyncCallback)
-                    return
-                case .saveFailed:
-                    self.setUpdateMessage("无法保存到钥匙串，请解锁或允许访问后重试", dismissAfter: 8)
-                    self.presentPanelForFeedback(trigger: .asyncCallback)
-                    return
-                case .connected: break
+                self.performKeychainInteraction({
+                    GLMPlanConnection.commit(result, key: key, save: GLMPlanKeychain.save)
+                }) { app, outcome in
+                    switch outcome {
+                    case .invalid:
+                        app.setUpdateMessage("验证失败，请检查套餐 API Key 和网络后重试", dismissAfter: 8)
+                    case .saveFailed:
+                        app.setUpdateMessage("无法保存到钥匙串，请解锁或允许访问后重试", dismissAfter: 8)
+                    case .unknown: app.reconcileUnconfirmedPlanChange()
+                    case .connected:
+                        if !CredStore.isSavedKeyActive { app.clearPlanDisplay() }
+                        CredStore.useSavedKey(key)
+                        app.bindPlanCredential(CredStore.loadPlanCredentialTyped())
+                        app.lastAttemptAt = Date()
+                        app.applyQuota(result)
+                        app.setUpdateMessage("套餐已连接，正在刷新", dismissAfter: 5)
+                        app.refresh(tokens: true, manual: true)
+                    }
+                    app.presentPanelForFeedback(trigger: .asyncCallback)
                 }
-                if !CredStore.isSavedKeyActive { self.clearPlanDisplay() }
-                CredStore.useSavedKey(key)
-                self.bindPlanCredential(CredStore.loadPlanCredentialTyped())
-                self.lastAttemptAt = Date()
-                self.applyQuota(result)
-                self.setUpdateMessage("套餐已连接，正在刷新", dismissAfter: 5)
-                self.presentPanelForFeedback(trigger: .asyncCallback)
-                self.refresh(tokens: true, manual: true)
             }
         }
     }

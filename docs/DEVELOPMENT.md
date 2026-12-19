@@ -53,6 +53,20 @@
 
 面板连接和环境变量 `GLM_API_KEY` 均使用[个人或团队编程套餐对应的 API Key](https://docs.bigmodel.cn/cn/coding-plan/extension/coding-tool-helper)。`GLM_API_KEY` 由 GlmUsage 启动进程的环境提供。面板连接使用本机钥匙串，钥匙串要求重新授权时可在面板重新连接。
 
+### 内置钥匙串组件
+
+生产主程序通过 `Sources/GLMKeychainClient.swift` 调用服务。协议和固定可用操作见 `Sources/GLMKeychainProtocol.swift`，系统操作见 `Sources/GLMKeychainBackend.swift`。组件的独立入口和固定版本在 `KeychainService/`，不参与应用的 Swift 文件收集。测试构建有独立标识、临时钥匙串和专用条目，正式包不包含测试路径。真实签名构建可以单独验证，不需要接触真实密钥。
+
+```bash
+scripts/check-keychain-release.sh GlmUsage.app KeychainService/Release.cdhash
+./GlmUsage.app/Contents/MacOS/GlmUsage --keychain-service-test
+tests/keychain-upgrade/run.sh --fresh
+# 此项需要用户在 A 版手动确认临时测试条目
+tests/keychain-upgrade/run.sh --migration
+```
+
+连续升级验证范围、结果和复测步骤见[授权演练记录](verification/2026-12-19-keychain-service.md)。
+
 ## 调试与自检
 
 `--preview` 或任意 `--preview-*` 参数均进入离线预览，不能与联网的 `--once` 混用。以下原生 GUI 回归需逐个执行，每次退出后间隔至少 5 秒。键盘回归必须取得窗口焦点。

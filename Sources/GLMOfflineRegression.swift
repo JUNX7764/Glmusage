@@ -1641,7 +1641,7 @@ enum GLMOfflineRegression {
             try expect(GLMQuotaHistoryContext.oauth(userInfoId: "fixture-acct-1") == GLMQuotaHistoryContext.oauth(userInfoId: "fixture-acct-1"), "同 id 分区稳定（token 轮换不碎裂）")
             var savedFixture = "old"
             var calls = 0
-            let saveFixture: (String) -> Bool = { candidate in calls += 1; savedFixture = candidate; return true }
+            let saveFixture: (String) -> GLMPlanKeychain.Change = { candidate in calls += 1; savedFixture = candidate; return .confirmed }
             let invalidOutcome = GLMPlanConnection.commit(UsageData(), key: "new", save: saveFixture)
             try expect(invalidOutcome == .invalid && calls == 0 && savedFixture == "old", "invalid key changed saved key")
             let validQuota = Fetcher.parseQuota(["limits": [
@@ -1649,7 +1649,8 @@ enum GLMOfflineRegression {
                 ["type": "CREDIT_LIMIT", "unit": 6, "number": 1, "usage": 10, "currentValue": 1, "remaining": 9, "percentage": 10]
             ]], error: nil, now: Date())
             if validQuota.fiveHour != nil && validQuota.week != nil {
-                try expect(GLMPlanConnection.commit(validQuota, key: "new", save: { _ in false }) == .saveFailed && savedFixture == "old", "failed save changed saved key")
+                try expect(GLMPlanConnection.commit(validQuota, key: "new", save: { _ in .failed }) == .saveFailed && savedFixture == "old", "failed save changed saved key")
+                try expect(GLMPlanConnection.commit(validQuota, key: "new", save: { _ in .unknown }) == .unknown, "unconfirmed save lost")
                 try expect(GLMPlanConnection.commit(validQuota, key: "new", save: saveFixture) == .connected && savedFixture == "new", "verified key not saved")
             } else { throw Failure(description: "quota connection fixture invalid") }
             let syntheticURL = "https://example.invalid/test"
@@ -2005,11 +2006,11 @@ enum GLMOfflineRegression {
             do {
                 defer { CredStore.resetSavedKeyCacheForTesting() }
                 CredStore.useSavedKey("fixture-concurrent-key-0")
-                try expect(!CredStore.forgetSavedKey(delete: { false }), "failed disconnect reported success")
+                try expect(CredStore.forgetSavedKey(delete: { .failed }) == .failed, "failed disconnect reported success")
                 if ProcessInfo.processInfo.environment[CredStore.envKey] == nil {
                     try expect(CredStore.isSavedKeyActive, "failed disconnect discarded cached connection")
                 }
-                try expect(CredStore.forgetSavedKey(delete: { true }) && !CredStore.isSavedKeyActive,
+                try expect(CredStore.forgetSavedKey(delete: { .confirmed }) == .confirmed && !CredStore.isSavedKeyActive,
                            "successful disconnect left cached connection")
                 CredStore.useSavedKey("fixture-concurrent-key-0")
                 var concurrentNeedsUnlockSeen = false

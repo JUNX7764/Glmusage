@@ -9,6 +9,7 @@ GlmUsage 是 macOS 13+、Apple Silicon 的 GLM Coding Plan 原生 AppKit 菜单�
 | `GlmUsage.swift` | 唯一应用入口、命令行模式分派 |
 | `Sources/GLMAppDelegate.swift`、`GLMRefresh*.swift` | 生命周期、状态与刷新调度 |
 | `Sources/GLMCredentials.swift`、`GLMKeychainLegacy.swift`、`GLMFetcher.swift` | 凭据、登录钥匙串兼容层与网络请求 |
+| `KeychainService/`、`Sources/GLMKeychain*.swift` | 独立 XPC 入口、双向签名校验、固定条目和静默访问保护。发布检查及升级演练见开发文档 |
 | `Sources/GLMReset*.swift`、`GLMPendingResetStore.swift` | 用卡确认、账号校验和防重记录 |
 | `Sources/GLMPanel*.swift`、`GLMDailyChart.swift` | 面板快照、组装、组件和每日图 |
 | `Sources/GLMOfflineRegression.swift`、`GLMPreview*.swift` | 离线自检、假数据与原生交互回归 |

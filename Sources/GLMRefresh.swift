@@ -53,6 +53,7 @@ extension AppDelegate {
     }
 
     func refresh(tokens: Bool, manual: Bool = false) {
+        guard !keychainInteractionInFlight else { return }
         // 手动重入不再向 gate 重复排队；自动在飞时的第一次手动请求仍由 gate 合并为一次后续全量刷新。
         if manual, beginManualRefresh() == nil { return }
         // 本轮静默重读恢复后，补齐上次受阻的慢项。即使旧刷新还没结束也排队补一次。

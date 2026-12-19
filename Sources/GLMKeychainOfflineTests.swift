@@ -88,6 +88,20 @@ enum GLMKeychainOfflineTests {
         }
         cacheChecks()
 
+        for operation in [GLMKeychainAction.savePlan, .deletePlan, .readPlan, .readZCode] {
+            let reply = GLMKeychainClient.validatedReply(.unavailable, after: operation)
+            let mutation = operation == .savePlan || operation == .deletePlan
+            check((reply.status == GLMKeychainClient.unconfirmedWrite) == mutation, "lost write must be distinguished from a read failure")
+        }
+        #if GLM_KEYCHAIN_XPC
+        let signer = String(repeating: "a", count: 40)
+        check(GLMKeychainPeer.requirement(for: GLMKeychainPeer.host, signer: signer) != nil,
+              "host signing requirement did not compile")
+        check(GLMKeychainPeer.requirement(for: GLMKeychainPeer.service, signer: nil) == nil &&
+              GLMKeychainPeer.requirement(for: GLMKeychainPeer.service, signer: String(repeating: "x", count: 40)) == nil &&
+              GLMKeychainPeer.requirement(for: "other", signer: signer) == nil, "invalid peer identity accepted")
+        #endif
+
         var allowed = true
         var bodyRuns = 0
         var calls: [Bool] = []

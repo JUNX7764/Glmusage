@@ -110,10 +110,14 @@ enum GLMConnectionRecovery {
 }
 
 enum GLMPlanConnection {
-    enum Outcome { case invalid, saveFailed, connected }
-    static func commit(_ result: UsageData, key: String, save: (String) -> Bool) -> Outcome {
+    enum Outcome { case invalid, saveFailed, unknown, connected }
+    static func commit(_ result: UsageData, key: String, save: (String) -> GLMPlanKeychain.Change) -> Outcome {
         guard result.quotaError == nil, result.fiveHour != nil, result.week != nil else { return .invalid }
-        return save(key) ? .connected : .saveFailed
+        switch save(key) {
+        case .confirmed: return .connected
+        case .failed: return .saveFailed
+        case .unknown: return .unknown
+        }
     }
 }
 

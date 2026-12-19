@@ -1,5 +1,18 @@
 import Cocoa
 
+// 独立诊断仅校验双方身份与协议，绝不请求凭据。
+if CommandLine.arguments.contains("--keychain-service-test") {
+    #if GLM_KEYCHAIN_XPC
+    let check = GLMKeychainClient.request(nil, payload: nil)
+    guard check.pid > 0 && check.reply.status == 0 else { exit(1) }
+    print("GlmUsage keychain service handshake: PASS")
+    exit(0)
+    #else
+    fputs("GlmUsage: no authenticated service in this development build\n", stderr)
+    exit(2)
+    #endif
+}
+
 if CommandLine.arguments.contains("--self-test") {
     exit(GLMOfflineRegression.run())
 }
