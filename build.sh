@@ -73,9 +73,8 @@ chmod +x "$APP/Contents/Resources/update.sh"
 
 echo "== 签名 =="
 # 优先用本机稳定身份 local-codesign（自签代码签名证书，密钥在 login keychain）：
-# 钥匙串 ACL 按签名身份判定，证书不变则 app 更新后已授权条目继续可用；
-# ad-hoc 签名的 DR 绑定单次构建 cdhash，每次编译都会使钥匙串授权失效（2026-11-11 实测）。
-# 证书缺失（新机器/CI）时回退 ad-hoc，构建永不因此失败。
+# 自签可保持指定要求一致，但文件钥匙串仍可能按单版 CDHash 授权。参见 docs/verification/2026-12-19-keychain-updates.md。
+# 证书缺失（新机器/CI）时回退 ad-hoc。
 if security find-identity -v -p codesigning 2>/dev/null | grep -q 'local-codesign'; then
   codesign --force --deep --sign "local-codesign" "$APP"
 else

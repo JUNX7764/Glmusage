@@ -45,13 +45,14 @@ final class GLMLegacyKeychainInteractionGate {
 }
 
 enum GLMKeychainReadResult {
-    case key(String), missing, unavailable
+    case key(String), missing, unavailable(OSStatus?)
 
     // Only a definite item-not-found permits falling back to another credential.
     static func from(status: OSStatus, result: CFTypeRef?) -> Self {
         if status == errSecItemNotFound { return .missing }
-        guard status == errSecSuccess, let data = result as? Data,
-              let value = String(data: data, encoding: .utf8), !value.isEmpty else { return .unavailable }
+        guard status == errSecSuccess else { return .unavailable(status) }
+        guard let data = result as? Data, let value = String(data: data, encoding: .utf8),
+              !value.isEmpty else { return .unavailable(errSecDecode) }
         return .key(value)
     }
 }

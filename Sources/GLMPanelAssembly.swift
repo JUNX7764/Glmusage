@@ -70,7 +70,7 @@ extension AppDelegate {
             // 连接恢复（自动连接恢复特性）：统一判定授权/不可用并给出单一「修复连接」入口
             if s.recoveryAction != .none {
                 let instruction = s.recoveryAction == .unlock
-                    ? "连接需要系统授权，修复后恢复自动读取"
+                    ? "钥匙串暂不可用，正在自动重试。可点「修复连接」授权。"
                     : "连接暂不可用，将自动重试。也可手动修复。"
                 addToRoot(panelLabel(instruction, color: .systemOrange), in: root)
                 let repair = panelButton("修复连接", #selector(onRepairConnection), prominent: true)

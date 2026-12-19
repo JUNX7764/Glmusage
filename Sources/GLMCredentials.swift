@@ -34,7 +34,7 @@ enum GLMPlanKeychain {
             var result: CFTypeRef?
             let status = SecItemCopyMatching(q as CFDictionary, &result)
             return ReadResult.from(status: status, result: result)
-        } ?? .unavailable
+        } ?? .unavailable(nil)
     }
     // Called only after the user submits a verified key. Existing items are updated in place;
     // an access denial never deletes the old item.
@@ -124,55 +124,33 @@ enum CredStore {
         systemKey != nil || ZCodeSystemKey.isUnlocked ? newCredentialMessage : v2LockedMessage
     }
 
-    static let keychainUnavailableMessage = "已保存的套餐连接暂不可用，请重新连接"
-    // A single non-interactive lookup per process avoids repeated Keychain prompts/work.
-    // 独立锁保护进程内缓存读写，持锁期间绝不执行 Keychain 交互或删除调用。
-    private static let savedKeyLock = NSLock()
-    private static var _savedKey: GLMPlanKeychain.ReadResult?
+    static let keychainUnavailableMessage = "暂时无法读取已保存的套餐连接"
+    private static let savedPlan = GLMSavedPlanCache()
 
     private static func readSavedKey() -> GLMPlanKeychain.ReadResult {
-        savedKeyLock.lock()
-        if let cached = _savedKey {
-            savedKeyLock.unlock()
-            return cached
-        }
-        savedKeyLock.unlock()
-        let fresh = GLMPlanKeychain.read(interactive: false)
-        savedKeyLock.lock()
-        if let existing = _savedKey {
-            savedKeyLock.unlock()
-            return existing
-        }
-        _savedKey = fresh
-        savedKeyLock.unlock()
-        return fresh
+        savedPlan.read { GLMPlanKeychain.read(interactive: false) }
     }
 
-    static func useSavedKey(_ key: String) {
-        savedKeyLock.lock()
-        _savedKey = .key(key)
-        savedKeyLock.unlock()
+    /// 只由刷新入口调用，普通状态查询、回调校验和用卡流程不能触发重试。
+    static func retrySavedPlanIfDue(manual: Bool) -> Bool {
+        guard !hasEnvironmentKey else { return false }
+        return savedPlan.retryIfDue(manual: manual) { GLMPlanKeychain.read(interactive: false) }
     }
-    // 仅离线自测清理进程内缓存（绝不触发 Keychain 删除）
-    static func resetSavedKeyCacheForTesting() {
-        savedKeyLock.lock()
-        _savedKey = nil
-        savedKeyLock.unlock()
-    }
+
+    static var savedPlanReadIssue: String? { savedPlan.readIssue }
+    static func useSavedKey(_ key: String) { savedPlan.replace(with: .key(key)) }
+    static func resetSavedKeyCacheForTesting() { savedPlan.replace(with: nil) }
+
     // 断开已保存连接：删除钥匙串条目并回到凭据库自动读取路径（用户显式操作）。
     static func forgetSavedKey(delete: () -> Bool = GLMPlanKeychain.delete) -> Bool {
         guard delete() else { return false }
-        savedKeyLock.lock()
-        _savedKey = .missing
-        savedKeyLock.unlock()
+        savedPlan.replace(with: .missing)
         return true
     }
     static func unlockSavedKey() -> Bool {
         let result = GLMPlanKeychain.read(interactive: true)
         if case .key = result {
-            savedKeyLock.lock()
-            _savedKey = result
-            savedKeyLock.unlock()
+            savedPlan.replace(with: result)
             return true
         }
         return false

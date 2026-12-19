@@ -689,7 +689,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             "fiveHourCards": usage.fiveHourCardsError ?? "", "weekCards": usage.weekCardsError ?? "",
             "subscription": usage.subscriptionError ?? ""
         ]
-        let info: [String: Any] = [
+        var info: [String: Any] = [
             "line1": line1,
             "line2": line2,
             "peak": peakLine,
@@ -711,6 +711,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             "subscription": usage.subscription?.name ?? "",
             "subscriptionExpire": usage.subscription?.expireDate.map { Fmt.iso8601.string(from: $0) } ?? ""
         ]
+        if !preview, let issue = CredStore.savedPlanReadIssue {
+            info["savedPlanReadIssue"] = issue    // 仅系统错误码或非交互保护失败，不记录条目或凭据
+        }
         statusWriter.submit(GLMStatusWriter.Snapshot(payload: info))
     }
 
