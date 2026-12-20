@@ -770,7 +770,7 @@ extension AppDelegate {
               statRowTexts(cardView("cache"), "GLM-5.3-Flash") == nil else { fail("default details should be collapsed") }
         guard periodButton("SpeedPeriod.0") == nil, periodButton("CachePeriod.1") == nil,
               collapseButton("SpeedCollapse")?.accessibilityValue() as? String == "近 7 天 · glm-5.3-flashx 153 tok/s",
-              collapseButton("CacheCollapse")?.accessibilityValue() as? String == "近 7 天 · 95%",
+              collapseButton("CacheCollapse")?.accessibilityValue() as? String == "近 7 天 · 本机 95%",
               collapseButton("GLMRole.mcp.section")?.accessibilityValue() as? String == "近 30 天 · 54 次" else {
             fail("collapsed summaries or period visibility")
         }
@@ -786,7 +786,11 @@ extension AppDelegate {
         guard statRowTexts(cardView("speed"), "k3.1-pro") == ["k3.1-pro", "40 tok/s", "首字8.7s"] else { fail("speed card fixture row missing") }
         guard statRowTexts(cardView("cache"), "GLM-5.3-Flash") == ["GLM-5.3-Flash", "96% 命中", "输入328M"] else { fail("cache card fixture row missing") }
         guard statRowTexts(cardView("cache"), "deepseek-flash") == ["deepseek-flash", "— 命中", "输入284K"] else { fail("cache-free model dash row missing") }
-        guard statRowTexts(cardView("cache"), "整体") == ["整体", "95% 命中", "输入541M"] else { fail("cache overall row missing") }
+        guard statRowTexts(cardView("cache"), "本机样本") == ["本机样本", "95% 命中", "输入541M"] else { fail("cache overall row missing") }
+        guard statRowTexts(cardView("cache"), "api-only") == ["api-only", "—", "—"],
+              statRowTexts(cardView("speed"), "api-only") == ["api-only", "—", "—"] else {
+            fail("API-only model must appear in both sample cards without zero values")
+        }
         // 周期选择器：速度卡切「今天」立即换数据，缓存卡周期不受影响（相互独立）；随后切回近 7 天
         func periodButton(_ identifier: String) -> NSButton? {
             allViews(panelController.view).first(where: { ($0 as? NSButton)?.identifier?.rawValue == identifier }) as? NSButton
@@ -935,9 +939,19 @@ extension AppDelegate {
         usage.tokensToday = tallStats; usage.tokens7d = tallStats; usage.tokens30d = tallStats
         expandedModelWindows = [0, 1, 2]
         rebuildPanel()
-        RunLoop.current.run(until: Date().addingTimeInterval(0.2))
-        panelScroll.layoutSubtreeIfNeeded()
+        // 先等原生弹层达到目标高度。按伸展前的旧视口滚到底会产生一个无法恢复的偏移。
+        let deadline = Date().addingTimeInterval(2)
+        repeat {
+            RunLoop.current.run(until: Date().addingTimeInterval(0.05))
+            panelController.view.layoutSubtreeIfNeeded()
+        } while abs(panelController.view.bounds.height - panelController.preferredContentSize.height) >= 1 && Date() < deadline
+        guard let visibleHeight = panelController.view.window?.screen?.visibleFrame.height,
+              abs(panelController.view.bounds.height - panelController.preferredContentSize.height) < 1,
+              panelController.view.bounds.height <= visibleHeight * 0.85 + 1 else {
+            fail("tall panel did not fit the displayed screen: \(panelController.view.bounds) / \(panelController.preferredContentSize)")
+        }
         let clip = panelScroll.contentView
+        let viewportBeforeSort = clip.bounds.size
         func currentMaxY() -> CGFloat {
             max(0, (panelScroll.documentView?.frame.height ?? 0) - clip.bounds.height)
         }
@@ -950,8 +964,11 @@ extension AppDelegate {
         RunLoop.current.run(until: Date().addingTimeInterval(0.3))
         panelScroll.layoutSubtreeIfNeeded()
         let anchorAfterSort = capturePanelReadingPosition()
-        guard anchorBeforeSort.cardID == anchorAfterSort.cardID,
-              abs(anchorBeforeSort.distance - anchorAfterSort.distance) < 1 else { fail("reorder lost the reading anchor") }
+        guard viewportBeforeSort == clip.bounds.size,
+              anchorBeforeSort.cardID == anchorAfterSort.cardID,
+              abs(anchorBeforeSort.distance - anchorAfterSort.distance) < 1 else {
+            fail("reorder lost the reading anchor: \(anchorBeforeSort) -> \(anchorAfterSort)")
+        }
         panelLayout.setVisible(false, for: .daily)
         panelLayout.setVisible(false, for: .mcp)
         rebuildPanel()

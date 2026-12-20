@@ -72,6 +72,18 @@ if let i = CommandLine.arguments.firstIndex(of: "--preview-menubar"), CommandLin
 }
 
 
+// 显式确认当前连接的本机用量归属。只设置统计偏好，无网络、无凭据写入。
+if CommandLine.arguments.contains("--confirm-local-usage") {
+    guard CommandLine.arguments.count == 2, !GLMPreviewMode.current.enabled else { exit(2) }
+    let scope = GLMUsageScope.current(CredStore.loadPlanCredentialTyped())
+    guard GLMUsageScope.setConfirmed(true, for: scope) else {
+        fputs("无法绑定当前套餐和 ZCode 登录身份，统计偏好未更改。\n", stderr)
+        exit(1)
+    }
+    print("已确认当前套餐与本机 ZCode 同账号，仅用于用量统计。")
+    exit(0)
+}
+
 if CommandLine.arguments.contains("--once") {
     guard !GLMPreviewMode.current.enabled else {
         fputs("--once 不能与离线预览同时使用\n", stderr)

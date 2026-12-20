@@ -200,21 +200,17 @@ enum Fetcher {
                                 parseDaily: Bool = true,
                                 preloadedLocal: GLMStartPlanPreload? = nil,
                                 completion: @escaping (ModelUsage?, [GLMDayBucket]?, Bool, String?) -> Void) {
-        let includeLocal = !rawKey && !CredStore.hasEnvironmentKey
         fetch(apiKey: apiKey, path: "/api/monitor/usage/model-usage", from: from, to: to, rawKey: rawKey) { data, err in
             guard let data = data, err == nil else { completion(nil, nil, false, err ?? "no data"); return }
             guard let usage = parseModelUsage(data) else {
                 completion(nil, nil, false, "missing or invalid model usage fields"); return
             }
             let daily: (buckets: [GLMDayBucket]?, parseFailed: Bool) = parseDaily
-                ? Self.dailyBuckets(from: data, windowStart: from, now: Date())
+                ? Self.dailyBuckets(from: data, windowStart: from, now: to)
                 : (nil, false)
-            guard includeLocal else {
+            guard let preload = preloadedLocal else {
                 completion(usage, daily.buckets, daily.parseFailed, nil)
                 return
-            }
-            let preload = preloadedLocal ?? GLMStartPlanPreload {
-                try GLMStartPlanUsage.load(from: from, to: to)
             }
             preload.get { local in
                 let merged = GLMStartPlanUsage.merge(usage, daily: daily.buckets, from: from, to: to, local: local)

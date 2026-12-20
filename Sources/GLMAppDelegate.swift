@@ -52,6 +52,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     var hoverAccountMaskEnabled = true
     var savedPanelReadingPosition: GLMPanelReadingPosition?
     var panelConfigured = false
+    var panelLayoutScreenHeight: CGFloat?
     var previewWindow: NSWindow?
     var previewScene = GLMPreviewScene.ordinary
     var showcase: Bool {
@@ -121,22 +122,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     // 仅在内存中记录显示数据归属。读取暂时失败时保留旧数据和归属，恢复后再比对。
     private var planDisplayOwner: String?
     var planConnectionGeneration: UInt64 = 0
+    var usageScope: GLMUsageScope?
+    var usageGeneration: UInt64 = 0
 
     private func clearPlanDisplay() {
         planConnectionGeneration &+= 1
         invalidateManualRefreshSession()
         planDisplayOwner = nil
+        usageScope = nil
+        usageGeneration &+= 1
+        clearUsageWindows()
         resetCardSession = nil
         inventory.clearSession()
         resetDetailsExpanded = nil
         usage = UsageData()
         fiveHourLastOK = nil; weekLastOK = nil
-        tokensTodayLastOK = nil; tokens7dLastOK = nil; tokens30dLastOK = nil
-        dailyLastOK = nil; toolsLastOK = nil
+        toolsLastOK = nil
         fiveHourCardsLastOK = nil; weekCardsLastOK = nil
         subscriptionLastOK = nil; planLevelLastOK = nil
-        dailySelectedIndex = nil
-        dailyBaselineDay = nil
     }
     func bindPlanCredential(_ credential: CredStore.TypedPlanCredential) {
         let context = credential.context
@@ -379,7 +382,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
                         DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { self.testHistoryInteraction() }
                     }
                     if CommandLine.arguments.contains("--preview-card-settings-test") {
-                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { self.testCardSettings() }
+                        // 让测试里的 RunLoop 能执行 Popover 下一轮布局及阅读位置恢复回调。
+                        let cardTimer = Timer(timeInterval: 0.5, repeats: false) { [weak self] _ in
+                            self?.testCardSettings()
+                        }
+                        RunLoop.main.add(cardTimer, forMode: .common)
                     }
                     if CommandLine.arguments.contains("--preview-perf-test") {
                         DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { self.testPreviewPanelPerf() }
@@ -728,6 +735,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             "fiveHour": usage.fiveHourError ?? "", "week": usage.weekError ?? "",
             "tokensToday": usage.tokensTodayError ?? "", "tokens7d": usage.tokens7dError ?? "",
             "tokens30d": usage.tokens30dError ?? "", "tools30d": usage.toolsError ?? "",
+            "localSamples": localModelStatsError ?? "", "daily": usage.dailyTokensError ?? "",
             "fiveHourCards": usage.fiveHourCardsError ?? "", "weekCards": usage.weekCardsError ?? "",
             "subscription": usage.subscriptionError ?? ""
         ]
@@ -748,6 +756,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             "level": usage.level ?? "",
             "quotaError": usage.quotaError ?? "",
             "tokensError": usage.tokensError ?? "",
+            "localUsageIncluded": usageScope?.includesLocal == true,
+            "localStartCallsToday": usage.tokensToday?.startCalls ?? 0,
+            "localStartTokensToday": usage.tokensToday?.startTokens ?? 0,
+            "todayCalls": usage.tokensToday?.totalCalls ?? -1,
+            "todayTokens": usage.tokensToday?.totalTokens ?? -1,
+            "todayModelCount": usage.tokensToday.map { TokenModelList.visible($0.byModel).count } ?? 0,
+            "dailyLatestTokens": usage.dailyTokens?.last?.tokens ?? -1,
             "resetCards": cardsStatus,
             "pendingResets": pendingResetKeys.keys.filter { ResetCardType(rawValue: $0) != nil }.sorted(),
             "subscription": usage.subscription?.name ?? "",
@@ -871,6 +886,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             applyBackgroundStyle()
             popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
             if popover.isShown {
+                syncShownPanelHeight()
                 // 打开时避免 AppKit 默认聚焦标题按钮，按 Tab 后再进入控件。
                 panelController.view.window?.makeFirstResponder(nil)
                 installClickMonitors()
@@ -1375,6 +1391,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
 
         menu.addItem(.separator())
         addHeader("通用设置")
+        if !preview, let scope = usageScope, let pair = scope.pair {
+            let option = addAction("合计本机 ZCode 用量", #selector(toggleLocalUsage(_:)))
+            option.representedObject = pair
+            option.state = scope.includesLocal ? .on : .off
+            option.toolTip = "仅合计当前套餐和已确认同账号的本机 Start Plan，速度与缓存仅统计本机样本。"
+        }
         let hoverEnabled = panelHoverEnabled
         let hover = addAction("悬停自动展开", #selector(toggleHoverPanel))
         hover.state = hoverEnabled ? .on : .off

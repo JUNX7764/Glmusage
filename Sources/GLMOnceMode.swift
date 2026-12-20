@@ -3,7 +3,7 @@ import Foundation
 // MARK: - 入口（支持 --once 命令行自检）
 
 func onceMode() {
-    let credential = CredStore.loadPlanCredential()
+    let credential = CredStore.loadPlanCredentialTyped()
     guard let key = credential.key else {
         print("\(credential.error)；可在 ZCode 的「使用统计」查看，或通过 GLM_API_KEY 提供 API Key"); exit(1)
     }
@@ -21,29 +21,29 @@ func onceMode() {
         }
         group.leave()
     }
-    let now = Date()
-    let dayStart = Calendar.current.startOfDay(for: now)
+    let now = Date(timeIntervalSince1970: floor(Date().timeIntervalSince1970))
     let savedConnection = CredStore.isSavedKeyActive
-    let preload = GLMStartPlanPreload.forRefresh(now: now, savedConnection: savedConnection)
-    for (label, from) in [("today", dayStart), ("7d", now.addingTimeInterval(-7 * 86400)),
-                          ("30d", now.addingTimeInterval(-30 * 86400))] {
+    let scope = GLMUsageScope.current(credential)
+    let preload = GLMStartPlanPreload.forRefresh(now: now, scope: scope)
+    for period in GLMLocalModelStats.Period.allCases {
+        let from = period.windowStart(now: now)
         group.enter()
         Fetcher.fetchModelUsage(apiKey: key, from: from, to: now, rawKey: savedConnection,
                                 parseDaily: false, preloadedLocal: preload) { r, _, _, err in
             if let r = r {
                 acc.update { current in
-                    switch label {
-                    case "today": current.tokensToday = r
-                    case "7d": current.tokens7d = r
-                    default: current.tokens30d = r
+                    switch period {
+                    case .today: current.tokensToday = r
+                    case .sevenDays: current.tokens7d = r
+                    case .thirtyDays: current.tokens30d = r
                     }
                 }
-            } else { print("tokens \(label) error: \(err ?? "?")") }
+            } else { print("tokens \(period.label) error: \(err ?? "?")") }
             group.leave()
         }
     }
     group.enter()
-    Fetcher.fetchToolUsage(apiKey: key, from: now.addingTimeInterval(-30 * 86400), to: now, rawKey: CredStore.isSavedKeyActive) { r, _ in
+    Fetcher.fetchToolUsage(apiKey: key, from: GLMLocalModelStats.Period.thirtyDays.windowStart(now: now), to: now, rawKey: CredStore.isSavedKeyActive) { r, _ in
         if let r = r { acc.update { $0.tools30d = r } }
         group.leave()
     }
@@ -78,6 +78,9 @@ func onceMode() {
         group.leave()
     }
     _ = group.wait(timeout: .now() + 25)
+    guard GLMUsageScope.current(CredStore.loadPlanCredentialTyped()) == scope else {
+        fputs("统计连接已切换，已丢弃上次结果。\n", stderr); exit(1)
+    }
     let data = acc.snapshot()
     let quotaOK: Date? = (data.fiveHour != nil || data.week != nil) ? Date() : nil
     let tokensOK: Date? = (data.tokensToday != nil || data.tokens7d != nil || data.tokens30d != nil) ? Date() : nil

@@ -145,6 +145,40 @@ extension AppDelegate {
         click("GLMRole.usage.window.0")
         guard expandedModelWindows.contains(0) else { fail("models") }
         click("GLMRole.history.section")
+        // 和真实故障相同：在状态前缀下交替悬停短、长周期说明，并保留选中后重新展开。
+        if var state = historySnapshot?.state, state.closed.count >= 5 {
+            let index = state.closed.count - 2
+            state.closed[index].end = .unknownChange
+            let fixtureID = String(repeating: "b", count: 64)
+            state.operations[fixtureID] = .init(operationHash: fixtureID, originalRequestedAt: Date(),
+                responseAt: Date(), isWeek: true, result: .confirmedUsed, baselineCycleID: nil, attributionProven: false)
+            historySnapshot = .init(state: state, isVolatile: false, isProtected: false, isUnsaved: false)
+            rebuildPanel(); settle()
+            let originalWidth = window.frame.width
+            guard let graph = historyCanvasForFocus, graph.records.count == 6 else { fail("history sample") }
+            graph.scrollToVisible(graph.bounds); settle()
+            for i in [5, 3, 0, 3, 5, 3] {
+                let columns = GLMQuotaHistoryGeometry.columns(width: graph.bounds.width, height: graph.bounds.height, count: 6)
+                let location = graph.convert(NSPoint(x: columns[i].midX, y: graph.bounds.midY), to: nil)
+                guard let e = NSEvent.mouseEvent(with: .mouseMoved, location: location, modifierFlags: [],
+                    timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber, context: nil,
+                    eventNumber: 0, clickCount: 0, pressure: 0) else { fail("history move") }
+                graph.mouseMoved(with: e); settle()
+                guard graph.hover == graph.records[i].id, abs(window.frame.width - originalWidth) < 1,
+                      graph.toolTip?.contains("本机用卡归属未确认") == true,
+                      i != 3 || graph.toolTip?.contains("额度窗口变化（原因未确认）") == true else {
+                    fail("history readout resized or lost tooltip at \(i)")
+                }
+                verifyGeometry()
+            }
+            graph.onClick?(graph.records[3].id)
+            click("GLMRole.footer.details")
+            click("GLMRole.footer.details")
+            guard abs(window.frame.width - originalWidth) < 1,
+                  historyCanvasForFocus?.selected == graph.records[3].id else { fail("pinned history resized") }
+            verifyGeometry()
+            print("GLM history width: PASS (long status, hover, selected, re-expanded)")
+        }
         click("GLMRole.mcp.section")
         guard lastPanelSnapshot?.mcp.rows.count == 2, lastPanelSnapshot?.mcp.rows.first?.statA == "36 次" else {
             fail("MCP tool distribution")
@@ -162,6 +196,12 @@ extension AppDelegate {
         guard speedStatsPeriod == .today, cacheStatsPeriod == .thirtyDays,
               panelLayout.expandedDetails == [.mcp, .speed, .cache] else { fail("independent periods") }
         verifyGeometry()
+        guard let comparison = lastPanelSnapshot,
+              comparison.speed.rows.map(\.name) == comparison.usage.today.models.map(\.name),
+              comparison.cache.rows.dropFirst().map(\.name) == comparison.usage.thirtyDays.models.map(\.name),
+              comparison.speed.rows.contains(where: { $0.statA == "—" && $0.statB == "—" }) else {
+            fail("model list and missing samples")
+        }
         let flowLayout = panelLayout
         let footer = frame(view("GLMRole.footer.details", as: NSButton.self))
         panelScroll.contentView.scroll(to: NSPoint(x: 0, y: max(0, panelRoot.bounds.height - panelScroll.contentView.bounds.height)))
@@ -176,8 +216,10 @@ extension AppDelegate {
         click("GLMRole.footer.details")
         guard panelScroll.contentView.bounds.minY < 1, lastPanelSnapshot?.flowSummary == true,
               panelLayout == flowLayout else { fail("collapse overwrote layout") }
+        let flowWidth = window.frame.width
         select(.classic)
-        guard flowHeaderBackdrop.isHidden, flowBodyGlass == nil, panelLayout == .default,
+        guard abs(window.frame.width - flowWidth) < 1, abs(panelController.view.bounds.width - panelContentWidth) < 1,
+              flowHeaderBackdrop.isHidden, flowBodyGlass == nil, panelLayout == .default,
               panelCardView(.quota)?.flow == nil, panelCardView(.history) != nil else { fail("classic isolation") }
         select(.flow)
         guard panelLayout == flowLayout, lastPanelSnapshot?.flowSummary == true else { fail("flow layout not restored") }

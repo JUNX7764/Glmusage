@@ -178,6 +178,7 @@ struct GLMPanelSnapshot: Equatable {
         struct Window: Equatable {
             var totalTokensText = "--"
             var totalCallsText = "--"
+            var sourceDetail: String?
             var models: [Model] = []
             var errorLine: String?
             var staleLine: String?
@@ -254,8 +255,8 @@ struct GLMPanelSnapshot: Equatable {
             guard errorLine == nil else { return text("未更新") }
             guard let snapshot else { return text("暂无数据") }
             if id == .speed {
-                // 按明细的输出量顺序取第一个速度有效的模型，保留模型名，避免被读成整体均速。
-                for row in snapshot.speedRows() where row.decodeSamples > 0 {
+                // 按用量顺序取第一个有本机有效样本的模型。
+                for row in snapshot.rows where row.decodeSamples > 0 {
                     let value = GLMLocalModelStats.speedStat(row).speed
                     if value != "—" { return .speed(period: period.label, model: row.name, value: value) }
                 }
@@ -263,7 +264,7 @@ struct GLMPanelSnapshot: Equatable {
             }
             guard let overall = snapshot.overall, overall.inputTokens > 0 else { return text("暂无数据") }
             guard let rate = overall.cacheHitRate else { return text("暂无缓存活动") }
-            return text(Fmt.pct(rate))
+            return text("本机 " + Fmt.pct(rate))
         }
     }
 
