@@ -21,27 +21,6 @@ extension AppDelegate {
         updateUI()
     }
 
-    // 本机统计独立于套餐连接。三个周期共享一次只读查询，失败保留旧快照。
-    // completion 统一在主线程执行，由慢项 group 等待，避免本机库未返回就结算手动刷新。
-    private func refreshLocalModelStats(completion: @escaping () -> Void) {
-        DispatchQueue.global().async { [weak self] in
-            let results = try? GLMLocalModelStats.loadAll(now: Date())
-            DispatchQueue.main.async { [weak self] in
-                if let self {
-                    if let results {
-                        self.localModelStats = results
-                        self.localModelStatsLastOK = Date()
-                        self.localModelStatsError = nil
-                    } else {
-                        self.localModelStatsError = "本机数据读取失败"
-                    }
-                    self.rebuildPanel()
-                }
-                completion()
-            }
-        }
-    }
-
     // 每次提交都重新核对当前凭据。切换后又切回同一账号时，由代次排除旧回调。
     private func isCurrentConnection(_ original: CredStore.TypedPlanCredential,
                                      savedConnection: Bool, generation: UInt64) -> Bool {
@@ -173,6 +152,14 @@ extension AppDelegate {
         }
         let savedConnection = CredStore.isSavedKeyActive
         let connectionGeneration = planConnectionGeneration
+        // 账号变化不能等到下一个五分钟周期，更不能把旧来源的缓存带进新连接。
+        if let previous = usageScope {
+            let current = GLMUsageScope.current(credential)
+            if previous != current {
+                bindUsageScope(current)
+                if refreshGate.begin(manual: true) { performSlowRefresh() }
+            }
+        }
         let startedAt = Date()
         let historyToken = historyCoordinator?.capture(requestStartedAt: startedAt)
         Fetcher.fetchQuota(apiKey: key, rawKey: savedConnection) { [weak self] data in
@@ -220,8 +207,6 @@ extension AppDelegate {
 
     private func performSlowRefresh() {
         let group = DispatchGroup()
-        group.enter()
-        refreshLocalModelStats { group.leave() }
         let credential = CredStore.loadPlanCredentialTyped()
         bindPlanCredential(credential)
         guard let key = credential.key else {
@@ -246,6 +231,9 @@ extension AppDelegate {
         }
         let savedConnection = CredStore.isSavedKeyActive
         let connectionGeneration = planConnectionGeneration
+        let scope = GLMUsageScope.current(credential)
+        bindUsageScope(scope)
+        let generation = usageGeneration
         let accumulator = RefreshAccumulator()
         var retryResetSessionAfterFinish = false
 
@@ -257,6 +245,15 @@ extension AppDelegate {
                 guard let self else { return }
                 guard self.isCurrentConnection(credential, savedConnection: savedConnection,
                                                generation: connectionGeneration) else { return }
+                if section == .models {
+                    let current = GLMUsageScope.current(credential)
+                    self.bindUsageScope(current)
+                    guard generation == self.usageGeneration, current == scope else {
+                        self.updateUI()
+                        _ = self.refreshGate.begin(manual: true)
+                        return
+                    }
+                }
                 if section == .cards {
                     let latest = CredStore.loadResetCredential()
                     let latestSession = latest.tokens.map { GLMResetIdentity.session(jwt: $0.jwt, maas: $0.maas) }
@@ -287,10 +284,20 @@ extension AppDelegate {
             }
         }
 
-        let now = Date()
-        let preload = GLMStartPlanPreload.forRefresh(now: now, savedConnection: savedConnection)
+        // API 时间参数只到秒，三个网络窗口与本机 SQLite 共用同一截止秒。
+        let now = Date(timeIntervalSince1970: floor(Date().timeIntervalSince1970))
+        let preload = GLMStartPlanPreload.forRefresh(now: now, scope: scope)
         // 三个时间窗完成后同批应用，避免在途时显示不同时刻的组合。
         let modelGroup = DispatchGroup()
+        if let preload {
+            modelGroup.enter()
+            preload.get { result in
+                if case .success(let snapshot) = result {
+                    accumulator.update { $0.performance = snapshot.performance }
+                }
+                modelGroup.leave()
+            }
+        }
         group.enter()
         for period in GLMLocalModelStats.Period.allCases {
             modelGroup.enter()
@@ -394,6 +401,18 @@ extension AppDelegate {
     private func applySlowRefresh(_ fresh: UsageData, section: SlowSection) {
         let now = Date()
         if section.includes(.models) {
+            // 每个窗口的模型清单和本机样本同批替换。网络失败时保留对应的上次快照。
+            if let samples = fresh.performance {
+                if fresh.tokensToday != nil || fresh.tokens7d != nil || fresh.tokens30d != nil {
+                    localModelStatsLastOK = now
+                    localModelStatsError = nil
+                }
+                if fresh.tokensToday != nil { localModelStats[.today] = samples[.today] }
+                if fresh.tokens7d != nil { localModelStats[.sevenDays] = samples[.sevenDays] }
+                if fresh.tokens30d != nil { localModelStats[.thirtyDays] = samples[.thirtyDays] }
+            } else if usageScope?.includesLocal == true && section == .models {
+                localModelStatsError = "本机数据读取失败"
+            }
             let today = GLMFreshness.apply(fresh: fresh.tokensToday, failure: fresh.tokensTodayError,
                 old: usage.tokensToday, oldLastOK: tokensTodayLastOK, oldError: usage.tokensTodayError, now: now)
             usage.tokensToday = today.value; tokensTodayLastOK = today.lastOK; usage.tokensTodayError = today.error

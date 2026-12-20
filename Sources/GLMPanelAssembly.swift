@@ -7,7 +7,7 @@ extension AppDelegate {
     // 组装函数、且一律从 GLMPanelSnapshot 渲染：杜绝「全量读原始状态、增量读快照」
     // 的两套口径漂移。原始 Date 已在快照构造时转为展示文案，组装函数不再触碰时间。
 
-    var panelContentWidth: CGFloat { CommandLine.arguments.contains("--preview-narrow") ? 280 : 340 }
+    var panelContentWidth: CGFloat { preview && CommandLine.arguments.contains("--preview-narrow") ? 280 : 330 }
 
     /// 参与焦点恢复/键盘链定位的稳定标识前缀（GLMRole.* 为统一命名，其余为既有回归依赖的标识）
     private static let panelFocusStablePrefixes = ["GLMRole.", "SpeedPeriod.", "CachePeriod.", "SpeedCollapse", "CacheCollapse", "GLMConnectionTitle"]
@@ -100,6 +100,8 @@ extension AppDelegate {
         let footer = makePanelFooter(s)
         if !panelConfigured {
             let container = GLMPanelRootView(); container.translatesAutoresizingMaskIntoConstraints = false
+            // preferredContentSize 是期望值。让内部文案在同一个视口里排版，防止弹层反向跟着文字变宽。
+            container.widthAnchor.constraint(equalToConstant: panelContentWidth).isActive = true
             // ⌘Q 兜底接线（底栏退出按钮已移除）：preview/自检共用该容器，行为一致
             container.quitHandler = { [weak self] in self?.onQuit() }
             container.appearanceChangeHandler = { [weak self] in
@@ -370,7 +372,7 @@ extension AppDelegate {
         let chrome = flow ? panelHeaderSlot.fittingSize.height + 46 : 78
         let contentHeight = root.fittingSize.height + footerHeight + chrome
         let fullHeight = flow ? contentHeight : max(250, contentHeight)
-        let rawHeight = screenshotFull ? fullHeight : min(maxHeight * 0.82, fullHeight)
+        let rawHeight = screenshotFull ? fullHeight : min(maxHeight * 0.85, fullHeight)
         let height = (rawHeight / 2).rounded(flow && rawHeight == fullHeight ? .up : .down) * 2
         let desiredSize = NSSize(width: panelContentWidth, height: height)
         // 展开/收起明细时也更新已打开的 Popover；超过最大高度后仍由 scroll view 承接。
@@ -804,7 +806,8 @@ extension AppDelegate {
             item.isEnabled = !models.isEmpty
             let summary = "\(name)，Token \(stats.totalTokensText == "--" ? "暂无数据" : stats.totalTokensText)，调用 \(stats.totalCallsText == "--" ? "暂无数据" : stats.totalCallsText) 次"
             item.setAccessibilityLabel((outdated ? "未更新，" : "") + summary + (models.isEmpty ? "，无模型明细" : "，\(expanded ? "收起" : "展开")模型明细"))
-            item.toolTip = models.isEmpty ? "暂无模型明细" : (expanded ? "收起模型明细" : "展开模型明细")
+            item.toolTip = stats.sourceDetail ?? (models.isEmpty ? "暂无模型明细" : (expanded ? "收起模型明细" : "展开模型明细"))
+            item.setAccessibilityHelp(stats.sourceDetail)
             cells.translatesAutoresizingMaskIntoConstraints = false; item.addSubview(cells)
             NSLayoutConstraint.activate([cells.leadingAnchor.constraint(equalTo: item.leadingAnchor), cells.centerYAnchor.constraint(equalTo: item.centerYAnchor)])
             item.heightAnchor.constraint(equalToConstant: 23).isActive = true
@@ -1003,6 +1006,10 @@ extension AppDelegate {
             action: isSpeed ? #selector(toggleSpeed) : #selector(toggleCache),
             identifier: prefix + "Collapse", summary: stats.summary, flow: s.isFlow,
             graphic: stats.hitRate.map(GLMFlowPreview.cache))
+        let help = isSpeed ? "仅统计本机 ZCode 有效样本。— 表示没有对应的测速记录。"
+            : "本机样本按有缓存记录的模型输入量加权。— 表示无可用记录。"
+        head.toolTip = help
+        head.setAccessibilityHelp(help)
         guard expanded else { addCardContent(head, to: card); return card }
         let periods = statsPeriodSelector(stats.period, prefix: prefix + "Period",
             action: isSpeed ? #selector(onSpeedPeriod(_:)) : #selector(onCachePeriod(_:)), cardName: id.title, flow: s.isFlow)
@@ -1033,7 +1040,7 @@ extension AppDelegate {
         } else {
             for row in stats.rows {
                 addCardContent(statsLine(row.name, row.statA, row.statB, aWidth: 58, bWidth: isSpeed ? 54 : 60,
-                                         boldName: !isSpeed && row.name == "整体", outdated: stats.errorLine != nil,
+                                         boldName: !isSpeed && row.name == "本机样本", outdated: stats.errorLine != nil,
                                          meter: row.ratio), to: card)
             }
         }
@@ -1045,7 +1052,9 @@ extension AppDelegate {
     private func makePanelHeader(_ s: GLMPanelSnapshot) -> NSView {
         if s.isFlow { return makeFlowHeader(s) }
         let inner = panelContentWidth - 32
+        // 经典页眉包含图标、文字、弹性空白和设置按钮，三个间距均需扣除。
         let header = panelRow(); header.spacing = 12
+        let textWidth = inner - 32 - 24 - 3 * header.spacing
         let icon = NSImageView(image: NSApp.applicationIconImage); icon.widthAnchor.constraint(equalToConstant: 32).isActive = true; icon.heightAnchor.constraint(equalToConstant: 32).isActive = true; header.addArrangedSubview(icon)
         // 头部（PRD §2.1）：GLM 自己的图标 + 「GLM 用量」 + 独立套餐 badge（服务端名称，
         // 不硬编码、不按套餐换图标）；第二行仅当前 GLM 账号邮箱可靠可得时显示，否则整行
@@ -1077,7 +1086,7 @@ extension AppDelegate {
                 pillText.leadingAnchor.constraint(equalTo: pill.leadingAnchor, constant: 7), pillText.trailingAnchor.constraint(equalTo: pill.trailingAnchor, constant: -7)])
             pill.setContentCompressionResistancePriority(.required, for: .horizontal)
             pill.setContentHuggingPriority(.required, for: .horizontal)
-            pill.widthAnchor.constraint(lessThanOrEqualToConstant: inner - 76 - 70).isActive = true
+            pill.widthAnchor.constraint(lessThanOrEqualToConstant: textWidth - 70).isActive = true
             titleRow.addArrangedSubview(pill)
         }
         headerText.addArrangedSubview(titleRow)
@@ -1086,14 +1095,14 @@ extension AppDelegate {
             let emailLabel = panelLabel(email, size: 11, color: .secondaryLabelColor)
             emailLabel.identifier = NSUserInterfaceItemIdentifier("GLMRole.header.account")
             emailLabel.lineBreakMode = .byTruncatingMiddle; emailLabel.maximumNumberOfLines = 1
-            emailLabel.widthAnchor.constraint(lessThanOrEqualToConstant: inner - 76).isActive = true
+            emailLabel.widthAnchor.constraint(lessThanOrEqualToConstant: textWidth).isActive = true
             emailLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
             emailLabel.toolTip = s.accountEmailIsZCode ? "ZCode 登录邮箱：\(email)（可能与套餐账号不同）" : email
             emailLabel.setAccessibilityLabel(emailLabel.toolTip)
             headerText.addArrangedSubview(emailLabel)
         }
         header.addArrangedSubview(headerText); headerText.translatesAutoresizingMaskIntoConstraints = false
-        headerText.widthAnchor.constraint(equalToConstant: inner - 76).isActive = true
+        headerText.widthAnchor.constraint(equalToConstant: textWidth).isActive = true
         header.addArrangedSubview(panelSpacer())
         // 右上角 ⚙ 设置入口（GLMPanelAction 自带 hover 灰底）：image-only、无 subtle/prominent
         // 走普通 hover 分支（labelColor 8%）；24×24 + cornerRadius 12 = 圆形 hover 底

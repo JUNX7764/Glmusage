@@ -178,6 +178,8 @@ final class GLMQuotaHistorySectionView: NSStackView {
         firstLine.font = .systemFont(ofSize: 10)
         firstLine.textColor = .secondaryLabelColor
         firstLine.lineBreakMode = .byTruncatingTail
+        firstLine.maximumNumberOfLines = 1
+        firstLine.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         addArrangedSubview(firstLine)
         firstLine.widthAnchor.constraint(equalTo: widthAnchor).isActive = true
         firstLine.heightAnchor.constraint(equalToConstant: 14).isActive = true
@@ -203,9 +205,11 @@ final class GLMQuotaHistorySectionView: NSStackView {
     private func show(_ id: UUID?, pending: Bool, status: String?) {
         guard let record = records.first(where: { $0.id == id }) else { return }
         let lines = GLMQuotaCycleDetails.lines(record)
-        firstLine.stringValue = lines.0
         let suffix = [pending && record.end == nil ? "窗口变化待确认" : nil, status].compactMap { $0 }.joined(separator: " · ")
-        if !suffix.isEmpty { firstLine.stringValue = suffix + " · " + lines.0 }
+        // 原文保留在提示和辅助功能里。行内去掉重复的「约」，优先保留日期和原因。
+        let compact = lines.0.replacingOccurrences(of: "（约） ·", with: " ·")
+            .replacingOccurrences(of: "额度窗口变化（原因未确认）", with: "窗口变化，原因未确认")
+        firstLine.stringValue = suffix.isEmpty ? compact : suffix + " · " + compact
         firstLine.toolTip = lines.0 + " · " + lines.1 + " · " + GLMQuotaCycleDetails.startExplanation(record)
             + " · 历史按套餐连接保存，更换 Key 不自动合并" + (suffix.isEmpty ? "" : " · " + suffix)
         let observationTime = "最后成功观测：" + Self.observationTimeFormatter.string(from: record.lastObservation.observedAt)

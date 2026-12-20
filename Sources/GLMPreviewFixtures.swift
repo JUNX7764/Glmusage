@@ -148,6 +148,14 @@ extension AppDelegate {
             .sevenDays: stats7d,
             .thirtyDays: stats7d
         ]
+        // 经典版回归夹具也由用量清单驱动，额外提供一个仅有 API 用量的模型。
+        if panelDesign == .classic, !empty, !CommandLine.arguments.contains("--preview-long") {
+            usage.tokensToday?.byModel = [("GLM-5.3-Flash", 1200000), ("glm-4.5-air", 640000)]
+            let models = stats7dRows.enumerated().map { ($0.element.name, Double(5 - $0.offset) * 120000) }
+            let allModels = models + [("api-only", 40000)]
+            usage.tokens7d?.byModel = allModels
+            usage.tokens30d?.byModel = allModels
+        }
         localModelStatsLastOK = now
         if empty {
             localModelStatsLastOK = nil

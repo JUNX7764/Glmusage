@@ -129,6 +129,10 @@ extension AppDelegate {
             var window = GLMPanelSnapshot.UsageCard.Window()
             window.totalTokensText = stats.map { Fmt.tokens($0.totalTokens) } ?? "--"
             window.totalCallsText = stats.map { Fmt.count($0.totalCalls) } ?? "--"
+            if let stats, stats.startCalls > 0 {
+                window.sourceDetail = "套餐 \(Fmt.tokens(stats.totalTokens - stats.startTokens)) · \(Fmt.count(stats.totalCalls - Double(stats.startCalls))) 次\n"
+                    + "本机 Start Plan \(Fmt.tokens(stats.startTokens)) · \(stats.startCalls) 次"
+            }
             window.models = (stats.map { TokenModelList.visible($0.byModel) } ?? [])
                 .map { .init(name: $0.name, tokensText: Fmt.tokens($0.tokens)) }
             if commonLocalFailure { return window }
@@ -197,33 +201,37 @@ extension AppDelegate {
         }
         // 模型速度 / 缓存命中卡
         func statsCard(_ id: GLMPanelCardID, period: GLMLocalModelStats.Period) -> GLMPanelSnapshot.StatsCard {
-            var card = GLMPanelSnapshot.StatsCard(period: period, errorLine: localModelStatsError)
+            let window: GLMPanelSnapshot.UsageCard.Window
+            switch period {
+            case .today: window = s.usage.today
+            case .sevenDays: window = s.usage.sevenDays
+            case .thirtyDays: window = s.usage.thirtyDays
+            }
+            let pending = window.isOutdated || s.usage.pendingLine != nil
+            let snapshot = GLMLocalModelStats.Snapshot.aligned(names: window.models.map(\.name), samples: localModelStats[period])
+            var card = GLMPanelSnapshot.StatsCard(period: period, errorLine: localModelStatsError ?? (pending ? "用量未更新" : nil))
             guard panelLayout.expandedDetails.contains(id) else {
-                card.summary = card.foldedSummary(for: id, snapshot: localModelStats[period])
+                card.summary = card.foldedSummary(for: id, snapshot: snapshot)
                 if s.isFlow, id == .cache, card.errorLine == nil {
-                    card.hitRate = localModelStats[period]?.overall?.cacheHitRate
+                    card.hitRate = snapshot.overall?.cacheHitRate
                 }
                 return card
             }
-            guard let snapshot = localModelStats[period] else {
-                card.contentLine = "暂无数据"
-                return card
-            }
             if id == .speed {
-                card.rows = snapshot.speedRows().map {
+                card.rows = snapshot.rows.map {
                     let stat = GLMLocalModelStats.speedStat($0)
                     return .init(name: $0.name, statA: stat.speed, statB: stat.ttft)
                 }
                 if card.rows.isEmpty { card.contentLine = period.emptySpeedText }
             } else {
-                let rows = snapshot.cacheRows()
+                let rows = snapshot.rows
                 guard !rows.isEmpty else {
                     card.contentLine = period.emptyCacheText
                     return card
                 }
                 if let overall = snapshot.overall {
                     let stat = GLMLocalModelStats.cacheStat(overall)
-                    card.rows.append(.init(name: "整体", statA: stat.hit, statB: stat.input,
+                    card.rows.append(.init(name: overall.name, statA: stat.hit, statB: stat.input,
                                             ratio: s.isFlow && card.errorLine == nil ? overall.cacheHitRate : nil))
                 }
                 card.rows += rows.map {

@@ -345,7 +345,7 @@ enum CredStore {
         return nil
     }
 
-    private static func directOAuthHistoryIdentity(record: [String: String], secret: String? = nil, systemKey: Data? = nil) -> String? {
+    static func directOAuthHistoryIdentity(record: [String: String], secret: String? = nil, systemKey: Data? = nil) -> String? {
         let parts = decryptZCodeOAuthRecord(record, secret: secret, systemKey: systemKey)
         guard let token = parts.token?.trimmingCharacters(in: .whitespacesAndNewlines), !token.isEmpty else { return nil }
         guard let jsonString = parts.userInfoJSON, !jsonString.isEmpty,

@@ -22,6 +22,7 @@ enum GLMOfflineRegression {
             let now = Date(timeIntervalSince1970: 1_800_000_000)
             try testResetCardPresentation(now: now)
             try testFlowDesign()
+            try testUnifiedUsage(root: root)
 
             for flag in ["--preview", "--preview-screenshot", "--preview-update-test", "--preview-quota-history",
                          "--preview-background=solid", "--preview-future"] {
@@ -300,8 +301,8 @@ enum GLMOfflineRegression {
             let calendar = Calendar.current
             let todayStart = calendar.startOfDay(for: now)
             let yesterdayStart = calendar.date(byAdding: .day, value: -1, to: todayStart)!
-            let sevenStart = now.addingTimeInterval(-7 * 86_400)
-            let thirtyStart = now.addingTimeInterval(-30 * 86_400)
+            let sevenStart = GLMLocalModelStats.Period.sevenDays.windowStart(now: now)
+            let thirtyStart = GLMLocalModelStats.Period.thirtyDays.windowStart(now: now)
             func insertUsage(_ id: Int, _ date: Date, _ provider: String, _ model: String,
                              _ status: String, _ reported: String, _ computed: Int) throws {
                 let sql = """
@@ -343,8 +344,8 @@ enum GLMOfflineRegression {
             try expect(mergedDays[0].tokens == 220 && mergedDays[1].tokens == nil,
                        "Start Plan daily merge lost a day or fabricated complete missing data")
             let oldestDay = calendar.startOfDay(for: thirtyStart)
-            try expect(startPlan.merging([GLMDayBucket(day: oldestDay, tokens: 0)])[0].tokens == 400,
-                       "Start Plan day chart lost the partial rolling window's full natural day")
+            try expect(startPlan.merging([GLMDayBucket(day: oldestDay, tokens: 0)])[0].tokens == 0,
+                       "start of a 30-day calendar window included the preceding day")
             let missingStartPlan = try GLMStartPlanUsage.load(from: thirtyStart, to: now,
                 databasePath: root.appendingPathComponent("missing.sqlite").path)
             try expect(missingStartPlan.records.isEmpty, "missing optional ZCode database was rejected")
@@ -376,7 +377,7 @@ enum GLMOfflineRegression {
                 CREATE TABLE model_usage (id INTEGER PRIMARY KEY, started_at INTEGER, model_id TEXT, status TEXT,
                     cancelled_by_user INTEGER, output_tokens INTEGER, first_token_at INTEGER, completed_at INTEGER,
                     time_to_first_token_ms INTEGER, input_tokens INTEGER,
-                    cache_read_input_tokens INTEGER, cache_creation_input_tokens INTEGER);
+                    cache_read_input_tokens INTEGER, cache_creation_input_tokens INTEGER, provider_id TEXT);
                 """, nil, nil, nil) == SQLITE_OK, "cannot create local stats table")
             func insertStats(_ id: Int, _ startedAt: Date, _ model: String, _ status: String, _ cancelled: Int,
                              _ output: Int, _ firstToken: Date?, _ completed: Date?, _ ttft: Int?,
@@ -385,7 +386,7 @@ enum GLMOfflineRegression {
                 let sql = """
                     INSERT INTO model_usage VALUES (\(id), \(Int64(startedAt.timeIntervalSince1970 * 1000)),
                         '\(model)', '\(status)', \(cancelled), \(output), \(ms(firstToken)), \(ms(completed)),
-                        \(ttft.map(String.init) ?? "NULL"), \(input), \(cacheRead), \(cacheCreation));
+                        \(ttft.map(String.init) ?? "NULL"), \(input), \(cacheRead), \(cacheCreation), 'account:bigmodel-start-plan');
                     """
                 try expect(sqlite3_exec(statsFixtureDB, sql, nil, nil, nil) == SQLITE_OK,
                            "cannot insert local stats row \(id)")
@@ -466,17 +467,17 @@ enum GLMOfflineRegression {
                        && todayStats.overall?.cacheReadTokens == 1528
                        && todayStats.overall?.cacheHitRate == 1528.0 / 286_210.0,
                        "overall cache hit rate must be the all-model weighted ratio")
-            let sevenStats = try GLMLocalModelStats.load(from: now.addingTimeInterval(-7 * 86_400), to: now,
+            let sevenStats = try GLMLocalModelStats.load(from: GLMLocalModelStats.Period.sevenDays.windowStart(now: now), to: now,
                                                          databasePath: statsPath, calendar: calendar)
             let boundarySeven = sevenStats.rows.first { $0.name == "boundary-model" }
             // 10b. 滚动 7 天窗含昨日尾行（todayStart−1ms）：两行 30tok/1500ms → 20.0，TTFT 均值 150ms
             try expect(boundarySeven?.requests == 2 && boundarySeven?.decodeSamples == 2
                        && boundarySeven?.decodeTps == 20 && boundarySeven?.avgTtftMs == 150,
                        "rolling 7-day window lost the previous day's tail")
-            // 11. 单次 SQL 扫描批量读三周期（生产 refreshLocalModelStats 路径）：与逐周期独立 load
+            // 11. 单次 SQL 扫描批量读三周期（生产 planWindows 路径）：与逐周期独立 load
             //     逐字节一致（同库同查询同累计，口径红线）
             let batchedStats = try GLMLocalModelStats.loadAll(now: now, databasePath: statsPath, calendar: calendar)
-            let thirtyStats = try GLMLocalModelStats.load(from: now.addingTimeInterval(-30 * 86_400), to: now,
+            let thirtyStats = try GLMLocalModelStats.load(from: GLMLocalModelStats.Period.thirtyDays.windowStart(now: now), to: now,
                                                           databasePath: statsPath, calendar: calendar)
             try expect(batchedStats.count == 3 && batchedStats[.today] == todayStats
                        && batchedStats[.sevenDays] == sevenStats && batchedStats[.thirtyDays] == thirtyStats,
@@ -490,13 +491,13 @@ enum GLMOfflineRegression {
                 CREATE TABLE model_usage (id INTEGER PRIMARY KEY, started_at INTEGER, model_id TEXT, status TEXT,
                     cancelled_by_user INTEGER, output_tokens INTEGER, first_token_at INTEGER, completed_at INTEGER,
                     time_to_first_token_ms INTEGER, input_tokens INTEGER,
-                    cache_read_input_tokens INTEGER, cache_creation_input_tokens INTEGER);
+                    cache_read_input_tokens INTEGER, cache_creation_input_tokens INTEGER, provider_id TEXT);
                 """, nil, nil, nil) == SQLITE_OK, "cannot create multi-period stats table")
             func insertMulti(_ id: Int, _ startedAt: Date, _ model: String, _ output: Int, _ input: Int) throws {
                 let ts = Int64(startedAt.timeIntervalSince1970 * 1000)
                 let sql = """
                     INSERT INTO model_usage VALUES (\(id), \(ts), '\(model)', 'completed', 0, \(output),
-                        \(ts), \(ts + 1000), 500, \(input), \(input / 2), 0);
+                        \(ts), \(ts + 1000), 500, \(input), \(input / 2), 0, 'account:bigmodel-start-plan');
                     """
                 try expect(sqlite3_exec(multiPeriodDB, sql, nil, nil, nil) == SQLITE_OK, "cannot insert multi-period row \(id)")
             }
@@ -537,9 +538,9 @@ enum GLMOfflineRegression {
                 CREATE TABLE model_usage (id INTEGER PRIMARY KEY, started_at INTEGER, model_id TEXT, status TEXT,
                     cancelled_by_user INTEGER, output_tokens INTEGER, first_token_at INTEGER, completed_at INTEGER,
                     time_to_first_token_ms INTEGER, input_tokens INTEGER,
-                    cache_read_input_tokens INTEGER, cache_creation_input_tokens INTEGER);
-                INSERT INTO model_usage VALUES (1, \(overallNilMs), 'm-x', 'completed', 0, 0, NULL, NULL, NULL, 80, 0, 0),
-                                               (2, \(overallNilMs), 'm-y', 'completed', 0, 0, NULL, NULL, NULL, 40, 0, 0);
+                    cache_read_input_tokens INTEGER, cache_creation_input_tokens INTEGER, provider_id TEXT);
+                INSERT INTO model_usage VALUES (1, \(overallNilMs), 'm-x', 'completed', 0, 0, NULL, NULL, NULL, 80, 0, 0, 'account:bigmodel-start-plan'),
+                                               (2, \(overallNilMs), 'm-y', 'completed', 0, 0, NULL, NULL, NULL, 40, 0, 0, 'account:bigmodel-start-plan');
                 """, nil, nil, nil) == SQLITE_OK, "cannot seed overall-nil fixture")
             let overallNilStats = try GLMLocalModelStats.load(from: todayStart, to: now, databasePath: overallNilPath, calendar: calendar)
             try expect(overallNilStats.rows.allSatisfy { $0.cacheHitRate == nil }
