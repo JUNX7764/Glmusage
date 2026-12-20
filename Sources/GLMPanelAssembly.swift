@@ -356,13 +356,26 @@ extension AppDelegate {
         return position
     }
 
+    // 多屏时菜单栏图标的宿主窗口可以变化。弹层出现后以它实际所在的屏幕为准。
+    private var panelScreenHeight: CGFloat {
+        let shownScreen = popover.isShown ? panelController.view.window?.screen : nil
+        return (shownScreen ?? statusItem.button?.window?.screen ?? NSScreen.main)?.visibleFrame.height ?? 800
+    }
+
+    // 关闭期间可能换了屏幕，即使数据快照相同也需在恢复阅读位置前重新应用高度上限。
+    func syncShownPanelHeight() {
+        guard panelLayoutScreenHeight != panelScreenHeight else { return }
+        finishPanelLayout(position: nil, reason: "screen")
+    }
+
     /// 面板高度/Popover 尺寸/滚动位置/预览窗口的统一收尾（全量与逐卡路径共用）。
     /// 量化为偶数点：Popover 顶部锚定状态栏，高度奇偶变化会让 AppKit 重新取整 ±1pt。
     private func finishPanelLayout(position: GLMPanelReadingPosition?, reason: String) {
         let root = panelScroll.documentView ?? panelRoot
         root.layoutSubtreeIfNeeded()
         panelFooterSlot.subviews.first?.layoutSubtreeIfNeeded()
-        let maxHeight = (statusItem.button?.window?.screen ?? NSScreen.main)?.visibleFrame.height ?? 800
+        let maxHeight = panelScreenHeight
+        panelLayoutScreenHeight = maxHeight
         // --preview-screenshot（预览窗口）不受屏幕高度截断：离线预览矩阵需完整渲染
         // scroll 以下的底部卡片（额度周期回顾/MCP）；窗口可超屏，离屏缓存渲染不受影响。
         let screenshotFull = preview && CommandLine.arguments.contains("--preview-screenshot") && !previewPopover

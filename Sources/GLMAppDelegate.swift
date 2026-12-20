@@ -52,6 +52,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     var hoverAccountMaskEnabled = true
     var savedPanelReadingPosition: GLMPanelReadingPosition?
     var panelConfigured = false
+    var panelLayoutScreenHeight: CGFloat?
     var previewWindow: NSWindow?
     var previewScene = GLMPreviewScene.ordinary
     var showcase: Bool {
@@ -885,6 +886,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             applyBackgroundStyle()
             popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
             if popover.isShown {
+                syncShownPanelHeight()
                 // 打开时避免 AppKit 默认聚焦标题按钮，按 Tab 后再进入控件。
                 panelController.view.window?.makeFirstResponder(nil)
                 installClickMonitors()

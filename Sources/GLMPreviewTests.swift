@@ -939,9 +939,19 @@ extension AppDelegate {
         usage.tokensToday = tallStats; usage.tokens7d = tallStats; usage.tokens30d = tallStats
         expandedModelWindows = [0, 1, 2]
         rebuildPanel()
-        RunLoop.current.run(until: Date().addingTimeInterval(0.2))
-        panelScroll.layoutSubtreeIfNeeded()
+        // 先等原生弹层达到目标高度。按伸展前的旧视口滚到底会产生一个无法恢复的偏移。
+        let deadline = Date().addingTimeInterval(2)
+        repeat {
+            RunLoop.current.run(until: Date().addingTimeInterval(0.05))
+            panelController.view.layoutSubtreeIfNeeded()
+        } while abs(panelController.view.bounds.height - panelController.preferredContentSize.height) >= 1 && Date() < deadline
+        guard let visibleHeight = panelController.view.window?.screen?.visibleFrame.height,
+              abs(panelController.view.bounds.height - panelController.preferredContentSize.height) < 1,
+              panelController.view.bounds.height <= visibleHeight * 0.85 + 1 else {
+            fail("tall panel did not fit the displayed screen: \(panelController.view.bounds) / \(panelController.preferredContentSize)")
+        }
         let clip = panelScroll.contentView
+        let viewportBeforeSort = clip.bounds.size
         func currentMaxY() -> CGFloat {
             max(0, (panelScroll.documentView?.frame.height ?? 0) - clip.bounds.height)
         }
@@ -954,7 +964,8 @@ extension AppDelegate {
         RunLoop.current.run(until: Date().addingTimeInterval(0.3))
         panelScroll.layoutSubtreeIfNeeded()
         let anchorAfterSort = capturePanelReadingPosition()
-        guard anchorBeforeSort.cardID == anchorAfterSort.cardID,
+        guard viewportBeforeSort == clip.bounds.size,
+              anchorBeforeSort.cardID == anchorAfterSort.cardID,
               abs(anchorBeforeSort.distance - anchorAfterSort.distance) < 1 else {
             fail("reorder lost the reading anchor: \(anchorBeforeSort) -> \(anchorAfterSort)")
         }
