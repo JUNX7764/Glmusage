@@ -2272,11 +2272,23 @@ extension GLMOfflineRegression {
                    "new installations and previews open flow")
         var previous = GLMPanelLayout.default
         previous.setVisible(false, for: .mcp)
+        previous.setVisible(false, for: .quota)
+        previous.setVisible(false, for: .daily)
         previous.move(.usage, to: 0)
         previous.toggleSection(.daily)
         previous.save(to: prefs)
         try expect(GLMPanelDesign.load(from: prefs) == .flow && previous.flowSeed == previous,
                    "upgrades keep custom order, visibility and explicit folding")
+        var upgraded = GLMPanelSnapshot()
+        upgraded.design = GLMPanelDesign.load(from: prefs)
+        upgraded.layout = .decode(prefs.data(forKey: GLMPanelDesign.flowLayoutKey),
+                                  fallback: GLMPanelLayout.load(from: prefs).flowSeed)
+        upgraded.structure.dailyExpanded = upgraded.layout.expandedSections.contains(.daily)
+        try expect(upgraded.displayedCards == [.quota, .peak, .daily, .resetCards] && upgraded.showsExpandedDaily
+                   && upgraded.offersFlowDetails, "upgrade must show the overview even with hidden and folded cards")
+        upgraded.flowDetails = true
+        try expect(upgraded.displayedCards == previous.visibleOrder && !upgraded.showsExpandedDaily
+                   && upgraded.layout == previous, "upgraded details keep the old layout")
         for design in GLMPanelDesign.allCases {
             prefs.set(design.rawValue, forKey: GLMPanelDesign.defaultsKey)
             try expect(GLMPanelDesign.load(from: prefs) == design, "explicit design should persist")
@@ -2308,6 +2320,7 @@ extension GLMOfflineRegression {
         reordered.flowDetails = false
         try expect(GLMFlowSurface(.peak, snapshot: reordered).kind == .attachedPeak
                    && !reordered.drawsSectionRule(before: .daily), "overview uses displayed order")
+        reordered.flowDetails = true
         reordered.layout.setVisible(false, for: .quota)
         reordered.layout.move(.peak, to: 0)
         let first = GLMFlowSurface(.peak, snapshot: reordered)
@@ -2315,11 +2328,18 @@ extension GLMOfflineRegression {
                    "no leading rule or quota colors when quota is hidden")
         try testFlowCardSurfaces()
         state.structure.dailyExpanded = false
-        try expect(!state.displayedCards.contains(.daily), "folded daily is omitted from overview")
+        try expect(state.displayedCards == compact && state.showsExpandedDaily, "overview ignores folding")
         state.layout.setVisible(false, for: .quota)
-        try expect(!state.offersFlowDetails && state.displayedCards == state.layout.visibleOrder, "quota hidden")
+        try expect(state.offersFlowDetails && state.displayedCards == compact, "quota hidden in details only")
         for id in GLMPanelCardID.allCases { state.layout.setVisible(id == .quota, for: id) }
-        try expect(!state.offersFlowDetails && state.displayedCards == [.quota], "no empty disclosure")
+        try expect(!state.offersFlowDetails && state.displayedCards == [.quota, .daily], "no empty disclosure")
+        state.layout.setVisible(false, for: .quota)
+        state.flowDetails = true
+        try expect(state.offersFlowDetails && state.displayedCards.isEmpty, "can leave empty details")
+        state.flowDetails = false
+        state.design = .classic
+        try expect(!state.offersFlowDetails && state.displayedCards.isEmpty && !state.showsExpandedDaily,
+                   "classic respects hidden and folded cards")
         var changed = detail
         changed.usage.today.totalCallsText = "31"
         try expect(changed.cardDiffers(from: detail, id: .daily) && changed.flowTodayCalls == "31 次调用",
@@ -2361,8 +2381,11 @@ extension GLMOfflineRegression {
                 for details in [false, true] {
                     s.flowDetails = details
                     let cards = s.displayedCards
-                    try expect(details ? cards == s.layout.visibleOrder : cards.allSatisfy(s.layout.isVisible),
-                               "hidden or missing flow card")
+                    var overview: [GLMPanelCardID] = [.quota]
+                    if s.layout.isVisible(.peak) { overview.append(.peak) }
+                    overview.append(.daily)
+                    if s.layout.isVisible(.resetCards) { overview.append(.resetCards) }
+                    try expect(cards == (details ? s.layout.visibleOrder : overview), "incorrect flow cards")
                     let top = cards.first == .quota
                     let joined = top && cards.dropFirst().first == .peak
                     for (index, id) in cards.enumerated() {

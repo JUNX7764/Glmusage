@@ -257,9 +257,9 @@ final class GLMCardSettingsView: NSView, NSTableViewDataSource, NSTableViewDeleg
     /// 打开设置页时的初始焦点视图：Space 等按键应作用于设置控件，而不是残留的上一次点击目标。
     var initialKeyView: NSView { table }
 
-    init(layout: GLMPanelLayout, defaultLayout: GLMPanelLayout = .default, onChange: @escaping (GLMPanelLayout) -> Void, onDone: @escaping () -> Void) {
+    init(layout: GLMPanelLayout, design: GLMPanelDesign, onChange: @escaping (GLMPanelLayout) -> Void, onDone: @escaping () -> Void) {
         self.layout = layout
-        self.defaultLayout = defaultLayout
+        self.defaultLayout = design.defaultLayout
         self.onChange = onChange
         self.onDone = onDone
         super.init(frame: .zero)
@@ -280,7 +280,9 @@ final class GLMCardSettingsView: NSView, NSTableViewDataSource, NSTableViewDeleg
 
         let title = NSTextField(labelWithString: "卡片显示与排序")
         title.font = .systemFont(ofSize: 13, weight: .semibold)
-        let hint = NSTextField(wrappingLabelWithString: "拖动或用箭头排序，Esc 取消拖动。改动自动保存。")
+        let instructions = "拖动或用箭头排序，Esc 取消拖动。改动自动保存。"
+        let hint = NSTextField(wrappingLabelWithString: design == .flow
+            ? "概览始终显示剩余额度和每日用量。\n" + instructions : instructions)
         hint.font = .systemFont(ofSize: 10)
         hint.textColor = .secondaryLabelColor
         let reset = NSButton(title: "恢复默认卡片布局", target: self, action: #selector(resetLayout))

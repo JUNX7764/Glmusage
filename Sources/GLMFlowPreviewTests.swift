@@ -289,10 +289,40 @@ extension AppDelegate {
         guard panelCardView(.peak)?.flow?.kind == .attachedPeak, panelCardView(.daily)?.flow?.rule == false else {
             fail("overview peak surface not restored")
         }
-        panelLayout.setVisible(false, for: .quota)
+        // 明细里的折叠、设置页的隐藏只作用于明细。概览仍能通过 Tab 操作日图。
+        let chartHeight = panelCardView(.daily)?.bounds.height
+        click("GLMRole.footer.details")
+        click("GLMRole.daily.toggle")
+        guard !dailyExpanded, findPanelView(panelRoot, identifier: "GLMRole.daily.canvas") == nil else {
+            fail("folded daily in details")
+        }
+        click("GLMRole.footer.details")
+        showCardSettings(); settle()
+        guard let editor = cardSettingsEditor else { fail("settings from overview") }
+        editor.setVisible(false, for: .quota)
+        editor.setVisible(false, for: .daily)
+        finishCardSettings(); settle()
+        guard lastPanelSnapshot?.displayedCards == summaryOrder, panelCardView(.daily)?.bounds.height == chartHeight,
+              !dailyExpanded, !panelLayout.isVisible(.daily), !panelLayout.isVisible(.quota),
+              window.makeFirstResponder(view("GLMRole.peak.toggle", as: NSButton.self)) else {
+            fail("hidden and folded overview")
+        }
+        key(48, "\t")
+        guard window.firstResponder === canvas() else { fail("Tab to overview chart") }
+        let data = usage.dailyTokens
+        usage.dailyTokens = nil
         rebuildPanel(); settle()
-        guard !flowDetails, lastPanelSnapshot?.offersFlowDetails == false,
-              panelCardView(.usage) != nil, panelCardView(.quota) == nil else { fail("hidden quota") }
+        guard findPanelView(panelRoot, identifier: "GLMRole.daily.empty") != nil,
+              findPanelView(panelRoot, identifier: "GLMRole.daily.canvas") == nil,
+              panelCardView(.daily)?.bounds.height == chartHeight else { fail("empty chart geometry") }
+        usage.dailyTokens = data
+        rebuildPanel(); settle()
+        guard canvas().bounds.height > 0, panelCardView(.daily)?.bounds.height == chartHeight else {
+            fail("overview chart recovery")
+        }
+        click("GLMRole.footer.details")
+        guard panelCardView(.usage) != nil, panelCardView(.quota) == nil, panelCardView(.daily) == nil,
+              !dailyExpanded else { fail("hidden detail cards restored unexpectedly") }
         for id in GLMPanelCardID.allCases { panelLayout.setVisible(id == .peak, for: id) }
         rebuildPanel(); settle()
         guard abs(panelScroll.contentView.bounds.height - panelRoot.frame.height) <= 2 else {
@@ -301,6 +331,10 @@ extension AppDelegate {
         panelLayout.setVisible(false, for: .peak)
         rebuildPanel(); settle()
         guard findPanelView(panelRoot, identifier: "GLMPanelEmptyState") != nil else { fail("all hidden") }
+        click("GLMRole.footer.details")
+        guard lastPanelSnapshot?.displayedCards == [.quota, .daily], canvas().bounds.height > 0,
+              lastPanelSnapshot?.offersFlowDetails == false else { fail("all hidden overview") }
+        print("GLM fixed overview: PASS (folded and hidden details, Tab, empty chart, recovery, all hidden)")
         restoreDefaultPanelLayout(); settle()
         guard lastPanelSnapshot?.displayedCards == summaryOrder else { fail("restore default") }
         click("GLMRole.footer.details")

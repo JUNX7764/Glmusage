@@ -48,8 +48,9 @@ struct GLMFlowSurface {
             rule = kind == .attachedPeak || s.drawsSectionRule(before: id)
         default:
             kind = .section
-            top = id == .daily && s.structure.dailyExpanded ? 13 : 8
-            bottom = id == .daily && s.structure.dailyExpanded ? 12 : 8
+            let dailyChart = id == .daily && s.showsExpandedDaily
+            top = dailyChart ? 13 : 8
+            bottom = dailyChart ? 12 : 8
             rule = s.drawsSectionRule(before: id)
         }
     }

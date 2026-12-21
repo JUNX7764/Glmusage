@@ -6,9 +6,11 @@ extension AppDelegate {
         let card = s.sectionCard(.daily)
         let daily = s.daily
         let buckets = daily.buckets ?? []
-        let expanded = s.structure.dailyExpanded
+        let expanded = s.showsExpandedDaily
         let compact = s.flowSummary
         let narrow = panelContentWidth < 320
+        let chartHeight: CGFloat = narrow ? 39 : 46
+        let ticksHeight: CGFloat = 22
         let calls = s.flowTodayCalls
         let material = s.material
         card.content.spacing = 5
@@ -62,6 +64,24 @@ extension AppDelegate {
             return card
         }
         guard let last = buckets.last else {
+            if compact {
+                // 沿用柱图和日期行的高度，首次加载和恢复时不挤动下方卡片。
+                title.stringValue = "今日用量"
+                value.stringValue = "—"
+                period.stringValue = "近 30 天"
+                let empty = NSView()
+                empty.identifier = .init("GLMRole.daily.empty")
+                let note = panelLabel(daily.pendingNote ? "每日用量待更新" : "每日用量暂不可用", color: .secondaryLabelColor)
+                note.translatesAutoresizingMaskIntoConstraints = false
+                empty.addSubview(note)
+                NSLayoutConstraint.activate([
+                    empty.heightAnchor.constraint(equalToConstant: chartHeight + card.content.spacing + ticksHeight),
+                    note.centerXAnchor.constraint(equalTo: empty.centerXAnchor),
+                    note.centerYAnchor.constraint(equalTo: empty.centerYAnchor)
+                ])
+                addCardContent(empty, to: card)
+                return card
+            }
             period.stringValue = daily.pendingNote ? "待更新" : "暂不可用"
             toggle.setAccessibilityValue(period.stringValue)
             return card
@@ -106,7 +126,7 @@ extension AppDelegate {
         }
         canvas.configure(buckets: buckets, initialIndex: daily.selectedIndex ?? buckets.count - 1,
                          baselineDay: daily.baselineDay)
-        canvas.heightAnchor.constraint(equalToConstant: narrow ? 39 : 46).isActive = true
+        canvas.heightAnchor.constraint(equalToConstant: chartHeight).isActive = true
         addCardContent(canvas, to: card)
         show(canvas.selectedIndex)
 
@@ -135,12 +155,12 @@ extension AppDelegate {
                 strip.leadingAnchor.constraint(equalTo: band.leadingAnchor),
                 strip.trailingAnchor.constraint(equalTo: band.trailingAnchor),
                 strip.centerYAnchor.constraint(equalTo: band.centerYAnchor),
-                band.heightAnchor.constraint(equalToConstant: 22)
+                band.heightAnchor.constraint(equalToConstant: ticksHeight)
             ])
             strip.bindComparison(to: canvas, replacing: ticks)
             addCardContent(band, to: card)
         } else {
-            ticks.heightAnchor.constraint(equalToConstant: 22).isActive = true
+            ticks.heightAnchor.constraint(equalToConstant: ticksHeight).isActive = true
             addCardContent(ticks, to: card)
             strip.bindComparison(to: canvas)
             addCardContent(strip, to: card)

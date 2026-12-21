@@ -43,18 +43,20 @@ extension GLMPanelSnapshot {
 
     var isFlow: Bool { design == .flow }
 
-    /// 概览只是视图过滤。隐藏额度时直接进入可排序的完整列表，防止出现无法退出或空白的概览。
-    private var hasFlowOverview: Bool {
-        isFlow && !isSecondaryPage && layout.isVisible(.quota)
-            && layout.visibleOrder.contains { ![.quota, .peak, .resetCards].contains($0) }
+    /// 只改变概览的呈现，保留升级前和明细中保存的显隐、排序与折叠偏好。
+    var flowSummary: Bool { isFlow && !isSecondaryPage && !flowDetails }
+    var showsExpandedDaily: Bool { flowSummary || structure.dailyExpanded }
+
+    var offersFlowDetails: Bool {
+        guard isFlow, !isSecondaryPage, updateConfirmation == nil else { return false }
+        // 在明细里隐藏最后一张卡片后，仍能收起明细回到概览。
+        return flowDetails || layout.visibleOrder.contains { ![.quota, .peak, .resetCards].contains($0) }
     }
 
-    var offersFlowDetails: Bool { hasFlowOverview && updateConfirmation == nil }
-    var flowSummary: Bool { hasFlowOverview && !flowDetails }
     var displayedCards: [GLMPanelCardID] {
         guard flowSummary else { return layout.visibleOrder }
         return [.quota, .peak, .daily, .resetCards].filter {
-            layout.isVisible($0) && ($0 != .daily || structure.dailyExpanded)
+            $0 == .quota || $0 == .daily || layout.isVisible($0)
         }
     }
 

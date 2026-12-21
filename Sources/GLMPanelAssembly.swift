@@ -48,7 +48,7 @@ extension AppDelegate {
         } else if s.showingCardSettings {
             // 设置页原位替换内容区：不新增窗口，header/footer 与凭据恢复入口保持公共路径
             // 修改即时更新内存布局并（非 preview）保存，开关/排序只刷新表格行，不重建整个 editor
-            let editor = GLMCardSettingsView(layout: s.layout, defaultLayout: s.design.defaultLayout,
+            let editor = GLMCardSettingsView(layout: s.layout, design: s.design,
                 onChange: { [weak self] updated in
                     guard let self else { return }
                     self.panelLayout = updated
@@ -78,7 +78,7 @@ extension AppDelegate {
                 repair.identifier = NSUserInterfaceItemIdentifier("GLMRole.repair")
                 addToRoot(repair, in: root)
             }
-            // 九张内容卡按快照布局的 visibleOrder 安装（自定义排序必须生效；全部隐藏时给可恢复空态）
+            // 按当前页面的实际顺序安装卡片，明细和经典版允许全部隐藏。
             if s.continuousBody, !root.arrangedSubviews.isEmpty {
                 root.edgeInsets.top = 10
                 for banner in root.arrangedSubviews { root.setCustomSpacing(9, after: banner) }
@@ -284,7 +284,7 @@ extension AppDelegate {
         panelRoot.arrangedSubviews.first { $0.identifier?.rawValue == "GLMPanelCard.\(id.rawValue)" } as? GLMPanelCard
     }
 
-    /// 动态 key view 链：按 panelLayout.visibleOrder 在当前树中定位「板块标题 → 柱图」
+    /// 动态 key view 链：按当前页面显示顺序在视图树中定位「板块标题 → 柱图」
     /// 并按可见顺序显式连接（逐卡替换后同样调用，链里不留旧视图）。
     private func wirePanelFocusChain(_ s: GLMPanelSnapshot) {
         // 先让 AppKit 把新装入的标题等控件接回 Tab 顺序，再按卡片布局连接自定义控件。
@@ -303,7 +303,7 @@ extension AppDelegate {
                 if let toggle = findPanelView(card, identifier: "GLMRole.usage.section") { chain.append(toggle) }
             case .daily:
                 if let toggle = findPanelView(card, identifier: "GLMRole.daily.toggle") { chain.append(toggle) }
-                if s.structure.dailyExpanded, let canvas = findPanelView(card, identifier: "GLMRole.daily.canvas") {
+                if let canvas = findPanelView(card, identifier: "GLMRole.daily.canvas") {
                     chain.append(canvas)
                     if let exit = findPanelView(card, identifier: "GLMRole.daily.exitComparison") { chain.append(exit) }
                 }
