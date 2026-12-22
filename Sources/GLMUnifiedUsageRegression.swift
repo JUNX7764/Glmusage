@@ -20,6 +20,20 @@ extension GLMOfflineRegression {
         }
         try check(GLMUsageScope.resolve(context: .oauth(userInfoId: "fixture"), owner: nil, confirmation: nil).includesLocal,
                   "automatic OAuth should remain available")
+        // --once 的服务端连接与重置卡登录态独立；合计未启用时也不能放行旧结果。
+        func once(_ key: String?, mode: GLMQuotaHistoryContext.Mode = .apiKey, raw: Bool = false,
+                  scope: GLMUsageScope = .unavailable, cards: String? = nil) -> GLMOnceReadContext {
+            GLMOnceReadContext(.init(key: key, error: "", mode: key == nil ? nil : mode), rawKey: raw,
+                               scope: scope, cards: cards.map { (jwt: $0, maas: "fixture") })
+        }
+        let before = once("a")
+        try check(before == once("a") && before != once("b") && before != once(nil),
+                  "two unpaired plans or logout must not accept an in-flight result")
+        try check(once("a", mode: .oauth) != once("b", mode: .oauth)
+                  && before != once("a", raw: true) && before != once("a", scope: allowed),
+                  "anonymous OAuth, auth mode and usage consent participate in the output guard")
+        try check(once("a", cards: "old") != once("a", cards: "new") && once("a", cards: "old") != before,
+                  "a separate ZCode login change must reject the old card inventory")
         var calendar = Calendar(identifier: .gregorian)
         calendar.timeZone = TimeZone(identifier: "America/Los_Angeles")!
         let now = calendar.date(from: DateComponents(year: 2026, month: 3, day: 11, hour: 19))!

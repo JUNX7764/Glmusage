@@ -2,17 +2,38 @@ import Foundation
 
 // MARK: - 入口（支持 --once 命令行自检）
 
+/// 用量合计范围可能同为 unavailable，不能单独用来判断异步结果是否仍属于当前连接。
+struct GLMOnceReadContext: Equatable {
+    private let key: String?
+    private let plan: GLMQuotaHistoryContext?
+    let rawKey: Bool
+    let scope: GLMUsageScope
+    private let cardSession: String?
+
+    init(_ credential: CredStore.TypedPlanCredential, rawKey: Bool, scope: GLMUsageScope,
+         cards: (jwt: String, maas: String)?) {
+        key = credential.key
+        plan = credential.context
+        self.rawKey = rawKey
+        self.scope = scope
+        cardSession = cards.map { GLMResetIdentity.session(jwt: $0.jwt, maas: $0.maas) }
+    }
+}
+
 func onceMode() {
     let credential = CredStore.loadPlanCredentialTyped()
     guard let key = credential.key else {
         print("\(credential.error)；可在 ZCode 的「使用统计」查看，或通过 GLM_API_KEY 提供 API Key"); exit(1)
     }
+    let resetCredential = CredStore.loadResetCredential()
+    let start = GLMOnceReadContext(credential, rawKey: CredStore.isSavedKeyActive,
+                                   scope: GLMUsageScope.current(credential), cards: resetCredential.tokens)
     let group = DispatchGroup()
     // 与 App 主路径同款：网络回调来自不同线程，全部经加锁 accumulator 合并，
     // 避免 --once 里多线程直接写同一 struct（wait 超时后边写边读的撕裂窗口）
     let acc = RefreshAccumulator()
     group.enter()
-    Fetcher.fetchQuota(apiKey: key, rawKey: CredStore.isSavedKeyActive) { r in
+    Fetcher.fetchQuota(apiKey: key, rawKey: start.rawKey) { r in
         acc.update { current in
             current.fiveHour = r.fiveHour; current.week = r.week
             current.level = r.level; current.quotaError = r.quotaError
@@ -22,33 +43,29 @@ func onceMode() {
         group.leave()
     }
     let now = Date(timeIntervalSince1970: floor(Date().timeIntervalSince1970))
-    let savedConnection = CredStore.isSavedKeyActive
-    let scope = GLMUsageScope.current(credential)
-    let preload = GLMStartPlanPreload.forRefresh(now: now, scope: scope)
+    let preload = GLMStartPlanPreload.forRefresh(now: now, scope: start.scope)
     for period in GLMLocalModelStats.Period.allCases {
         let from = period.windowStart(now: now)
         group.enter()
-        Fetcher.fetchModelUsage(apiKey: key, from: from, to: now, rawKey: savedConnection,
+        Fetcher.fetchModelUsage(apiKey: key, from: from, to: now, rawKey: start.rawKey,
                                 parseDaily: false, preloadedLocal: preload) { r, _, _, err in
-            if let r = r {
-                acc.update { current in
-                    switch period {
-                    case .today: current.tokensToday = r
-                    case .sevenDays: current.tokens7d = r
-                    case .thirtyDays: current.tokens30d = r
-                    }
+            acc.update { current in
+                let failure = r == nil ? (err ?? "?") : nil
+                switch period {
+                case .today: current.tokensToday = r; current.tokensTodayError = failure
+                case .sevenDays: current.tokens7d = r; current.tokens7dError = failure
+                case .thirtyDays: current.tokens30d = r; current.tokens30dError = failure
                 }
-            } else { print("tokens \(period.label) error: \(err ?? "?")") }
+            }
             group.leave()
         }
     }
     group.enter()
-    Fetcher.fetchToolUsage(apiKey: key, from: GLMLocalModelStats.Period.thirtyDays.windowStart(now: now), to: now, rawKey: CredStore.isSavedKeyActive) { r, _ in
+    Fetcher.fetchToolUsage(apiKey: key, from: GLMLocalModelStats.Period.thirtyDays.windowStart(now: now), to: now, rawKey: start.rawKey) { r, _ in
         if let r = r { acc.update { $0.tools30d = r } }
         group.leave()
     }
     // 重置卡（额度重置卡）+ 套餐到期：与 token 统计同批拉取（登录态 token 与连接 key 相互独立）
-    let resetCredential = CredStore.loadResetCredential()
     if let (jwt, maas) = resetCredential.tokens {
         group.enter()
         Fetcher.fetchResetCards(jwt: jwt, maas: maas) { r in
@@ -78,7 +95,9 @@ func onceMode() {
         group.leave()
     }
     _ = group.wait(timeout: .now() + 25)
-    guard GLMUsageScope.current(CredStore.loadPlanCredentialTyped()) == scope else {
+    let live = CredStore.loadPlanCredentialTyped()
+    guard start == GLMOnceReadContext(live, rawKey: CredStore.isSavedKeyActive,
+                                      scope: GLMUsageScope.current(live), cards: CredStore.loadResetCredential().tokens) else {
         fputs("统计连接已切换，已丢弃上次结果。\n", stderr); exit(1)
     }
     let data = acc.snapshot()
@@ -102,6 +121,10 @@ func onceMode() {
             let models = s.byModel.map { "\($0.name)=\(Fmt.tokens($0.tokens))" }.joined(separator: " ")
             print("tokens \(label): total=\(Fmt.tokens(s.totalTokens)) calls=\(Fmt.count(s.totalCalls)) \(models)")
         }
+    }
+    for (period, err) in [(GLMLocalModelStats.Period.today, data.tokensTodayError),
+                          (.sevenDays, data.tokens7dError), (.thirtyDays, data.tokens30dError)] {
+        if let err { print("tokens \(period.label) error: \(err)") }
     }
     if let t = data.tools30d {
         print("tools 30d: search=\(Fmt.count(t.networkSearch)) webRead=\(Fmt.count(t.webRead))")
