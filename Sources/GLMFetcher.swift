@@ -40,19 +40,13 @@ enum Fetcher {
         return authRequest(url, apiKey: apiKey, rawKey: rawKey)
     }
 
-    private static func winParams(from: Date, to: Date) -> [URLQueryItem] {
-        let f = Fmt.queryTime
-        return [URLQueryItem(name: "startTime", value: f.string(from: from)),
-                URLQueryItem(name: "endTime", value: f.string(from: to))]
-    }
-
     /// 通用 GET（code==200 判成功），回调 data 字段原始 JSON（dict / array 均可）
     private static func fetchRaw(apiKey: String, path: String, from: Date? = nil, to: Date? = nil, rawKey: Bool = false,
                                  completion: @escaping (Any?, String?) -> Void) {
         let req: URLRequest?
         if let from = from, let to = to {
             var comp = URLComponents(string: base + path)
-            comp?.queryItems = winParams(from: from, to: to)
+            comp?.queryItems = GLMServiceTimestamp.window(from: from, to: to)
             req = comp?.url.map { authRequest($0, apiKey: apiKey, rawKey: rawKey) }
         } else {
             req = authRequest(base + path, apiKey: apiKey, rawKey: rawKey)
@@ -463,10 +457,7 @@ enum Fetcher {
         }
         let ns = valid as NSString
         return re.matches(in: valid, range: NSRange(location: 0, length: ns.length)).compactMap { m in
-            let s = ns.substring(with: m.range).replacingOccurrences(of: " ", with: "T")
-            let f = DateFormatter()
-            f.dateFormat = "yyyy-MM-dd'T'HH:mm:ss"   // 无时区字段，按本地时区解释
-            return f.date(from: s)
+            GLMServiceTimestamp.parse(ns.substring(with: m.range))
         }
     }
 }

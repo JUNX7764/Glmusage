@@ -187,9 +187,4 @@ enum Fmt {
         guard let n = GLMNumber.integer(v), n >= 0 else { return "超出范围" }
         return String(n)
     }
-    static let queryTime: DateFormatter = {
-        let f = DateFormatter()
-        f.dateFormat = "yyyy-MM-dd HH:mm:ss"   // 本地时区，服务端按本地时间解释
-        return f
-    }()
 }
