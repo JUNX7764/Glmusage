@@ -18,6 +18,7 @@ INSTALLED=""
 AGENT=0
 JOB_LOADED=0
 PREF_PLIST=0
+BOOTSTRAPPED=0
 STOPPED=0
 SUCCESS=0
 NEW_VERSION=""
@@ -81,11 +82,16 @@ function run(a) {
 JXA
 }
 
+job_program() {
+    awk '/^[[:space:]]*program = / { sub(/^[[:space:]]*program = /, ""); print; exit }' <<< "$1"
+}
+
 start_and_wait() {
     # 启动判定按用户意图：plist 偏好存在或原 job 已加载 → bootstrap 接管拉起
     # （回滚路径同规则）；两者皆无（用户意图无记录）→ open -n 普通启动，不猜测
     if [ "$AGENT" = 1 ] || [ "$PREF_PLIST" = 1 ]; then
         launchctl bootstrap "gui/${MYUID}" "$AGENT_PLIST" || { echo "!! LaunchAgent 加载失败，无法启动应用"; return 1; }
+        BOOTSTRAPPED=1
     else
         open -n "$INSTALLED" || { echo "!! 应用启动命令失败"; return 1; }
     fi
@@ -105,7 +111,10 @@ start_and_wait() {
 rollback() {
     echo "==> 更新失败，恢复旧版本"
     set +e
-    if [ "$AGENT" = 1 ]; then
+    # 首次更新可能只有 plist、没有旧任务。新版未驻留不代表任务未注册；
+    # 回滚时只卸载本次成功注册、且此刻仍指向目标副本的任务，避免重复 bootstrap。
+    if [ "$BOOTSTRAPPED" = 1 ] && JOB_INFO="$(launchctl print "gui/${MYUID}/${LABEL}" 2>/dev/null)" \
+        && [ "$(job_program "$JOB_INFO")" = "$BINARY" ]; then
         launchctl bootout "gui/${MYUID}/${LABEL}" >/dev/null 2>&1
     fi
     stop_target
@@ -260,7 +269,7 @@ fi
 JOB_LOADED=0
 PREF_PLIST=0
 if JOB_INFO="$(launchctl print "gui/${MYUID}/${LABEL}" 2>/dev/null)"; then
-    LOADED_BINARY="$(printf '%s\n' "$JOB_INFO" | awk '/^[[:space:]]*program = / { sub(/^[[:space:]]*program = /, ""); print; exit }')"
+    LOADED_BINARY="$(job_program "$JOB_INFO")"
     [ "$LOADED_BINARY" = "$BINARY" ] || { echo "!! 已加载的 LaunchAgent 指向另一副本或无法确认，已中止"; exit 1; }
     JOB_LOADED=1
 fi

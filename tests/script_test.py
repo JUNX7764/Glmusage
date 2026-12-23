@@ -153,13 +153,18 @@ exit 0
         self._mock("launchctl", r'''
 echo "launchctl $*" >> "$MOCK_LOG"
 case "$1" in
-    print) [ "${MOCK_AGENT_ACTIVE:-0}" = 1 ] || exit 1; printf "\tprogram = %s\n" "${MOCK_LOADED_BINARY:-$MOCK_TARGET/Contents/MacOS/$MOCK_EXECUTABLE}" ;;
+    print)
+        [ "${MOCK_AGENT_ACTIVE:-0}" = 1 ] || [ -e "$MOCK_STATE.job" ] || exit 1
+        printf "\tprogram = %s\n" "${MOCK_LOADED_BINARY:-$MOCK_TARGET/Contents/MacOS/$MOCK_EXECUTABLE}"
+        ;;
     bootout)
         if [ "${MOCK_BOOTOUT_FAIL:-0}" = 1 ]; then exit 42; fi
-        rm -f "$MOCK_STATE"
+        rm -f "$MOCK_STATE" "$MOCK_STATE.job"
         ;;
     bootstrap)
-        if [ "${MOCK_BOOTSTRAP_FAIL:-0}" = 1 ]; then exit 49; fi
+        # 注册成功与进程稳定驻留是两件事；已注册的同名任务不能再次 bootstrap。
+        if [ "${MOCK_BOOTSTRAP_FAIL:-0}" = 1 ] || [ -e "$MOCK_STATE.job" ]; then exit 49; fi
+        : > "$MOCK_STATE.job"
         if [ "${MOCK_UNHEALTHY_ONCE:-0}" = 1 ] && [ ! -e "$MOCK_UNHEALTHY_MARKER" ]; then
             : > "$MOCK_UNHEALTHY_MARKER"
             exit 0
@@ -599,6 +604,36 @@ if [ "${{MOCK_OTHER_COPY:-0}}" = 1 ]; then echo "99998 /other/${{MOCK_APP_NAME}}
         self.assertTrue(self.state.exists())
         bootstraps = [line for line in self.log_lines() if "bootstrap" in line]
         self.assertEqual(len(bootstraps), 2)
+
+    def test_unhealthy_first_bootstrap_unloads_job_before_rollback_restart(self):
+        # 首次启动只写 plist；尚未重新登录时的更新会首次注册这个任务。
+        installed = self.prepare_update()
+        result = self.run_update(MOCK_AGENT_ACTIVE="0", MOCK_UNHEALTHY_ONCE="1",
+                                 **self._kill_shim_env())
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertIn("启动后未稳定驻留", result.stdout)
+        self.assertEqual(self.marker(installed), "old")
+        self.assertTrue(self.state.exists(), result.stdout)
+        actions = [line.split()[1] for line in self.log_lines()
+                   if line.startswith(("launchctl bootstrap ", "launchctl bootout "))]
+        self.assertEqual(actions, ["bootstrap", "bootout", "bootstrap"])
+
+    def test_rollback_does_not_unload_a_job_pointing_to_another_copy(self):
+        installed = self.prepare_update()
+        result = self.run_update(MOCK_AGENT_ACTIVE="0", MOCK_UNHEALTHY_ONCE="1",
+                                 MOCK_LOADED_BINARY="/other/GlmUsage", **self._kill_shim_env())
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertIn("启动后未稳定驻留", result.stdout)
+        self.assertEqual(self.marker(installed), "old")
+        self.assertFalse(any("bootout" in line for line in self.log_lines()))
+
+    def test_rollback_after_bootstrap_failure_does_not_bootout_again(self):
+        installed = self.prepare_update()
+        result = self.run_update(MOCK_BOOTSTRAP_FAIL="1")
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertEqual(self.marker(installed), "old")
+        bootouts = [line for line in self.log_lines() if "bootout" in line]
+        self.assertEqual(len(bootouts), 1)  # 只卸载原来已加载的旧任务
 
     def test_bootout_failure_does_not_replace_old_app(self):
         installed = self.prepare_update()
