@@ -35,6 +35,73 @@ enum GLMKeychainOfflineTests {
             failures.append("empty keychain data must be unavailable")
         }
 
+        func cacheChecks() {
+            let cache = GLMSavedPlanCache()
+            let denied: GLMKeychainReadResult = .unavailable(errSecInteractionNotAllowed)
+            func unexpected() -> GLMKeychainReadResult {
+                failures.append("unexpected keychain lookup")
+                return denied
+            }
+            check(!cache.retryIfDue(manual: true, now: 0, lookup: unexpected), "initial refresh must not double-read")
+            _ = cache.read(now: 0) { denied }
+            check(cache.readIssue == "OSStatus \(errSecInteractionNotAllowed)", "diagnostics must report only the code")
+            for (start, deadline) in [(0, 10), (10, 40), (40, 100), (100, 400), (400, 700)] {
+                _ = cache.read(now: Double(deadline), lookup: unexpected)
+                check(!cache.retryIfDue(manual: false, now: Double(deadline - 1), lookup: unexpected), "early retry")
+                var calls = 0
+                let recovered = cache.retryIfDue(manual: false, now: Double(deadline)) {
+                    calls += 1
+                    check(!cache.retryIfDue(manual: true, now: Double(deadline), lookup: unexpected), "duplicate in-flight retry")
+                    return denied
+                }
+                check(!recovered && calls == 1, "backoff or denial at \(start)")
+            }
+            check(cache.retryIfDue(manual: true, now: 701) { .key("fixture-manual") }, "manual retry must run immediately")
+            check(cache.readIssue == nil && !cache.retryIfDue(manual: true, now: 702, lookup: unexpected), "retry after recovery")
+            if case .key("fixture-manual") = cache.read(lookup: unexpected) {} else { failures.append("manual key lost") }
+
+            let auto = GLMSavedPlanCache()
+            _ = auto.read(now: 0) { .unavailable(nil) }
+            check(auto.readIssue == "interactionGuardFailed", "non-interactive guard issue missing")
+            check(auto.retryIfDue(manual: false, now: 10) { .key("fixture-restored") }, "silent recovery")
+            check(auto.readIssue == nil, "stale keychain failure after recovery")
+            auto.replace(with: .missing)
+            check(!auto.retryIfDue(manual: true, lookup: unexpected), "disconnected key re-read")
+
+            for replacement in [GLMKeychainReadResult.missing, .key("fixture-replaced")] {
+                let changing = GLMSavedPlanCache()
+                _ = changing.read(now: 0) { denied }
+                let applied = changing.retryIfDue(manual: false, now: 10) {
+                    changing.replace(with: replacement)
+                    return .key("fixture-stale")
+                }
+                check(!applied, "stale response applied to a new connection")
+                switch (replacement, changing.read(lookup: unexpected)) {
+                case (.missing, .missing), (.key("fixture-replaced"), .key("fixture-replaced")): break
+                default: failures.append("stale retry replaced a more recent user action")
+                }
+            }
+            let absent = GLMSavedPlanCache()
+            _ = absent.read(now: 0) { denied }
+            check(absent.retryIfDue(manual: false, now: 10) { .missing }, "confirmed missing did not restore normal resolution")
+            if case .missing = absent.read(lookup: unexpected) {} else { failures.append("missing state was not retained") }
+        }
+        cacheChecks()
+
+        for operation in [GLMKeychainAction.savePlan, .deletePlan, .readPlan, .readZCode] {
+            let reply = GLMKeychainClient.validatedReply(.unavailable, after: operation)
+            let mutation = operation == .savePlan || operation == .deletePlan
+            check((reply.status == GLMKeychainClient.unconfirmedWrite) == mutation, "lost write must be distinguished from a read failure")
+        }
+        #if GLM_KEYCHAIN_XPC
+        let signer = String(repeating: "a", count: 40)
+        check(GLMKeychainPeer.requirement(for: GLMKeychainPeer.host, signer: signer) != nil,
+              "host signing requirement did not compile")
+        check(GLMKeychainPeer.requirement(for: GLMKeychainPeer.service, signer: nil) == nil &&
+              GLMKeychainPeer.requirement(for: GLMKeychainPeer.service, signer: String(repeating: "x", count: 40)) == nil &&
+              GLMKeychainPeer.requirement(for: "other", signer: signer) == nil, "invalid peer identity accepted")
+        #endif
+
         var allowed = true
         var bodyRuns = 0
         var calls: [Bool] = []

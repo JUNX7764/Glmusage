@@ -12,6 +12,9 @@ ROOT = Path(__file__).resolve().parents[1]
 UPDATE = ROOT / "scripts" / "update.sh"
 RELEASE = ROOT / "scripts" / "release.sh"
 BUILD = ROOT / "build.sh"
+CHECK_KEYCHAIN = ROOT / "scripts" / "check-keychain-release.sh"
+TEST_SIGNER = "ab" * 20
+TEST_CDHASH = "cd" * 20
 
 
 def setting(name, source=UPDATE):
@@ -62,6 +65,9 @@ class ScriptTest(unittest.TestCase):
             "MOCK_UNHEALTHY_MARKER": str(self.unhealthy_marker),
             "MOCK_ORIGIN_REPO": REPO,
             "MOCK_APP_NAME": APP_NAME,
+            "MOCK_APP_LEAF": TEST_SIGNER,
+            "MOCK_XPC_LEAF": TEST_SIGNER,
+            "MOCK_XPC_HASH": TEST_CDHASH,
             "MOCK_RELEASES_JSON": json.dumps(releases),
             "REAL_CP": self.real_cp,
             "REAL_MV": self.real_mv,
@@ -81,6 +87,8 @@ echo "mktemp $*" >> "$MOCK_LOG"
 if [ "${MOCK_MKTEMP_STAGE_FAIL:-0}" = 1 ]; then
     case "$*" in *".${MOCK_APP_NAME}.update."*) exit 46 ;; esac
 fi
+# macOS 上无模板的 mktemp -d 可忽略 TMPDIR，强制留在隔离的测试根目录中。
+if [ "$#" = 1 ] && [ "$1" = "-d" ]; then exec /usr/bin/mktemp -d "$HOME/tmp.XXXXXXXX"; fi
 exec /usr/bin/mktemp "$@"
 ''')
         self._mock("curl", r'''
@@ -119,6 +127,8 @@ while [ "$#" -gt 0 ]; do
 done
 "$REAL_CP" -R "$MOCK_PAYLOAD" "$dest/"
 ''')
+        # 本地构建失败场景只走 ad-hoc，不能查询测试机真实签名身份。
+        self._mock("security", "exit 0\n")
         self._mock("codesign", r'''
 echo "codesign $*" >> "$MOCK_LOG"
 if [ "${MOCK_CODESIGN_FAIL:-0}" = 1 ]; then
@@ -126,6 +136,16 @@ if [ "${MOCK_CODESIGN_FAIL:-0}" = 1 ]; then
 fi
 if [ "${MOCK_CODESIGN_VERIFY_FAIL:-0}" = 1 ]; then
     case " $* " in *" --verify "*) exit 47 ;; esac
+fi
+if [ "$3" = "-R" ]; then
+    case "${!#}" in
+        *.xpc) id=com.local.glm-usage.keychain; leaf="$MOCK_XPC_LEAF" ;;
+        *.app) id=com.local.glm-usage; leaf="$MOCK_APP_LEAF" ;;
+        *) exit 45 ;;
+    esac
+    [ "$4" = "=identifier \"$id\" and certificate leaf = H\"$leaf\"" ] || exit 45
+elif [ "$1" = "--display" ]; then
+    case "${!#}" in *.xpc) echo "CDHash=$MOCK_XPC_HASH" >&2 ;; *) exit 46 ;; esac
 fi
 exit 0
 ''')
@@ -231,6 +251,10 @@ chmod +x "$out"
             plistlib.dump(info, handle)
         binary.write_text(r'''#!/bin/bash
 case "${1:-}" in
+    --keychain-service-test)
+        echo "service-handshake" >> "$MOCK_LOG"
+        [ "${MOCK_HANDSHAKE_FAIL:-0}" = 1 ] && exit 53
+        ;;
     --self-test)
         echo "self-test" >> "$MOCK_LOG"
         [ "${MOCK_SELF_TEST_FAIL:-0}" = 1 ] && exit 51
@@ -643,8 +667,20 @@ if [ "${{MOCK_OTHER_COPY:-0}}" = 1 ]; then echo "99998 /other/${{MOCK_APP_NAME}}
         (project / "release-notes").mkdir()
         (project / "release-notes" / "v9.9.9.md").write_text("版本说明\n")
         shutil.copy2(RELEASE, project / "scripts" / "release.sh")
+        shutil.copy2(CHECK_KEYCHAIN, project / "scripts" / CHECK_KEYCHAIN.name)
         shutil.copy2(UPDATE, project / "scripts" / "update.sh")
+        (project / "KeychainService").mkdir()
+        (project / "KeychainService" / "Release.cdhash").write_text(TEST_CDHASH + "\n")
         template = self.make_app(self.base / "release-template", "v9.9.9", "release")
+        self.release_info = template / "Contents" / "Info.plist"
+        info = plistlib.loads(self.release_info.read_bytes())
+        info["GLMKeychainSigner"] = TEST_SIGNER.upper()
+        self.release_info.write_bytes(plistlib.dumps(info))
+        self.xpc = template / "Contents" / "XPCServices" / "GlmUsageKeychain.xpc"
+        (self.xpc / "Contents").mkdir(parents=True)
+        (self.xpc / "Contents" / "Info.plist").write_bytes(plistlib.dumps({
+            "CFBundleIdentifier": LABEL + ".keychain", "GLMKeychainSigner": TEST_SIGNER,
+        }))
         build = project / "build.sh"
         build.write_text(f'''#!/bin/bash
 echo "build" >> "$MOCK_LOG"
@@ -669,14 +705,82 @@ echo "build" >> "$MOCK_LOG"
         lines = self.log_lines()
         push = next(i for i, line in enumerate(lines) if line.startswith("git push"))
         self.assertLess(lines.index("build"), push)
+        self.assertLess(lines.index("service-handshake"), push)
         self.assertLess(lines.index("self-test"), push)
         self.assertLess(next(i for i, line in enumerate(lines) if line.startswith("codesign --verify")), push)
+        for identifier in (LABEL, LABEL + ".keychain"):
+            check = next(i for i, line in enumerate(lines) if f'-R =identifier "{identifier}"' in line)
+            self.assertLess(check, lines.index("self-test"))
+        self.assertLess(next(i for i, line in enumerate(lines) if line.startswith("codesign --display")), push)
         self.assertLess(next(i for i, line in enumerate(lines) if line.startswith("unzip -t")), push)
         if NEEDS_PEAK_TEST:
             self.assertLess(lines.index("peak-test"), push)
         gh_line = next(line for line in lines if line.startswith("gh release create"))
         self.assertIn(f"{EXECUTABLE}.zip.sha256", gh_line)
         self.assertIn("--notes-file", gh_line)
+
+    def assert_keychain_blocks_release(self, project, **env):
+        result = self.run_release(project, **env)
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        lines = self.log_lines()
+        self.assertIn("build", lines)
+        self.assertFalse(any(line.startswith(("self-test", "hdiutil create", "git push", "gh release create",
+                                             "gh release upload")) for line in lines), lines)
+        return result.stdout
+
+    def test_changed_keychain_component_blocks_release(self):
+        output = self.assert_keychain_blocks_release(self.prepare_release(), MOCK_XPC_HASH="01" * 20)
+        self.assertIn("指纹已改变", output)
+
+    def test_keychain_signer_mismatch_or_adhoc_blocks_release(self):
+        project = self.prepare_release()
+        for target in ("MOCK_XPC_LEAF", "MOCK_APP_LEAF"):
+            for leaf in ("23" * 20, ""):
+                with self.subTest(target=target, leaf=leaf):
+                    self.assertIn("签名身份", self.assert_keychain_blocks_release(project, **{target: leaf}))
+
+    def test_pin_must_be_exactly_one_lowercase_hash(self):
+        project = self.prepare_release()
+        pin = project / "KeychainService" / "Release.cdhash"
+        for value in ("", TEST_CDHASH.upper(), TEST_CDHASH[:-1], TEST_CDHASH + "\n\n", TEST_CDHASH + "\n" + TEST_CDHASH):
+            with self.subTest(value=value):
+                pin.write_text(value)
+                self.assertIn("基准指纹", self.assert_keychain_blocks_release(project))
+
+    def test_wrong_xpc_identifier_blocks_release(self):
+        project = self.prepare_release()
+        info = self.xpc / "Contents" / "Info.plist"
+        data = plistlib.loads(info.read_bytes())
+        data["CFBundleIdentifier"] = "com.local.other"
+        info.write_bytes(plistlib.dumps(data))
+        self.assertIn("Bundle ID", self.assert_keychain_blocks_release(project))
+
+    def test_inconsistent_declared_keychain_signer_blocks_release(self):
+        project = self.prepare_release()
+        data = plistlib.loads(self.release_info.read_bytes())
+        data["GLMKeychainSigner"] = "67" * 20
+        self.release_info.write_bytes(plistlib.dumps(data))
+        self.assertIn("声明的签名身份不一致", self.assert_keychain_blocks_release(project))
+
+    def test_malformed_keychain_signer_blocks_release(self):
+        project = self.prepare_release()
+        info = self.xpc / "Contents" / "Info.plist"
+        data = plistlib.loads(info.read_bytes())
+        data["GLMKeychainSigner"] = TEST_SIGNER + '" or always'
+        info.write_bytes(plistlib.dumps(data))
+        self.assertIn("签名标识格式", self.assert_keychain_blocks_release(project))
+
+    def test_missing_xpc_blocks_release(self):
+        project = self.prepare_release()
+        self.xpc.rename(self.base / "outside.xpc")
+        self.assertIn("缺少内置钥匙串组件", self.assert_keychain_blocks_release(project))
+
+    def test_failed_service_handshake_blocks_release(self):
+        project = self.prepare_release()
+        result = self.run_release(project, MOCK_HANDSHAKE_FAIL="1")
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertIn("service-handshake", self.log_lines())
+        self.assertFalse(any(line.startswith(("git push", "gh release create", "gh release upload")) for line in self.log_lines()))
 
     def test_missing_or_empty_notes_block_release(self):
         # prepare_release 的 mkdir 不幂等，项目只建一次，两种说明内容在同一项目上轮换

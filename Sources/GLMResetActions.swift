@@ -34,10 +34,10 @@ extension AppDelegate {
             beginUseReset(.week)
         case (false, false):
             let picker = NSMenu()
-            let five = NSMenuItem(title: "使用 5 小时重置卡（剩 \(f5.count) 张）",
+            let five = NSMenuItem(title: "使用 5 小时重置卡（\(resetCountText(f5.count, for: .fiveHour))）",
                                   action: #selector(onUseReset(_:)), keyEquivalent: "")
             five.target = self; five.representedObject = ResetCardType.fiveHour.rawValue
-            let week = NSMenuItem(title: "使用周重置卡（剩 \(wk.count) 张）",
+            let week = NSMenuItem(title: "使用周重置卡（\(resetCountText(wk.count, for: .week))）",
                                   action: #selector(onUseReset(_:)), keyEquivalent: "")
             week.target = self; week.representedObject = ResetCardType.week.rawValue
             picker.addItem(five); picker.addItem(week)
@@ -80,7 +80,7 @@ extension AppDelegate {
         NSApp.activate(ignoringOtherApps: true)
         let alert = NSAlert()
         alert.messageText = "使用一张\(type.displayName)？"
-        alert.informativeText = "\(confirmation.accountDescription)\n该账号可能与面板套餐账号不同。\n剩余 \(available.count) 张，最近一张 \(Fmt.expires(nearest)) 到期。\n使用后立即重置对应额度窗口，操作不可撤销。"
+        alert.informativeText = "\(confirmation.accountDescription)\n该账号可能与面板套餐账号不同。\n\(resetCountText(available.count, for: type))，最近一张 \(Fmt.expires(nearest)) 到期。\n使用后立即重置对应额度窗口，操作不可撤销。"
         alert.alertStyle = .warning
         alert.addButton(withTitle: "使用")
         alert.addButton(withTitle: "取消")
@@ -200,6 +200,11 @@ extension AppDelegate {
                     }
                 }
                 if outcome.used {
+                    if self.resetCardSession == session {
+                        self.inventory.used(type)
+                        // 已有手动刷新时，下面的重复请求会被合并，仍须立即收回旧的菜单栏提醒。
+                        if self.manualRefreshInFlight { self.renderBar() }
+                    }
                     self.setUpdateMessage(cleanupFailed
                         ? "已使用\(type.displayName)，但防重记录清理失败；请检查记录文件。"
                         : "已使用\(type.displayName) ✓", dismissAfter: cleanupFailed ? 8 : 3)

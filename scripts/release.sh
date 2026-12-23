@@ -98,6 +98,8 @@ if [ "$(/usr/libexec/PlistBuddy -c 'Print :CUBuildVersion' "$APP/Contents/Info.p
 fi
 
 echo "==> 离线回归与签名校验"
+"$DIR/scripts/check-keychain-release.sh" "$APP" "$DIR/KeychainService/Release.cdhash"
+"$BINARY" --keychain-service-test
 "$BINARY" --self-test
 if [ "$NEEDS_PEAK_TEST" = 1 ]; then
     "$BINARY" --peak-test

@@ -20,13 +20,21 @@ struct ModelUsage {
     var totalTokens: Double
     var totalCalls: Double
     var byModel: [(name: String, tokens: Double)]
+    var startTokens: Double = 0
+    var startCalls: Int = 0
 }
 
 /// Token 板块按模型明细：按用量降序、过滤 0，平局按名称排序保证稳定
 enum TokenModelList {
     static func visible(_ models: [(name: String, tokens: Double)]) -> [(name: String, tokens: Double)] {
-        models.filter { $0.tokens > 0 }
-            .sorted { $0.tokens != $1.tokens ? $0.tokens > $1.tokens : $0.name < $1.name }
+        var totals: [String: (name: String, tokens: Double)] = [:]
+        for model in models where model.tokens > 0 {
+            let name = model.name.trimmingCharacters(in: .whitespacesAndNewlines)
+            let key = name.lowercased()
+            let old = totals[key]
+            totals[key] = (old?.name ?? name, (old?.tokens ?? 0) + model.tokens)
+        }
+        return totals.values.sorted { $0.tokens != $1.tokens ? $0.tokens > $1.tokens : $0.name < $1.name }
     }
 }
 
@@ -50,23 +58,16 @@ enum GLMStartPlanUsage {
 
     struct Snapshot {
         let records: [Record]
+        // 同一 SQLite 读事务内取得性能样本。字段不可用时不影响用量本身。
+        var performance: [GLMLocalModelStats.Period: GLMLocalModelStats.Snapshot]? = [:]
 
         func merging(_ usage: ModelUsage, from: Date, to: Date) -> ModelUsage {
             let included = records.filter { $0.startedAt >= from && $0.startedAt <= to }
-            var models: [String: (name: String, tokens: Double)] = [:]
-            for model in usage.byModel {
-                let key = model.name.lowercased()
-                let old = models[key]
-                models[key] = (old?.name ?? model.name, (old?.tokens ?? 0) + model.tokens)
-            }
-            for record in included {
-                let key = record.model.lowercased()
-                let old = models[key]
-                models[key] = (old?.name ?? record.model, (old?.tokens ?? 0) + record.tokens)
-            }
-            return ModelUsage(totalTokens: usage.totalTokens + included.reduce(0) { $0 + $1.tokens },
+            let models = TokenModelList.visible(usage.byModel + included.map { (name: $0.model, tokens: $0.tokens) })
+            let extra = included.reduce(0) { $0 + $1.tokens }
+            return ModelUsage(totalTokens: usage.totalTokens + extra,
                               totalCalls: usage.totalCalls + Double(included.count),
-                              byModel: models.keys.sorted().compactMap { models[$0] })
+                              byModel: models, startTokens: extra, startCalls: included.count)
         }
 
         func merging(_ buckets: [GLMDayBucket], calendar: Calendar = .current) -> [GLMDayBucket] {
@@ -95,6 +96,9 @@ enum GLMStartPlanUsage {
         guard opened == SQLITE_OK else { throw ReadFailure() }
         sqlite3_busy_timeout(database, 1_000)
 
+        // 在 WAL 持续写入期间，赠送用量和性能卡也必须看到同一个数据库版本。
+        guard sqlite3_exec(database, "BEGIN", nil, nil, nil) == SQLITE_OK else { throw ReadFailure() }
+        defer { sqlite3_exec(database, "ROLLBACK", nil, nil, nil) }
         // 每个主键对应一次实际请求尝试。重试产生的额外消耗保留，付费订阅不重复计入。
         // provider_total_tokens 已包含缓存输入，不能再累加 cache_read_input_tokens。
         let query = """
@@ -130,7 +134,8 @@ enum GLMStartPlanUsage {
             step = sqlite3_step(statement)
         }
         guard step == SQLITE_DONE else { throw ReadFailure() }
-        return Snapshot(records: records)
+        let samples = try? GLMLocalModelStats.planWindows(now: to, calendar: calendar, database: database)
+        return Snapshot(records: records, performance: samples)
     }
 }
 
@@ -174,13 +179,11 @@ enum GLMLocalModelStats {
             }
         }
 
-        /// 窗口起点：今天 = 本地自然日 0 点；滚动窗 = now−7/30 天（load 内再做 startOfDay 对齐）
+        /// 含今天的 1 / 7 / 30 个本地自然日。跨夏令时按日历移动，不按秒数倒推。
         func windowStart(now: Date, calendar: Calendar = .current) -> Date {
-            switch self {
-            case .today: return calendar.startOfDay(for: now)
-            case .sevenDays: return now.addingTimeInterval(-7 * 86_400)
-            case .thirtyDays: return now.addingTimeInterval(-30 * 86_400)
-            }
+            let today = calendar.startOfDay(for: now)
+            let offset = self == .today ? 0 : (self == .sevenDays ? -6 : -29)
+            return calendar.startOfDay(for: calendar.date(byAdding: .day, value: offset, to: today) ?? today)
         }
 
         /// 空窗口文案（计划 UI 规格）：今天周期显示「今日样本不足」/「今日暂无数据」，均不算异常；
@@ -191,7 +194,7 @@ enum GLMLocalModelStats {
 
     /// 单个模型（或缓存卡「整体」行）在一个窗口内的统计
     struct ModelRow: Equatable {
-        let name: String              // 首次出现的显示名（大小写保留）
+        var name: String              // 首次出现的显示名（大小写保留）
         let requests: Int             // 通用剔除后的请求总数（有效样本占比的排障参考）
         let decodeSamples: Int        // 有效速度样本数
         let decodeTps: Double?        // 1000×Σ输出/Σ毫秒；无有效样本 → nil
@@ -202,26 +205,30 @@ enum GLMLocalModelStats {
         let cacheHitRate: Double?     // Σcache_read/Σinput；无缓存活动 → nil（显示 —）
     }
 
-    /// 一次窗口查询的产出。rows 保持时序首现顺序；两卡各自取所需过滤与排序，
-    /// 共用同一份结果（一次 SQL 同时喂两张卡）。
     struct Snapshot: Equatable {
         let rows: [ModelRow]
-        let overall: ModelRow?        // 缓存卡置顶「整体」行；窗口无行 → nil
+        let overall: ModelRow?
 
-        /// 速度卡行：窗口内有输出 Token 的模型，按 output_tokens 降序（平局按名称稳定展示）
-        func speedRows() -> [ModelRow] {
-            rows.filter { $0.outputTokens > 0 }
-                .sorted { $0.outputTokens != $1.outputTokens
-                    ? $0.outputTokens > $1.outputTokens
-                    : $0.name.lowercased() < $1.name.lowercased() }
-        }
-
-        /// 缓存卡行：窗口内有输入量的模型，按 input_tokens 降序（缓存与输入量直接相关）
-        func cacheRows() -> [ModelRow] {
-            rows.filter { $0.inputTokens > 0 }
-                .sorted { $0.inputTokens != $1.inputTokens
-                    ? $0.inputTokens > $1.inputTokens
-                    : $0.name.lowercased() < $1.name.lowercased() }
+        /// 用量卡已完成去重、过滤和排序。无本机样本仍保留该行，不造 0% 或 0 tok/s。
+        static func aligned(names: [String], samples: Snapshot?) -> Snapshot {
+            var byName: [String: ModelRow] = [:]
+            for row in samples?.rows ?? [] { byName[row.name.lowercased()] = row }
+            let rows = names.map { name -> ModelRow in
+                if var row = byName[name.lowercased()] {
+                    row.name = name
+                    return row
+                }
+                return ModelRow(name: name, requests: 0, decodeSamples: 0, decodeTps: nil,
+                                avgTtftMs: nil, outputTokens: 0, inputTokens: 0, cacheReadTokens: 0, cacheHitRate: nil)
+            }
+            // 只用当前清单中有缓存计量的输入，按 Token 加权；没有缓存字段的模型不稀释命中率。
+            let measured = rows.filter { $0.inputTokens > 0 && $0.cacheHitRate != nil }
+            let input = measured.reduce(0.0) { $0 + $1.inputTokens }
+            let cached = measured.reduce(0.0) { $0 + $1.cacheReadTokens }
+            let overall = input > 0 ? ModelRow(name: "本机样本", requests: measured.reduce(0) { $0 + $1.requests },
+                decodeSamples: 0, decodeTps: nil, avgTtftMs: nil, outputTokens: 0,
+                inputTokens: input, cacheReadTokens: cached, cacheHitRate: cached / input) : nil
+            return Snapshot(rows: rows, overall: overall)
         }
     }
 
@@ -237,6 +244,7 @@ enum GLMLocalModelStats {
     /// 缓存卡行统计文案，拆两列：列A = "96% 命中"（无缓存活动模型 → "— 命中"，与 0% 区分）；
     /// 列B = "输入328M"
     static func cacheStat(_ row: ModelRow) -> (hit: String, input: String) {
+        guard row.inputTokens > 0 else { return ("—", "—") }
         let hit = row.cacheHitRate.map { Fmt.pct($0) + " 命中" } ?? "— 命中"
         return (hit, "输入\(Fmt.compactTokens(row.inputTokens))")
     }
@@ -272,9 +280,12 @@ enum GLMLocalModelStats {
         defer { sqlite3_close(database) }
         guard opened == SQLITE_OK else { throw ReadFailure() }
         sqlite3_busy_timeout(database, 1_000)
-        let windows = Period.allCases.map { period -> (Period, Double) in
-            let from = period.windowStart(now: now, calendar: calendar)
-            return (period, calendar.startOfDay(for: from).timeIntervalSince1970 * 1_000)
+        return try planWindows(now: now, calendar: calendar, database: database)
+    }
+
+    fileprivate static func planWindows(now: Date, calendar: Calendar, database: OpaquePointer?) throws -> [Period: Snapshot] {
+        let windows = Period.allCases.map { period in
+            (period, period.windowStart(now: now, calendar: calendar).timeIntervalSince1970 * 1_000)
         }
         return try queryWindows(windows: windows, to: now, database: database)
     }
@@ -369,6 +380,8 @@ enum GLMLocalModelStats {
                    input_tokens, cache_read_input_tokens, cache_creation_input_tokens
             FROM model_usage
             WHERE started_at >= ? AND started_at <= ?
+              AND provider_id IN ('account:bigmodel-start-plan', 'builtin:bigmodel-start-plan',
+                                  'account:bigmodel-individual-coding-plan', 'builtin:bigmodel-individual-coding-plan')
               AND COALESCE(cancelled_by_user, 0) != 1
               AND COALESCE(status, '') != 'running'
             ORDER BY started_at ASC
@@ -404,9 +417,12 @@ enum GLMLocalModelStats {
             let firstToken = try cell(5)
             let completed = try cell(6)
             let ttft = try cell(7)
-            let input = try cell(8) ?? 0
-            let cacheRead = try cell(9) ?? 0
+            let rawInput = try cell(8) ?? 0
+            let read = try cell(9)
             let cacheCreation = try cell(10) ?? 0
+            // 缺失缓存计数不能作为零命中拉低已有样本的比例。
+            let input = read != nil || cacheCreation > 0 ? rawInput : 0
+            let cacheRead = read ?? 0
             let key = model.lowercased()
             for i in buckets.indices where startedAtMs >= buckets[i].startMs {
                 buckets[i].add(key: key, model: model, output: output,
@@ -693,6 +709,7 @@ struct UsageData {
     var fiveHour: LimitEntry?
     var week: LimitEntry?
     var level: String?                 // 套餐等级 lite/pro/max...
+    var performance: [GLMLocalModelStats.Period: GLMLocalModelStats.Snapshot]?
     var tokensToday: ModelUsage?
     var tokens7d: ModelUsage?
     var tokens30d: ModelUsage?

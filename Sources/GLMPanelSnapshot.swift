@@ -29,6 +29,9 @@ struct GLMPanelSnapshot: Equatable {
         var notes: String
     }
 
+    var design = GLMPanelDesign.classic
+    var flowDetails = false
+    var flowPeakExpanded = false
     var layout = GLMPanelLayout.default
     var showingCardSettings = false
     var updateProgressActive = false
@@ -55,13 +58,17 @@ struct GLMPanelSnapshot: Equatable {
     var refreshBusy = false           // 视觉忙碌：延迟 200ms，快速完成不闪转圈
     var refreshReceipt: GLMRefreshReceipt?
     var failureSummary: GLMRefreshFailureSummary?
+    var showingFailureDetails = false
+    var isSecondaryPage: Bool { showingCardSettings || showingFailureDetails }
 
-    // MARK: 额度卡（用量进度）
+    // MARK: 剩余额度
 
     struct QuotaCard: Equatable {
         struct Window: Equatable {
             var kind = GLMQuotaWindowKind.fiveHour
-            var percentText = "--"
+            var percentText = "—"
+            var muted = false
+            var emphasized = false
             var bandPercent = -1              // 颜色档判别值：Int((remaining*100).rounded())，与 GLMRemainingColor.color 同判据
             var barFill: Int?                 // 进度条填充 0…200（0.5% 量化）；nil = 无数据不画
             var pacePermille: Int?            // 剩余时间占整个窗口的千分比
@@ -94,8 +101,9 @@ struct GLMPanelSnapshot: Equatable {
             }
 
             var barHint: String {
+                if resetPhase == .elapsed { return "等待重置确认" }
                 guard barFill != nil else { return "剩余额度未知" }
-                let remaining = "剩余 \(percentText)"
+                let remaining = (muted ? "上次剩余 " : "剩余 ") + percentText
                 guard let pacePermille else { return remaining + "，匀速参考暂不可用" }
                 let reference = (pacePermille + 5) / 10
                 let hint = remaining + "，匀速参考 \(reference)%"
@@ -123,20 +131,41 @@ struct GLMPanelSnapshot: Equatable {
         var nextTime = ""
     }
 
-    // MARK: 重置卡卡
+    // MARK: 重置卡
 
     struct ResetCardsCard: Equatable {
         struct Row: Equatable {
             var name: String
             var detail: String
             var warning: Bool
+            var urgent = false
+            var old = false
         }
-        var loginUnsupported = false
-        var countText: String?
-        var emptyText: String?                // 登录态不支持 / 暂无数据 的整行文案
+        var countText: String?                // 两类都成功且新鲜才能报告可用总数
+        var emptyText: String?
+        var loginGuidance: String?
+        var canExpand = false
+        var expanded = false
+        var summary: Row?
         var rows: [Row] = []
+        var statusLines: [String] = []        // 即使多项失败合并，各卡仍保留上次成功时间
         var errorLines: [String] = []
-        var useButtonEnabled = true
+        var useButtonEnabled = false
+    }
+
+    // MARK: 折叠标题
+
+    /// 折叠标题右侧的读数。速度单独保留模型名，窄面板只压缩它，周期和速度始终可见。
+    enum SectionSummary: Equatable {
+        case text(String)
+        case speed(period: String, model: String, value: String)
+
+        var description: String {
+            switch self {
+            case .text(let text): return text
+            case let .speed(period, model, value): return "\(period) · \(model) \(value)"
+            }
+        }
     }
 
     // MARK: 用量情况卡
@@ -149,15 +178,24 @@ struct GLMPanelSnapshot: Equatable {
         struct Window: Equatable {
             var totalTokensText = "--"
             var totalCallsText = "--"
+            var sourceDetail: String?
             var models: [Model] = []
             var errorLine: String?
             var staleLine: String?
             var lastOKLine: String?
+
+            var isOutdated: Bool { errorLine != nil || staleLine != nil || lastOKLine != nil }
         }
         var pendingLine: String?
         var today = Window()
         var sevenDays = Window()
         var thirtyDays = Window()
+
+        var summary: SectionSummary {
+            if pendingLine != nil || today.isOutdated { return .text("今日未更新") }
+            if sevenDays.isOutdated || thirtyDays.isOutdated { return .text("部分未更新") }
+            return .text(today.totalTokensText == "--" ? "今日暂无数据" : "今日 · \(today.totalTokensText) Token")
+        }
     }
 
     // MARK: 每日用量卡
@@ -181,23 +219,52 @@ struct GLMPanelSnapshot: Equatable {
     // MARK: MCP 工具卡
 
     struct MCPCard: Equatable {
+        var searchShare: Double?
+        var rows: [StatsCard.Row] = []
+        var countText: String?
         var contentLine: String?              // nil = 收起（展开收起走结构层，此处冗余记录便于核对）
         var errorLine: String?
         var staleLine: String?
         var lastOKLine: String?
+
+        var summary: SectionSummary {
+            let outdated = errorLine != nil || staleLine != nil || lastOKLine != nil
+            let value = outdated ? "未更新" : countText ?? "暂无数据"
+            return .text("近 30 天 · \(value)")
+        }
     }
 
     // MARK: 模型速度 / 缓存命中卡
 
     struct StatsCard: Equatable {
+        var hitRate: Double?
         var period = GLMLocalModelStats.Period.sevenDays
         var errorLine: String?
+        var summary: SectionSummary?
         var contentLine: String?              // 空窗口文案（「今日样本不足」等）
         var rows: [Row] = []
         struct Row: Equatable {
             var name: String
             var statA: String
             var statB: String
+            var ratio: Double?
+        }
+
+        func foldedSummary(for id: GLMPanelCardID, snapshot: GLMLocalModelStats.Snapshot?) -> SectionSummary {
+            func text(_ value: String) -> SectionSummary { .text("\(period.label) · \(value)") }
+            guard errorLine == nil else { return text("未更新") }
+            guard let snapshot else { return text("暂无数据") }
+            if id == .speed {
+                // 按用量顺序取第一个有本机有效样本的模型。
+                for row in snapshot.rows where row.decodeSamples > 0 {
+                    let value = GLMLocalModelStats.speedStat(row).speed
+                    if value != "—" { return .speed(period: period.label, model: row.name, value: value) }
+                }
+                return text("样本不足")
+            }
+            guard let overall = snapshot.overall, overall.inputTokens > 0 else { return text("暂无数据") }
+            guard let rate = overall.cacheHitRate else { return text("暂无缓存活动") }
+            return text("本机 " + Fmt.pct(rate))
         }
     }
 
@@ -224,8 +291,11 @@ struct GLMPanelSnapshot: Equatable {
     /// 结构性变化：布局/设置页/横幅/进度行/更新按钮/恢复入口/展开收起/周期切换。
     /// 任一成立必须整棵重建，不得逐卡短路。
     func containsStructuralChange(to other: GLMPanelSnapshot) -> Bool {
-        layout != other.layout
+        design != other.design || flowDetails != other.flowDetails
+            || layout != other.layout
             || showingCardSettings != other.showingCardSettings
+            || showingFailureDetails != other.showingFailureDetails
+            || (showingFailureDetails && failureSummary != other.failureSummary)
             || updateProgressActive != other.updateProgressActive
             || updateConfirmation != other.updateConfirmation
             || updateButtonVisible != other.updateButtonVisible
@@ -240,10 +310,10 @@ struct GLMPanelSnapshot: Equatable {
         if material != other.material { return true }
         switch id {
         case .quota: return quota != other.quota
-        case .peak: return peak != other.peak
+        case .peak: return peak != other.peak || flowPeakExpanded != other.flowPeakExpanded
         case .resetCards: return resetCards != other.resetCards
         case .usage: return usage != other.usage
-        case .daily: return daily != other.daily
+        case .daily: return daily != other.daily || (isFlow && flowTodayCalls != other.flowTodayCalls)
         case .history: return history != other.history
         case .mcp: return mcp != other.mcp
         case .speed: return speed != other.speed

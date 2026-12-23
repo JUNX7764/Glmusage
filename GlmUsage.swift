@@ -1,5 +1,18 @@
 import Cocoa
 
+// 独立诊断仅校验双方身份与协议，绝不请求凭据。
+if CommandLine.arguments.contains("--keychain-service-test") {
+    #if GLM_KEYCHAIN_XPC
+    let check = GLMKeychainClient.request(nil, payload: nil)
+    guard check.pid > 0 && check.reply.status == 0 else { exit(1) }
+    print("GlmUsage keychain service handshake: PASS")
+    exit(0)
+    #else
+    fputs("GlmUsage: no authenticated service in this development build\n", stderr)
+    exit(2)
+    #endif
+}
+
 if CommandLine.arguments.contains("--self-test") {
     exit(GLMOfflineRegression.run())
 }
@@ -45,7 +58,7 @@ if CommandLine.arguments.contains("--peak-test") {
 if let i = CommandLine.arguments.firstIndex(of: "--preview-menubar"), CommandLine.arguments.count > i + 1 {
     let line1 = StackImage.Line(badge: "🔥", label: "5H", value: "88%", remaining: 0.88)
     let line2 = StackImage.Line(badge: "", label: "7D", value: "45%", remaining: 0.45)
-    let img = StackImage.make(line1: line1, line2: line2)
+    let img = StackImage.make(line1: line1, line2: line2, expiringCard: CommandLine.arguments.contains("--preview-reset-expiring"))
     if let tiff = img.tiffRepresentation, let rep = NSBitmapImageRep(data: tiff),
        let png = rep.representation(using: .png, properties: [:]) {
         let path = CommandLine.arguments[i + 1]
@@ -58,6 +71,18 @@ if let i = CommandLine.arguments.firstIndex(of: "--preview-menubar"), CommandLin
     exit(0)
 }
 
+
+// 显式确认当前连接的本机用量归属。只设置统计偏好，无网络、无凭据写入。
+if CommandLine.arguments.contains("--confirm-local-usage") {
+    guard CommandLine.arguments.count == 2, !GLMPreviewMode.current.enabled else { exit(2) }
+    let scope = GLMUsageScope.current(CredStore.loadPlanCredentialTyped())
+    guard GLMUsageScope.setConfirmed(true, for: scope) else {
+        fputs("无法绑定当前套餐和 ZCode 登录身份，统计偏好未更改。\n", stderr)
+        exit(1)
+    }
+    print("已确认当前套餐与本机 ZCode 同账号，仅用于用量统计。")
+    exit(0)
+}
 
 if CommandLine.arguments.contains("--once") {
     guard !GLMPreviewMode.current.enabled else {

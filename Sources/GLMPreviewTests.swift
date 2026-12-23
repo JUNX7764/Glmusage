@@ -186,7 +186,7 @@ extension AppDelegate {
         guard let fast = beginManualRefresh() else { fail("fast session did not begin") }
         guard manualRefreshState.activeToken == fast, !manualRefreshState.showsBusy,
               !refreshButton().isEnabled, spinner() == nil,
-              refreshButton().attributedTitle.string == "数据刷新" else { fail("immediate lock without busy") }
+              refreshButton().attributedTitle.string == "刷新" else { fail("immediate lock without busy") }
         wait(0.05)
         completeManualChannel(.quota, token: fast)
         completeManualChannel(.slow, token: fast)
@@ -212,6 +212,8 @@ extension AppDelegate {
         completeManualChannel(.slow, token: slow)
         guard !manualRefreshInFlight, spinner() == nil,
               updatedAt().stringValue == "5H 68% → 50%" else { fail("single-window receipt: \(updatedAt().stringValue)") }
+        guard let percent = findPanelView(panelRoot, identifier: "GLMRole.quota.fiveHour.percent") as? NSTextField,
+              percent.drawsBackground, currentPanelSnapshot().quota.week.emphasized == false else { fail("changed percentage emphasis") }
         print("GLM_REFRESH_TEST delayed-busy-dual-channel-change-receipt: ok")
 
         // 同一显示档内不虚报 1% → 0%，余额真的耗尽时必须与额度卡一样显示 <1% → 0%。
@@ -260,10 +262,22 @@ extension AppDelegate {
         }
         guard currentPanelSnapshot().quota.fiveHour.lastOKLine?.contains("未更新") == true,
               currentPanelSnapshot().mcp.lastOKLine?.contains("未更新") == true else { fail("cards did not retain stale success context") }
+        guard let inspect = findPanelView(panelFooterSlot, identifier: "GLMRole.footer.failureDetails") as? NSButton else { fail("failure details entry missing") }
+        inspect.performClick(nil)
+        let visibleDetails = allViews(panelRoot).compactMap { ($0 as? NSTextField)?.stringValue }.joined()
+        guard showingFailureDetails, visibleDetails.contains("模拟 MCP 失败"),
+              !visibleDetails.contains("fixture-secret"), visibleDetails.contains("敏感详情已隐藏"),
+              handlePanelEscape(), !showingFailureDetails, panelCardView(.quota) != nil else { fail("failure disclosure and return") }
         print("GLM_REFRESH_TEST failures-no-receipt-summary-old-values: ok")
         usage.fiveHourError = nil; usage.toolsError = nil; localModelStatsError = nil
         updateUI()
 
+        usage.dailyTokensError = "模拟每日异常"
+        usage.toolsError = "模拟 MCP 异常"
+        let independent = currentPanelSnapshot()
+        guard independent.failureSummary?.items.map(\.category) == ["每日用量", "MCP"] else { fail("independent daily failure was lost") }
+        usage.dailyTokensError = nil
+        usage.toolsError = nil
         // 4. 旧 token 的完成/超时不能结束新会话。
         guard let old = beginManualRefresh() else { fail("old-token session") }
         invalidateManualRefreshSession()
@@ -408,38 +422,32 @@ extension AppDelegate {
         togglePanel()
         expectShown(false, "close-after-panel-pin")
 
-        // 7. ⚙ 设置菜单开关：运行时即时生效（preview 不落盘，断言只验证翻转本身）
-        let menu = makePanelSettingsMenu()
-        let hoverItem = menu.items.first { $0.title == "悬停自动展开" }
-        guard let hoverItem else { fail("settings menu missing hover item") }
-        guard menu.items.contains(where: { $0.title == "开机自启" }) else { fail("settings menu missing login item") }
-        guard menu.items.contains(where: { $0.title == "退出 GlmUsage" }) else { fail("settings menu missing quit item") }
-        guard menu.items.contains(where: { $0.title.hasPrefix("背景样式（") }) else { fail("settings menu missing background item") }
-        guard menu.items.contains(where: { $0.title == "卡片显示与排序…" }) else { fail("settings menu missing card settings item") }
-        guard let privacyItem = menu.items.first(where: { $0.title == "悬停时隐藏账号信息" }),
-              privacyItem.state == (hoverAccountMaskEnabled ? .on : .off) else { fail("settings menu missing privacy item") }
-        let loginItem = menu.items.first { $0.title == "开机自启" }!
-        guard loginItem.state == (isLoginItemEnabled() ? .on : .off) else { fail("login item state must reflect plist") }
-        let expectedState: NSControl.StateValue = panelHoverEnabled ? .on : .off
-        guard hoverItem.state == expectedState else { fail("menu item state mismatch") }
-        let wasEnabled = panelHoverController?.isEnabled == true
-        toggleHoverPanel()
-        guard panelHoverController?.isEnabled == !wasEnabled else { fail("toggle must flip runtime state") }
-        toggleHoverPanel()
-        guard panelHoverController?.isEnabled == wasEnabled else { fail("second toggle must restore") }
-        let privacyBefore = hoverAccountMaskEnabled
-        toggleHoverPrivacy()
-        guard hoverAccountMaskEnabled == !privacyBefore,
-              panelHoverController?.isEnabled == wasEnabled,
-              makePanelSettingsMenu().items.first(where: { $0.title == "悬停时隐藏账号信息" })?.state == (privacyBefore ? .off : .on) else {
-            fail("privacy toggle changed hover switch or menu did not refresh")
+        // 7. 菜单每次打开重新取运行时状态；禁用子项不改变单独保存的隐私偏好。
+        func checkMenu(enabled: Bool, masked: Bool) {
+            let menu = makePanelSettingsMenu()
+            guard hover.isEnabled == enabled, hoverAccountMaskEnabled == masked,
+                  let parent = menu.item(withTitle: "悬停自动展开"),
+                  let child = menu.item(withTitle: "悬停时隐藏账号信息"),
+                  parent.state == (enabled ? .on : .off), parent.isEnabled,
+                  child.indentationLevel == parent.indentationLevel + 1,
+                  child.isEnabled == enabled, child.state == (masked ? .on : .off),
+                  parent.action == #selector(toggleHoverPanel), child.action == #selector(toggleHoverPrivacy)
+            else { fail("hover menu enabled=\(enabled) masked=\(masked)") }
         }
-        toggleHoverPrivacy()
-        guard hoverAccountMaskEnabled == privacyBefore, panelHoverController?.isEnabled == wasEnabled else { fail("privacy toggle did not restore") }
-        print("GLM_HOVER_TEST independent-settings-toggles: ok")
+        for masked in [true, false] {
+            checkMenu(enabled: true, masked: masked)
+            toggleHoverPanel()
+            checkMenu(enabled: false, masked: masked)
+            toggleHoverPrivacy()
+            checkMenu(enabled: false, masked: masked)
+            toggleHoverPanel()
+            checkMenu(enabled: true, masked: masked)
+            toggleHoverPrivacy()
+            checkMenu(enabled: true, masked: !masked)
+        }
+        print("GLM_HOVER_TEST dependent-menu-preserves-privacy: ok")
 
-        // 8. 关闭开关时仍处 hover 呈现的面板应收起（toggleHoverPanel 委托的控制器行为）；
-        //    直接调控制器以隔离 preview 下「偏好值≠arg 启用态」的分叉
+        // 8. 关闭开关时仍处 hover 呈现的面板应收起（toggleHoverPanel 委托的控制器行为）。
         hover.iconEntered()
         wait(0.6)
         guard popover.isShown, panelPresentedByHover else { fail("reopen for disable test") }
@@ -776,13 +784,29 @@ extension AppDelegate {
         guard !speedExpanded, !cacheExpanded, !mcpExpanded,
               statRowTexts(cardView("speed"), "glm-5.3-flashx") == nil,
               statRowTexts(cardView("cache"), "GLM-5.3-Flash") == nil else { fail("default details should be collapsed") }
+        guard periodButton("SpeedPeriod.0") == nil, periodButton("CachePeriod.1") == nil,
+              collapseButton("SpeedCollapse")?.accessibilityValue() as? String == "近 7 天 · glm-5.3-flashx 153 tok/s",
+              collapseButton("CacheCollapse")?.accessibilityValue() as? String == "近 7 天 · 本机 95%",
+              collapseButton("GLMRole.mcp.section")?.accessibilityValue() as? String == "近 30 天 · 54 次" else {
+            fail("collapsed summaries or period visibility")
+        }
+        guard let resetDisclosure = collapseButton("GLMRole.reset.toggle"), !currentPanelSnapshot().resetCards.expanded else { fail("reset collapsed") }
+        resetDisclosure.performClick(nil)
+        guard currentPanelSnapshot().resetCards.expanded,
+              currentPanelSnapshot().resetCards.rows.count == 2 else { fail("reset expansion") }
+        collapseButton("GLMRole.reset.toggle")?.performClick(nil)
+        guard !currentPanelSnapshot().resetCards.expanded else { fail("reset collapse") }
         collapseButton("SpeedCollapse")?.performClick(nil)
         collapseButton("CacheCollapse")?.performClick(nil)
         guard statRowTexts(cardView("speed"), "glm-5.3-flashx") == ["glm-5.3-flashx", "153 tok/s", "首字2.3s"] else { fail("speed card fixture row missing") }
         guard statRowTexts(cardView("speed"), "k3.1-pro") == ["k3.1-pro", "40 tok/s", "首字8.7s"] else { fail("speed card fixture row missing") }
         guard statRowTexts(cardView("cache"), "GLM-5.3-Flash") == ["GLM-5.3-Flash", "96% 命中", "输入328M"] else { fail("cache card fixture row missing") }
         guard statRowTexts(cardView("cache"), "deepseek-flash") == ["deepseek-flash", "— 命中", "输入284K"] else { fail("cache-free model dash row missing") }
-        guard statRowTexts(cardView("cache"), "整体") == ["整体", "95% 命中", "输入541M"] else { fail("cache overall row missing") }
+        guard statRowTexts(cardView("cache"), "本机样本") == ["本机样本", "95% 命中", "输入541M"] else { fail("cache overall row missing") }
+        guard statRowTexts(cardView("cache"), "api-only") == ["api-only", "—", "—"],
+              statRowTexts(cardView("speed"), "api-only") == ["api-only", "—", "—"] else {
+            fail("API-only model must appear in both sample cards without zero values")
+        }
         // 周期选择器：速度卡切「今天」立即换数据，缓存卡周期不受影响（相互独立）；随后切回近 7 天
         func periodButton(_ identifier: String) -> NSButton? {
             allViews(panelController.view).first(where: { ($0 as? NSButton)?.identifier?.rawValue == identifier }) as? NSButton
@@ -796,7 +820,7 @@ extension AppDelegate {
         guard let speedSeven = periodButton("SpeedPeriod.1") else { fail("speed period buttons missing") }
         speedSeven.performClick(nil)
         guard speedStatsPeriod == .sevenDays else { fail("speed period did not switch back") }
-        // 收起/展开：chevron 独立按钮真实点击，明细行随之消失/恢复；周期选择器保留在标题行，
+        // 按整行标题展开，周期选择器只在展开时出现。
         // 另一张卡不受影响（收起状态与周期选择一样相互独立）
         func collapseButton(_ identifier: String) -> NSButton? {
             allViews(panelController.view).compactMap { $0 as? NSButton }.first { $0.identifier?.rawValue == identifier }
@@ -805,16 +829,16 @@ extension AppDelegate {
         speedCollapse.performClick(nil)
         guard speedExpanded == false else { fail("speed card did not collapse") }
         guard statRowTexts(cardView("speed"), "glm-5.3-flashx") == nil else { fail("speed rows visible after collapse") }
-        guard periodButton("SpeedPeriod.0") != nil else { fail("period selector lost after collapse") }
+        guard periodButton("SpeedPeriod.0") == nil else { fail("period selector visible after collapse") }
         guard statRowTexts(cardView("cache"), "GLM-5.3-Flash") == ["GLM-5.3-Flash", "96% 命中", "输入328M"] else { fail("cache card affected by speed collapse") }
-        speedCollapse.performClick(nil)
+        collapseButton("SpeedCollapse")?.performClick(nil)
         guard speedExpanded && statRowTexts(cardView("speed"), "glm-5.3-flashx") == ["glm-5.3-flashx", "153 tok/s", "首字2.3s"] else { fail("speed card did not re-expand") }
         guard let cacheCollapse = collapseButton("CacheCollapse") else { fail("cache collapse button missing") }
         cacheCollapse.performClick(nil)
         guard cacheExpanded == false else { fail("cache card did not collapse") }
         guard statRowTexts(cardView("cache"), "GLM-5.3-Flash") == nil else { fail("cache rows visible after collapse") }
         guard statRowTexts(cardView("speed"), "glm-5.3-flashx") == ["glm-5.3-flashx", "153 tok/s", "首字2.3s"] else { fail("speed card affected by cache collapse") }
-        cacheCollapse.performClick(nil)
+        collapseButton("CacheCollapse")?.performClick(nil)
         guard cacheExpanded && statRowTexts(cardView("cache"), "GLM-5.3-Flash") == ["GLM-5.3-Flash", "96% 命中", "输入328M"] else { fail("cache card did not re-expand") }
         // 拆列对齐断言：同卡内两行统计列右缘 X 坐标一致（列A、列B 各自成列；坐标统一转换到
         // popover 内容视图比较）。两卡都处于展开 + 近 7 天状态，等布局稳定后测量。
@@ -856,7 +880,9 @@ extension AppDelegate {
         func assertQuotaPath(from start: NSView?, to target: NSView?, _ context: String) {
             guard let five = allViews(panelController.view).first(where: { $0.identifier?.rawValue == "GLMRole.quota.fiveHour" }),
                   let week = allViews(panelController.view).first(where: { $0.identifier?.rawValue == "GLMRole.quota.sevenDay" }),
-                  start?.nextKeyView === five, five.nextKeyView === week, week.nextKeyView === target else {
+                  let reset = collapseButton("GLMRole.reset.toggle"),
+                  start?.nextKeyView === five, five.nextKeyView === week,
+                  week.nextKeyView === reset, reset.nextKeyView === target else {
                 fail("key chain quota path \(context)")
             }
         }
@@ -871,7 +897,8 @@ extension AppDelegate {
         guard let canvas = chartCanvas() else { fail("key chain views missing: canvas") }
         assertQuotaPath(from: mcpToggle, to: dailyToggle, "mcp → quota bars → daily toggle")
         guard dailyToggle.nextKeyView === canvas else { fail("key chain daily toggle → chart") }
-        guard canvas.nextKeyView === usageToggle else { fail("key chain chart → usage") }
+        guard let comparisonExit = collapseButton("GLMRole.daily.exitComparison"), comparisonExit.isHidden,
+              canvas.nextKeyView === comparisonExit, comparisonExit.nextKeyView === usageToggle else { fail("key chain chart → exit → usage") }
         // 隐藏 daily 后链中不得留 chartCanvas：daily 卡片不在层级，链跳过它直连 usage
         panelLayout.setVisible(false, for: .daily)
         rebuildPanel()
@@ -899,9 +926,17 @@ extension AppDelegate {
         panelLayout.move(.speed, to: 1)
         panelLayout.move(.cache, to: 2)
         rebuildPanel()
+        guard let foldedSpeed = periodButton("SpeedCollapse"), let foldedCache = periodButton("CacheCollapse"),
+              actionToggle("MCP 工具")?.nextKeyView === foldedSpeed, foldedSpeed.nextKeyView === foldedCache,
+              periodButton("SpeedPeriod.0") == nil, periodButton("CachePeriod.0") == nil else {
+            fail("collapsed selectors must leave focus chain")
+        }
+        assertQuotaPath(from: foldedCache, to: actionToggle("每日用量"), "folded stats → quota bars → daily")
+        foldedSpeed.performClick(nil)
+        periodButton("CacheCollapse")?.performClick(nil)
         guard var link = actionToggle("MCP 工具") else { fail("missing MCP start") }
         for prefix in ["Speed", "Cache"] {
-            for suffix in ["Period.0", "Period.1", "Period.2", "Collapse"] {
+            for suffix in ["Collapse", "Period.0", "Period.1", "Period.2"] {
                 guard let button = periodButton(prefix + suffix), link.nextKeyView === button else {
                     fail("missing keyboard link to " + prefix + suffix)
                 }
@@ -914,27 +949,42 @@ extension AppDelegate {
         guard dailyExpanded else { fail("daily did not re-expand") }
         restoreDefaultPanelLayout()
         guard cardOrder() == expectedDefault, panelLayout.expandedDetails.isEmpty else { fail("restore default \(cardOrder())") }
-        // ===== 滚动钳制：内容溢出时滚到底；纯排序（高度不变）不改 offset；隐藏大卡片后钳制到新 maxY =====
+        // 滚动钳制：按首个可见卡片定位，隐藏大卡后钳制到新 maxY。
         // 与 --preview-long 同款 30 模型假数据，保证内容必然超过 Popover 最大高度（截断区）
         let tallStats = ModelUsage(totalTokens: 9_000_000, totalCalls: 500, byModel: (1...30).map { ("glm-very-long-model-name-\($0)", Double($0 * 10_000)) })
         usage.tokensToday = tallStats; usage.tokens7d = tallStats; usage.tokens30d = tallStats
         expandedModelWindows = [0, 1, 2]
         rebuildPanel()
-        RunLoop.current.run(until: Date().addingTimeInterval(0.2))
-        panelScroll.layoutSubtreeIfNeeded()
+        // 先等原生弹层达到目标高度。按伸展前的旧视口滚到底会产生一个无法恢复的偏移。
+        let deadline = Date().addingTimeInterval(2)
+        repeat {
+            RunLoop.current.run(until: Date().addingTimeInterval(0.05))
+            panelController.view.layoutSubtreeIfNeeded()
+        } while abs(panelController.view.bounds.height - panelController.preferredContentSize.height) >= 1 && Date() < deadline
+        guard let visibleHeight = panelController.view.window?.screen?.visibleFrame.height,
+              abs(panelController.view.bounds.height - panelController.preferredContentSize.height) < 1,
+              panelController.view.bounds.height <= visibleHeight * 0.85 + 1 else {
+            fail("tall panel did not fit the displayed screen: \(panelController.view.bounds) / \(panelController.preferredContentSize)")
+        }
         let clip = panelScroll.contentView
+        let viewportBeforeSort = clip.bounds.size
         func currentMaxY() -> CGFloat {
             max(0, (panelScroll.documentView?.frame.height ?? 0) - clip.bounds.height)
         }
         let fullMaxY = currentMaxY()
         guard fullMaxY > 1 else { fail("preview content did not overflow; cannot verify scroll clamping") }
         clip.scroll(to: NSPoint(x: 0, y: fullMaxY))
-        let offsetBeforeSort = clip.bounds.origin.y
+        let anchorBeforeSort = capturePanelReadingPosition()
         panelLayout.move(.usage, direction: .up)
         rebuildPanel()
         RunLoop.current.run(until: Date().addingTimeInterval(0.3))
         panelScroll.layoutSubtreeIfNeeded()
-        guard abs(clip.bounds.origin.y - offsetBeforeSort) < 1 else { fail("pure reorder changed scroll offset \(clip.bounds.origin.y) vs \(offsetBeforeSort)") }
+        let anchorAfterSort = capturePanelReadingPosition()
+        guard viewportBeforeSort == clip.bounds.size,
+              anchorBeforeSort.cardID == anchorAfterSort.cardID,
+              abs(anchorBeforeSort.distance - anchorAfterSort.distance) < 1 else {
+            fail("reorder lost the reading anchor: \(anchorBeforeSort) -> \(anchorAfterSort)")
+        }
         panelLayout.setVisible(false, for: .daily)
         panelLayout.setVisible(false, for: .mcp)
         rebuildPanel()
@@ -943,32 +993,51 @@ extension AppDelegate {
         let shrunkMaxY = currentMaxY()
         guard shrunkMaxY < fullMaxY else { fail("hiding cards did not shrink content") }
         guard clip.bounds.origin.y >= -0.5 && clip.bounds.origin.y <= shrunkMaxY + 0.5 else { fail("scroll offset out of bounds after hide") }
-        // 设置页进出：内容高度变化后 offset 仍钳制在界内，不留异常锚点漂移
+        let homeY = clip.bounds.origin.y
+        guard homeY > 5 else { fail("settings scroll fixture too short") }
+        // 设置页进出：回到主页相同阅读位置。
         showCardSettings()
         RunLoop.current.run(until: Date().addingTimeInterval(0.3))
         panelScroll.layoutSubtreeIfNeeded()
         guard clip.bounds.origin.y >= -0.5 && clip.bounds.origin.y <= currentMaxY() + 0.5 else { fail("scroll offset out of bounds in settings") }
-        finishCardSettings()
+        guard handlePanelEscape(), !showingCardSettings else { fail("Esc should leave settings first") }
         RunLoop.current.run(until: Date().addingTimeInterval(0.3))
         panelScroll.layoutSubtreeIfNeeded()
-        guard clip.bounds.origin.y >= -0.5 && clip.bounds.origin.y <= shrunkMaxY + 0.5 else { fail("scroll offset out of bounds after settings") }
+        guard abs(clip.bounds.origin.y - homeY) < 1 else { fail("returning from settings lost reading position") }
         expandedModelWindows = []
         restoreDefaultPanelLayout()
         guard cardOrder() == expectedDefault, panelLayout.expandedDetails.isEmpty else { fail("restore default \(cardOrder())") }
-        // 统一 ⚙ 菜单：分组标题 + 卡片设置 + 背景样式子菜单 + 通用开关 + 退出，背景选择仍即时生效
-        let panelMenu = makePanelSettingsMenu()
-        let menuTitles = panelMenu.items.map(\.title)
-        guard menuTitles == ["外观与布局", "卡片显示与排序…", "背景样式（\(backgroundStyle.title)）", "", "通用设置", "悬停自动展开", "悬停时隐藏账号信息", "开机自启", "", "退出 GlmUsage"] else { fail("panel menu structure \(menuTitles)") }
-        guard let backgroundMenu = panelMenu.items[2].submenu else { fail("background submenu") }
+        // 统一 ⚙ 菜单：原生子菜单、卡片设置、通用开关和退出，背景选择仍即时生效。
+        let menuItems = makePanelSettingsMenu().items
+        let menuTitles = menuItems.map(\.title)
+        guard menuTitles == ["外观与布局", "面板样式\t经典", "背景样式\t\(backgroundStyle.title)", "卡片显示与排序…",
+                             "", "通用设置", "悬停自动展开", "悬停时隐藏账号信息", "开机自启", "", "退出 GlmUsage"],
+              menuItems[4].isSeparatorItem, menuItems[9].isSeparatorItem,
+              menuItems.allSatisfy({ $0.view == nil && $0.image == nil })
+        else { fail("panel menu structure \(menuTitles)") }
+        let styleRows = menuItems[1...2].compactMap(\.attributedTitle)
+        guard styleRows.count == 2, styleRows[0].size().width == styleRows[1].size().width,
+              styleRows.allSatisfy({ row in
+                  let paragraph = row.attribute(.paragraphStyle, at: 0, effectiveRange: nil) as? NSParagraphStyle
+                  let name = row.attribute(.font, at: 0, effectiveRange: nil) as? NSFont
+                  let value = row.attribute(.font, at: row.length - 1, effectiveRange: nil) as? NSFont
+                  guard let name, let value else { return false }
+                  return paragraph?.tabStops.first?.alignment == .right && value.pointSize < name.pointSize
+              }) else { fail("settings style columns") }
+        guard let backgroundMenu = menuItems[2].submenu,
+              backgroundMenu.items.filter({ $0.state == .on }).map({ $0.representedObject as? String }) == [backgroundStyle.rawValue]
+        else { fail("background submenu selection") }
         guard backgroundMenu.items.map(\.title).contains("纯色") else { fail("solid background missing") }
         for style in GLMPanelBackgroundStyle.allCases where style != .liquidGlass || Self.supportsLiquidGlass {
             guard let item = backgroundMenu.items.first(where: { $0.representedObject as? String == style.rawValue }) else { fail("background item \(style.rawValue)") }
             selectBackgroundStyle(item)
             guard backgroundStyle == style else { fail("background selection \(style.rawValue)") }
         }
-        guard panelMenu.items[1].isEnabled else { fail("settings entry disabled outside settings") }
-        guard !panelMenu.items[0].isEnabled, !panelMenu.items[4].isEnabled else { fail("group headers must be disabled") }
-        guard panelMenu.items[9].action == #selector(onQuit), panelMenu.items[9].keyEquivalent == "q" else { fail("menu quit wiring") }
+        guard menuItems[3].isEnabled, menuItems[3].action == #selector(showCardSettings) else { fail("settings entry disabled outside settings") }
+        guard !menuItems[0].isEnabled, !menuItems[5].isEnabled else { fail("group headers must be disabled") }
+        guard menuItems[8].state == (isLoginItemEnabled() ? .on : .off) else { fail("login item state must reflect plist") }
+        guard menuItems[10].action == #selector(onQuit), menuItems[10].keyEquivalent == "q",
+              menuItems[10].keyEquivalentModifierMask == .command else { fail("menu quit wiring") }
         // 底栏单行化：版本胶囊 / 更新时间 / 刷新按钮标识齐备，退出按钮移除（退出仅存 ⚙ 菜单）
         func allFooterButtons() -> [NSButton] { allViews(panelFooterSlot).compactMap { $0 as? NSButton } }
         guard let versionPill = allFooterButtons().first(where: { $0.identifier?.rawValue == "GLMRole.footer.version" }),
@@ -980,7 +1049,7 @@ extension AppDelegate {
         guard let refreshButton = allFooterButtons().first(where: { $0.identifier?.rawValue == "GLMRole.footer.refresh" }),
               refreshButton.action == #selector(onRefresh), refreshButton.isEnabled,
               refreshButton.keyEquivalent == "r", refreshButton.keyEquivalentModifierMask == .command,
-              refreshButton.attributedTitle.string == "数据刷新" else { fail("footer refresh missing") }
+              refreshButton.attributedTitle.string == "刷新" else { fail("footer refresh missing") }
         guard !allFooterButtons().contains(where: { $0.identifier?.rawValue == "GLMRole.footer.quit" }) else { fail("footer quit must be removed") }
 
         // ===== 原位设置页：显隐开关 + 上/下排序按钮 + 完成（全部走真实按钮事件） =====
@@ -1390,7 +1459,7 @@ extension AppDelegate {
                   first.usage.today.lastOKLine?.contains("未更新") == true,
                   first.usage.sevenDays.lastOKLine?.contains("未更新") == true,
                   first.usage.thirtyDays.lastOKLine?.contains("未更新") == true,
-                  texts(panelController.view).contains(where: { $0.hasPrefix("部分数据未更新") }),
+                  texts(panelController.view).contains("有 3 项未更新"),
                   (findPanelView(panelFooterSlot, identifier: "GLMRole.footer.failures") as? NSTextField)?.toolTip?.contains(failure) == true else {
                 fail("first local failure or centralized summary")
             }
@@ -1401,7 +1470,7 @@ extension AppDelegate {
                   currentPanelSnapshot().daily == old.daily else { fail("local usage recovery") }
         }
         // C. 关闭期变化：不拆建、只标脏；打开即最新（整树重建），并恢复点击阅读锚点。
-        // 先排空上一轮增量布局的 savedOffset 恢复，再布置本段初始位置。
+        // 先排空上一轮增量布局的阅读位置恢复，再布置本段初始位置。
         RunLoop.current.run(until: Date().addingTimeInterval(0.2))
         panelScroll.layoutSubtreeIfNeeded()
         restorePanelReadingPosition(GLMPanelReadingPosition(cardID: GLMPanelCardID.resetCards.rawValue,
@@ -1516,12 +1585,20 @@ extension AppDelegate {
         guard window.firstResponder === newCanvas else {
             fail("focus not restored into replaced card (firstResponder=\(String(describing: window.firstResponder)))")
         }
+        guard newCanvas.focusRingType == .none, newCanvas.focusRingMaskBounds.isEmpty else {
+            fail("replacing the chart introduced a focus ring")
+        }
         assertNoHoverResidue("after daily card replace")
         // F. 替换后强制刷新 tracking area（87bf270 自查路径）仍无 hover 残留
         for view in allViews(panelController.view) {
             (view as? GLMPanelAction)?.updateTrackingAreas()
         }
         assertNoHoverResidue("after tracking refresh")
+        newCanvas.showsKeyboardFocus = true
+        rebuildPanel(force: true)
+        guard let rebuilt = findDailyCanvas(panelController.view), rebuilt !== newCanvas,
+              window.firstResponder === rebuilt, rebuilt.focusRingType == .default,
+              !rebuilt.focusRingMaskBounds.isEmpty else { fail("rebuild lost keyboard focus cue") }
         print("GLM panel perf test: PASS (unchanged-skip, per-card replace, closed-period dirty + open-fresh, reading-anchor reopen/move/hide, focus restore, no hover residue, structural rebuild)")
         exit(0)
     }
@@ -1555,6 +1632,10 @@ extension AppDelegate {
         }
         guard let five = bar("fiveHour"), let week = bar("sevenDay"),
               let fiveReset = reset("fiveHour"), let weekReset = reset("sevenDay") else { fail("quota views missing") }
+        guard let fiveBalance = findPanelView(panelRoot, identifier: "GLMRole.quota.fiveHour.balance") as? NSTextField,
+              let weekBalance = findPanelView(panelRoot, identifier: "GLMRole.quota.sevenDay.balance") as? NSTextField else {
+            fail("missing quota balance labels")
+        }
         let normalFive = fiveReset.stringValue
         let normalWeek = weekReset.stringValue
         guard five.dotCountForTesting == 4, week.dotCountForTesting == 6,
@@ -1562,8 +1643,8 @@ extension AppDelegate {
               week.visibleDotFramesForTesting.count == 6 else {
             fail("dot count or marker collision: five=\(five.visibleDotFramesForTesting.count), week=\(week.visibleDotFramesForTesting.count)")
         }
-        guard five.accessibilityLabel()?.contains("节余 22%") == true,
-              week.accessibilityLabel()?.contains("超前消耗 18%") == true else { fail("VoiceOver quota detail missing") }
+        guard five.accessibilityLabel()?.contains("比匀速多 22 个百分点") == true,
+              week.accessibilityLabel()?.contains("比匀速少 18 个百分点") == true else { fail("VoiceOver quota detail missing") }
         func key(_ code: UInt16, _ text: String = "") {
             guard let event = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [],
                 timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber, context: nil,
@@ -1574,17 +1655,17 @@ extension AppDelegate {
         var reachedFive = false
         for _ in 0..<30 where !reachedFive { key(48, "\t"); reachedFive = window.firstResponder === five }
         guard reachedFive, five.showsDetail,
-              fiveReset.stringValue == "还可用 4 小时 6 分 · 节余 22%",
-              fiveReset.accessibilityLabel() == fiveReset.stringValue,
-              five.accessibilityValue() as? String == fiveReset.stringValue,
+              fiveReset.stringValue == normalFive, fiveBalance.stringValue == "折合 4 小时 6 分 · 比匀速多 22 个百分点",
+              fiveBalance.accessibilityLabel() == fiveBalance.stringValue,
+              five.accessibilityValue() as? String == fiveBalance.stringValue,
               five.comparisonGapFrameForTesting != nil else {
             fail("5H Tab focus did not expose synchronized detail: \(fiveReset.stringValue)")
         }
         key(48, "\t")
         guard window.firstResponder === week, week.showsDetail, !five.showsDetail,
               fiveReset.stringValue == normalFive,
-              weekReset.stringValue == "还可用 2 天 6 小时 · 超前消耗 18%",
-              weekReset.accessibilityLabel() == weekReset.stringValue else {
+              weekReset.stringValue == normalWeek, weekBalance.stringValue == "折合 2 天 6 小时 · 比匀速少 18 个百分点",
+              weekBalance.accessibilityLabel() == weekBalance.stringValue else {
             fail("7D focus or previous-row restoration failed: \(weekReset.stringValue)")
         }
         _ = window.makeFirstResponder(window)
@@ -1603,7 +1684,7 @@ extension AppDelegate {
             timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber, context: nil,
             eventNumber: 0, trackingNumber: 0, userData: nil) else { fail("quota hover fixture") }
         group.mouseEntered(with: enter)
-        guard five.showsDetail, fiveReset.stringValue.contains("节余 22%"),
+        guard five.showsDetail, fiveReset.stringValue == normalFive, fiveBalance.stringValue.contains("比匀速多 22 个百分点"),
               five.comparisonGapFrameForTesting != nil else { fail("hover detail or comparison gap") }
         if CommandLine.arguments.contains("--preview-quota-gap-shot") {
             panelController.view.layoutSubtreeIfNeeded()
@@ -1615,7 +1696,7 @@ extension AppDelegate {
             catch { fail("gap screenshot write \(error)") }
         }
         group.mouseExited(with: exitEvent)
-        guard !five.showsDetail, fiveReset.stringValue == normalFive,
+        guard !five.showsDetail, fiveReset.stringValue == normalFive, fiveBalance.stringValue.contains("积分"),
               five.comparisonGapFrameForTesting == nil else { fail("hover exit restoration or gap hide") }
         print("GLM_QUOTA_TEST hover-callback-detail-restore: PASS")
 
@@ -1627,13 +1708,18 @@ extension AppDelegate {
         panelController.view.layoutSubtreeIfNeeded()
         guard let lowFive = bar("fiveHour"), let lowReset = reset("fiveHour"),
               let warning = findPanelView(panelController.view, identifier: "GLMRole.quota.fiveHour.paceWarning") as? NSTextField,
-              warning.stringValue == "还可用 30 分钟 · 超前消耗 50%",
-              !lowFive.acceptsFirstResponder, lowFive.accessibilityLabel()?.contains("超前消耗 50%") == true else {
+              warning.stringValue == "折合 30 分钟 · 比匀速少 50 个百分点",
+              !lowFive.acceptsFirstResponder, lowFive.accessibilityLabel()?.contains("比匀速少 50 个百分点") == true else {
             fail("persistent low/ahead warning missing")
         }
         let lowNormal = lowReset.stringValue
         lowFive.setRowHovered(true)
         guard lowReset.stringValue == lowNormal, !lowFive.showsDetail else { fail("persistent warning replaced reset") }
+        usage.week?.reset = Date().addingTimeInterval(-1)
+        let elapsed = currentPanelSnapshot().quota.week
+        guard elapsed.percentText == "—", elapsed.barFill == nil, elapsed.pacePermille == nil,
+              elapsed.remainingLine?.contains("上次剩余 32%") == true,
+              elapsed.resetText == "等待重置确认" else { fail("unconfirmed reset presented an old value as live") }
         print("GLM quota test: PASS (dots, collision, comparison gap, hover callback, real Tab/key window, detail restore, VoiceOver, low/ahead warning)")
         try? "PASS".write(toFile: "/tmp/glm_quota_test_result.txt", atomically: true, encoding: .utf8)
         exit(0)
@@ -1693,6 +1779,9 @@ extension AppDelegate {
             return nil
         }
         guard let canvas = findView(panelController.view, GLMDailyChartCanvas.self),
+              let dailyCard = panelCardView(.daily),
+              let exitComparison = findPanelView(dailyCard, identifier: "GLMRole.daily.exitComparison") as? NSButton,
+              let comparisonStrip = findView(dailyCard, GLMComparisonStrip.self),
               let dateLabel = findLabel(panelController.view, GLMDailyUsageSectionView.dateLabelIdentifier),
               let valueLabel = findLabel(panelController.view, GLMDailyUsageSectionView.valueLabelIdentifier),
               let comparisonLabel = findLabel(panelController.view, GLMDailyUsageSectionView.comparisonLabelIdentifier) else {
@@ -1700,6 +1789,18 @@ extension AppDelegate {
         }
         let buckets = canvas.dayBuckets
         guard buckets.count == 30 else { fail("bucket count \(buckets.count)") }
+        guard exitComparison.isHidden, comparisonLabel.isHidden else { fail("comparison initially visible") }
+        func foldedSummary(_ input: [GLMDayBucket], pending: Bool = false) -> String? {
+            let folded = GLMDailyUsageSectionView(buckets: input, selectedIndex: nil, baselineDay: nil, expanded: false,
+                toggleTarget: nil, toggleAction: #selector(toggleDaily), pendingNote: pending,
+                onBaselineChange: { _ in }, onSelect: { _ in })
+            return (findPanelView(folded, identifier: "GLMRole.daily.summary") as? NSTextField)?.stringValue
+        }
+        let today = Calendar.current.startOfDay(for: Date())
+        let sample = [GLMDayBucket(day: today, tokens: 0)]
+        guard foldedSummary(sample) == "今日 · 0 Token", foldedSummary(sample, pending: true) == "待更新",
+              foldedSummary([GLMDayBucket(day: today, tokens: nil)]) == nil,
+              foldedSummary([buckets[0]]) == nil else { fail("folded summary lost zero, freshness or day boundary") }
         // Exercise actual AppKit layout, not only the pure width predicate.
         // This host is outside the visible window so it cannot disturb the UI.
         let probeHost = NSView(frame: NSRect(x: -1000, y: 0, width: 220, height: 100))
@@ -1787,13 +1888,8 @@ extension AppDelegate {
             }
             guard let animatedLabel = valueLabel as? GLMAnimatedTokenLabel,
                   animatedLabel.accessibilityValue() == expectedValue else { fail("\(step): AX target") }
-            if bucket.tokens == nil && valueLabel.stringValue != expectedValue { fail("\(step): missing must be immediate") }
-            let deadline = ProcessInfo.processInfo.systemUptime + 0.8
-            while (valueLabel.stringValue != expectedValue || animatedLabel.isAnimating) && ProcessInfo.processInfo.systemUptime < deadline {
-                RunLoop.current.run(until: Date().addingTimeInterval(0.01))
-            }
             guard valueLabel.stringValue == expectedValue && !animatedLabel.isAnimating else {
-                fail("\(step): value \(valueLabel.stringValue) != \(expectedValue)")
+                fail("\(step): value must be immediate \(valueLabel.stringValue) != \(expectedValue)")
             }
             print("GLM_DAILY_TEST \(step): \(expectedDate) \(expectedValue)")
             fflush(stdout)
@@ -1817,14 +1913,14 @@ extension AppDelegate {
             guard reached else {
                 fail("canvas not reachable via Tab within 20 hops (firstResponder=\(String(describing: window.firstResponder)), isKeyWindow=\(window.isKeyWindow))")
             }
+            guard canvas.focusRingType == .default, !canvas.focusRingMaskBounds.isEmpty else {
+                fail("Tab did not show the keyboard focus cue")
+            }
             print("GLM_DAILY_TEST tab-reachable: PASS")
             fflush(stdout)
         }
         steps.append {
             hover(5)
-            if !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion,
-               let label = valueLabel as? GLMAnimatedTokenLabel, buckets[5].tokens != nil,
-               buckets[5].tokens != buckets.last?.tokens, !label.isAnimating { fail("hover did not animate") }
             print("GLM_DAILY_DEBUG selected=\(canvas.selectedIndex) firstResponder=\(String(describing: window.firstResponder)) canvasInWindow=\(canvas.convert(canvas.bounds, to: nil)) acceptsMoved=\(window.acceptsMouseMovedEvents) tracking=\(canvas.trackingAreas.count)")
             verify("hover-day", index: 5)
         }
@@ -1852,31 +1948,91 @@ extension AppDelegate {
             }
             print("GLM_DAILY_TEST mouse-exited-keeps-selection: PASS"); fflush(stdout)
         }
+        func press(_ type: NSEvent.EventType, _ day: Int) {
+            sendMouse(type, atViewPoint: NSPoint(x: canvas.bounds.width / 30 * (CGFloat(day) + 0.5), y: canvas.bounds.midY))
+        }
+        func verifyPointerFocus(_ step: String) {
+            guard window.firstResponder === canvas, canvas.focusRingType == .none,
+                  canvas.focusRingMaskBounds.isEmpty else { fail("unexpected mouse focus ring: \(step)") }
+        }
+        var initialPlot = NSRect.zero
+        var initialHeight: CGFloat = 0
+        func checkComparisonLayout(_ active: Bool) {
+            self.panelController.view.layoutSubtreeIfNeeded()
+            let plot = canvas.convert(canvas.bounds, to: dailyCard)
+            guard abs(plot.minY - initialPlot.minY) < 0.5, abs(dailyCard.frame.height - initialHeight) < 0.5,
+                  !comparisonLabel.isHidden == active, !exitComparison.isHidden == active,
+                  chips(comparisonStrip).allSatisfy({ $0.isHiddenOrHasHiddenAncestor == active }) else {
+                fail("comparison moved chart or duplicated metrics: \(initialPlot) → \(plot)")
+            }
+        }
         steps.append {
-            sendMouse(.leftMouseDown, atViewPoint: NSPoint(x: canvas.bounds.width / 30 * 22 + 1, y: canvas.bounds.midY))
-            sendMouse(.leftMouseUp, atViewPoint: NSPoint(x: canvas.bounds.width / 30 * 22 + 1, y: canvas.bounds.midY))
+            self.panelController.view.layoutSubtreeIfNeeded()
+            initialPlot = canvas.convert(canvas.bounds, to: dailyCard)
+            initialHeight = dailyCard.frame.height
+            press(.leftMouseDown, 12)
+            press(.leftMouseDragged, 20)
+            verify("drag-select", index: 20)
+            verifyPointerFocus("drag after Tab")
+            press(.leftMouseUp, 20)
+            guard canvas.baselineDayForTesting == nil else { fail("drag fixed a baseline") }
+            guard window.makeFirstResponder(nil), window.firstResponder !== canvas else { fail("clear chart focus") }
+            press(.leftMouseDown, 22)
+            press(.leftMouseUp, 22)
         }
         steps.append {
             verify("click-select-and-fix-baseline", index: 22)
+            verifyPointerFocus("click")
             guard canvas.baselineDayForTesting == buckets[22].day,
                   !comparisonLabel.isHidden, comparisonLabel.stringValue.contains("已固定") else {
                 fail("click did not fix baseline")
             }
-            sendMouse(.leftMouseDown, atViewPoint: NSPoint(x: canvas.bounds.width / 30 * 22 + 1, y: canvas.bounds.midY))
-            sendMouse(.leftMouseUp, atViewPoint: NSPoint(x: canvas.bounds.width / 30 * 22 + 1, y: canvas.bounds.midY))
+            checkComparisonLayout(true)
+            press(.leftMouseDown, 22)
+            press(.leftMouseDragged, 23)
+            verify("drag-compare", index: 23)
+            guard comparisonLabel.stringValue.contains("→") else { fail("drag did not preserve comparison") }
+            verifyPointerFocus("compare")
+            if let arg = CommandLine.arguments.firstIndex(of: "--preview-daily-focus-shot"),
+               CommandLine.arguments.indices.contains(arg + 1) {
+                dailyCard.layoutSubtreeIfNeeded()
+                guard let image = dailyCard.bitmapImageRepForCachingDisplay(in: dailyCard.bounds) else { fail("daily screenshot") }
+                dailyCard.cacheDisplay(in: dailyCard.bounds, to: image)
+                guard let data = image.representation(using: .png, properties: [:]) else { fail("daily screenshot encoding") }
+                do { try data.write(to: URL(fileURLWithPath: CommandLine.arguments[arg + 1]), options: .atomic) }
+                catch { fail("daily screenshot write") }
+            }
+            press(.leftMouseDragged, 22)
+            press(.leftMouseUp, 22)
+            guard canvas.baselineDayForTesting == buckets[22].day else { fail("drag back cancelled baseline") }
+            press(.leftMouseDown, 22)
+            press(.leftMouseUp, 22)
             guard canvas.baselineDayForTesting == nil, comparisonLabel.isHidden else {
                 fail("second click on baseline did not cancel")
             }
-            print("GLM_DAILY_TEST click-baseline-toggle: PASS")
+            checkComparisonLayout(false)
+            press(.leftMouseDown, 22)
+            press(.leftMouseUp, 22)
+            exitComparison.performClick(nil)
+            guard canvas.baselineDayForTesting == nil, window.firstResponder === canvas else {
+                fail("exit comparison button did not cancel and restore focus")
+            }
+            verifyPointerFocus("exit comparison")
+            checkComparisonLayout(false)
+            print("GLM_DAILY_TEST click, drag and exit keep focus without a ring: PASS")
         }
         steps.append {
-            _ = window.makeFirstResponder(canvas)
             guard canvas === window.firstResponder else {
                 fail("canvas first responder")
             }
             sendKey(123)   // ←
         }
-        steps.append { verify("key-left", index: 21) }
+        steps.append {
+            verify("key-left", index: 21)
+            guard canvas.focusRingType == .default, !canvas.focusRingMaskBounds.isEmpty else {
+                fail("keyboard focus cue missing after switching back from mouse")
+            }
+        }
         steps.append { sendKey(124) }   // →
         steps.append { sendKey(124) }   // →
         steps.append {
@@ -1931,7 +2087,7 @@ extension AppDelegate {
                 fail("reopened panel did not select latest day")
             }
             print("GLM_DAILY_TEST reopen-selects-latest: PASS")
-            print("GLM daily test: PASS (hover, zero/missing, click/Space baseline, absolute Token delta, today rejection, Esc priority, keyboard, VoiceOver, reopen)")
+            print("GLM daily test: PASS (immediate hover and drag, stable comparison row, zero/missing, click/Space baseline, absolute Token delta, today rejection, Esc priority, keyboard, VoiceOver, reopen)")
             fflush(stdout)
             try? "PASS".write(toFile: "/tmp/glm_daily_test_result.txt", atomically: true, encoding: .utf8)
             exit(0)

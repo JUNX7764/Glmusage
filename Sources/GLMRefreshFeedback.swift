@@ -76,7 +76,7 @@ struct GLMRefreshQuotaBaseline: Equatable {
 
 struct GLMRefreshReceipt: Equatable {
     let text: String
-    let changedWindow: String?
+    let changedWindows: [GLMQuotaWindowKind]
 
     static func comparing(before: GLMRefreshQuotaBaseline, after: GLMRefreshQuotaBaseline,
                           hasFailures: Bool) -> GLMRefreshReceipt? {
@@ -86,14 +86,14 @@ struct GLMRefreshReceipt: Equatable {
         var changes: [GLMRefreshReceipt] = []
         if oldFive.percentText != newFive.percentText {
             changes.append(.init(text: "5H \(oldFive.percentText) → \(newFive.percentText)",
-                                 changedWindow: "5H"))
+                                 changedWindows: [.fiveHour]))
         }
         if oldWeek.percentText != newWeek.percentText {
             changes.append(.init(text: "7D \(oldWeek.percentText) → \(newWeek.percentText)",
-                                 changedWindow: "7D"))
+                                 changedWindows: [.sevenDay]))
         }
         if changes.count == 1 { return changes[0] }
-        return GLMRefreshReceipt(text: changes.isEmpty ? "额度无变化" : "额度已更新", changedWindow: nil)
+        return GLMRefreshReceipt(text: changes.isEmpty ? "额度无变化" : "额度已更新", changedWindows: changes.flatMap(\.changedWindows))
     }
 }
 

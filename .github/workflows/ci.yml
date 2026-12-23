@@ -1,0 +1,31 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-and-test:
+    runs-on: macos-26
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Build
+        run: ./build.sh
+      - name: Offline self-test
+        run: ./GlmUsage.app/Contents/MacOS/GlmUsage --self-test
+      - name: Peak pricing regression
+        run: ./GlmUsage.app/Contents/MacOS/GlmUsage --peak-test
+      - name: Python regression
+        run: python3 -m unittest discover -s tests -p '*_test.py' -v
+      - name: Shell syntax
+        run: bash -n build.sh scripts/update.sh scripts/release.sh
+      - name: Verify signature
+        run: codesign --verify --deep --strict GlmUsage.app
