@@ -147,8 +147,8 @@ case "refreshFeedback":
     let reset = Date(timeIntervalSince1970: 1_800_100_000)
     func baseline(_ connection: UInt64, _ five: Int?, _ week: Int?) -> GLMRefreshQuotaBaseline {
         GLMRefreshQuotaBaseline(connection: connection,
-            fiveHour: five.map { GLMRefreshQuotaWindow(remainingPercent: $0, resetAt: reset) },
-            week: week.map { GLMRefreshQuotaWindow(remainingPercent: $0, resetAt: reset) })
+            fiveHour: five.map { GLMRefreshQuotaWindow(percentText: "\($0)%", resetAt: reset) },
+            week: week.map { GLMRefreshQuotaWindow(percentText: "\($0)%", resetAt: reset) })
     }
     let before = baseline(7, 80, 60)
     check(GLMRefreshReceipt.comparing(before: before, after: baseline(7, 75, 60), hasFailures: false)?.text == "5H 80% → 75%",
