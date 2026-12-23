@@ -23,7 +23,7 @@ struct GLMQuotaComparison: Equatable {
     var fraction: Double { Double(pacePermille) / 1_000 }
     var statusText: String {
         if difference == 0 { return "进度正常" }
-        return difference > 0 ? "节余 \(difference)%" : "超前消耗 \(-difference)%"
+        return "比匀速\(difference > 0 ? "多" : "少") \(abs(difference)) 个百分点"
     }
     var detailText: String { allowanceText + " · " + statusText }
 
@@ -39,7 +39,7 @@ enum GLMQuotaPresentation {
     static func allowanceText(remainingPercent: Int, kind: GLMQuotaWindowKind) -> String? {
         guard (0...100).contains(remainingPercent) else { return nil }
         if remainingPercent == 0 { return "本轮额度已用完" }
-        return "还可用 " + timeText(kind.duration * Double(remainingPercent) / 100)
+        return "折合 " + timeText(kind.duration * Double(remainingPercent) / 100)
     }
 
     static func comparison(percentText: String, pacePermille: Int?, kind: GLMQuotaWindowKind,

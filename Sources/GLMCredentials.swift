@@ -12,51 +12,31 @@ import LocalAuthentication
 // - "enc:v2:os:<sha256(key)前24hex>:<nonce.tag.ciphertext>"（2026-11-11 起 ZCode 自动迁移至此）：
 //   AES-256-GCM，密钥（32 字节，base64url 文本）托管在 login keychain，条目 service 为
 //   "ZCode Credential Encryption"、account 为 credentials.json 路径的 SHA-256 hex；
-//   首次读取由系统弹一次钥匙串授权（点「始终允许」后永久免弹窗）。
+//   交互授权只由用户点击修复触发，持久授权取决于系统与读取组件的签名身份。
 //   "enc:v2:env:" 走 ZCode 进程环境派生密钥，本应用无法获取，保持不支持。
 // 本应用只读取、绝不写入该文件；key 仅存在于内存，不写日志或诊断状态。
 
 // Only this app's dedicated item is accessed; background reads must never prompt.
 enum GLMPlanKeychain {
-    static let service = "com.local.glm-usage.coding-plan"
-    static let account = "api-key"
     typealias ReadResult = GLMKeychainReadResult
-    static func query() -> [String: Any] {
-        [kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: service,
-         kSecAttrAccount as String: account]
-    }
     static func read(interactive: Bool = false) -> ReadResult {
-        var q = query()
-        q[kSecReturnData as String] = true
-        q[kSecMatchLimit as String] = kSecMatchLimitOne
-        GLMKeychainLock.applyQueryInteraction(&q, interactive: interactive)
-        return GLMKeychainLock.withUserInteractionAllowed(interactive: interactive) {
-            var result: CFTypeRef?
-            let status = SecItemCopyMatching(q as CFDictionary, &result)
-            return ReadResult.from(status: status, result: result)
-        } ?? .unavailable
-    }
-    // Called only after the user submits a verified key. Existing items are updated in place;
-    // an access denial never deletes the old item.
-    static func save(_ key: String) -> Bool {
-        GLMKeychainLock.withUserInteractionAllowed(interactive: true) {
-            let q = query()
-            let data = Data(key.utf8)
-            let status = SecItemUpdate(q as CFDictionary, [kSecValueData as String: data] as CFDictionary)
-            if status == errSecSuccess { return true }
-            guard status == errSecItemNotFound else { return false }
-            var item = q
-            item[kSecValueData as String] = data
-            return SecItemAdd(item as CFDictionary, nil) == errSecSuccess
-        } ?? false
+        let reply = GLMKeychainClient.run(interactive ? .unlockPlan : .readPlan)
+        if reply.status == GLMKeychainReply.guardFailed.status { return .unavailable(nil) }
+        return ReadResult.from(status: reply.status, result: reply.data as CFData?)
     }
 
-    // 仅「断开连接」入口调用：用户显式放弃已保存的连接，回退凭据库自动读取。
-    static func delete() -> Bool {
-        GLMKeychainLock.withUserInteractionAllowed(interactive: true) {
-            let status = SecItemDelete(query() as CFDictionary)
-            return status == errSecSuccess || status == errSecItemNotFound
-        } ?? false
+    enum Change { case confirmed, failed, unknown }
+
+    static func save(_ key: String) -> Change {
+        let status = GLMKeychainClient.run(.savePlan, payload: Data(key.utf8)).status
+        if status == GLMKeychainClient.unconfirmedWrite { return .unknown }
+        return status == errSecSuccess ? .confirmed : .failed
+    }
+
+    static func delete() -> Change {
+        let status = GLMKeychainClient.run(.deletePlan).status
+        if status == GLMKeychainClient.unconfirmedWrite { return .unknown }
+        return status == errSecSuccess || status == errSecItemNotFound ? .confirmed : .failed
     }
 }
 
@@ -64,13 +44,8 @@ enum GLMPlanKeychain {
 // 读取；读取结果仅进程内缓存，绝不落盘。后台路径一律 non-interactive（与 GLMPlanKeychain
 // 同一红线：background reads must never prompt），交互式读取只在用户显式解锁时发生。
 enum ZCodeSystemKey {
-    static let service = "ZCode Credential Encryption"
     private static let lock = NSLock()
     private static var cached: Data?
-
-    static func accountHex(forPath path: String) -> String {
-        SHA256.hash(data: Data(path.utf8)).map { String(format: "%02x", $0) }.joined()
-    }
 
     static var isUnlocked: Bool {
         lock.lock(); defer { lock.unlock() }
@@ -83,19 +58,10 @@ enum ZCodeSystemKey {
 
     /// 单次 keychain 查询。interactive=true 时允许系统弹授权框（仅用户显式解锁路径）。
     static func valueData(interactive: Bool) -> Data? {
-        var q: [String: Any] = [kSecClass as String: kSecClassGenericPassword,
-                                kSecAttrService as String: service,
-                                kSecAttrAccount as String: accountHex(forPath: CredStore.credPath),
-                                kSecReturnData as String: true,
-                                kSecMatchLimit as String: kSecMatchLimitOne]
-        GLMKeychainLock.applyQueryInteraction(&q, interactive: interactive)
-        return GLMKeychainLock.withUserInteractionAllowed(interactive: interactive) {
-            var result: CFTypeRef?
-            guard SecItemCopyMatching(q as CFDictionary, &result) == errSecSuccess,
-                  let raw = result as? Data,
-                  let text = String(data: raw, encoding: .utf8), !text.isEmpty else { return nil }
-            return CredStore.base64urlDecode(text)
-        } ?? nil
+        let reply = GLMKeychainClient.run(interactive ? .unlockZCode : .readZCode)
+        guard reply.status == errSecSuccess, let raw = reply.data,
+              let text = String(data: raw, encoding: .utf8), !text.isEmpty else { return nil }
+        return CredStore.base64urlDecode(text)
     }
 
     /// 后台读取：优先进程内缓存，miss 时 non-interactive 查询（成功才缓存；失败不缓存，
@@ -124,55 +90,37 @@ enum CredStore {
         systemKey != nil || ZCodeSystemKey.isUnlocked ? newCredentialMessage : v2LockedMessage
     }
 
-    static let keychainUnavailableMessage = "已保存的套餐连接暂不可用，请重新连接"
-    // A single non-interactive lookup per process avoids repeated Keychain prompts/work.
-    // 独立锁保护进程内缓存读写，持锁期间绝不执行 Keychain 交互或删除调用。
-    private static let savedKeyLock = NSLock()
-    private static var _savedKey: GLMPlanKeychain.ReadResult?
+    static let keychainUnavailableMessage = "暂时无法读取已保存的套餐连接"
+    private static let savedPlan = GLMSavedPlanCache()
 
     private static func readSavedKey() -> GLMPlanKeychain.ReadResult {
-        savedKeyLock.lock()
-        if let cached = _savedKey {
-            savedKeyLock.unlock()
-            return cached
-        }
-        savedKeyLock.unlock()
-        let fresh = GLMPlanKeychain.read(interactive: false)
-        savedKeyLock.lock()
-        if let existing = _savedKey {
-            savedKeyLock.unlock()
-            return existing
-        }
-        _savedKey = fresh
-        savedKeyLock.unlock()
-        return fresh
+        savedPlan.read { GLMPlanKeychain.read(interactive: false) }
     }
 
-    static func useSavedKey(_ key: String) {
-        savedKeyLock.lock()
-        _savedKey = .key(key)
-        savedKeyLock.unlock()
+    /// 只由刷新入口调用，普通状态查询、回调校验和用卡流程不能触发重试。
+    static func retrySavedPlanIfDue(manual: Bool) -> Bool {
+        guard !hasEnvironmentKey else { return false }
+        return savedPlan.retryIfDue(manual: manual) { GLMPlanKeychain.read(interactive: false) }
     }
-    // 仅离线自测清理进程内缓存（绝不触发 Keychain 删除）
-    static func resetSavedKeyCacheForTesting() {
-        savedKeyLock.lock()
-        _savedKey = nil
-        savedKeyLock.unlock()
-    }
+
+    static var savedPlanReadIssue: String? { savedPlan.readIssue }
+    static func useSavedKey(_ key: String) { savedPlan.replace(with: .key(key)) }
+    static func resetSavedKeyCacheForTesting() { savedPlan.replace(with: nil) }
+
     // 断开已保存连接：删除钥匙串条目并回到凭据库自动读取路径（用户显式操作）。
-    static func forgetSavedKey(delete: () -> Bool = GLMPlanKeychain.delete) -> Bool {
-        guard delete() else { return false }
-        savedKeyLock.lock()
-        _savedKey = .missing
-        savedKeyLock.unlock()
-        return true
+    static func forgetSavedKey(delete: () -> GLMPlanKeychain.Change = GLMPlanKeychain.delete) -> GLMPlanKeychain.Change {
+        let outcome = delete()
+        if outcome == .confirmed { savedPlan.replace(with: .missing) }
+        return outcome
+    }
+
+    static func invalidateUnconfirmedPlan() {
+        savedPlan.replace(with: .unavailable(errSecNotAvailable))
     }
     static func unlockSavedKey() -> Bool {
         let result = GLMPlanKeychain.read(interactive: true)
         if case .key = result {
-            savedKeyLock.lock()
-            _savedKey = result
-            savedKeyLock.unlock()
+            savedPlan.replace(with: result)
             return true
         }
         return false
@@ -397,7 +345,7 @@ enum CredStore {
         return nil
     }
 
-    private static func directOAuthHistoryIdentity(record: [String: String], secret: String? = nil, systemKey: Data? = nil) -> String? {
+    static func directOAuthHistoryIdentity(record: [String: String], secret: String? = nil, systemKey: Data? = nil) -> String? {
         let parts = decryptZCodeOAuthRecord(record, secret: secret, systemKey: systemKey)
         guard let token = parts.token?.trimmingCharacters(in: .whitespacesAndNewlines), !token.isEmpty else { return nil }
         guard let jsonString = parts.userInfoJSON, !jsonString.isEmpty,

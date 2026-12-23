@@ -27,6 +27,12 @@ if ! [[ "$SDK_MAJOR" =~ ^[0-9]+$ ]] || [ "$SDK_MAJOR" -lt 26 ]; then
     exit 1
 fi
 
+# 只有可验证双方身份的签名构建才启用凭据服务。无证书的开发环境保留进程内实现。
+SIGNER="$(security find-identity -v -p codesigning 2>/dev/null | awk '/"local-codesign"/ {print $2}' || true)"
+if [ -n "$SIGNER" ] && ! [[ "$SIGNER" =~ ^[0-9A-Fa-f]{40}$ ]]; then
+    echo "错误: local-codesign 签名身份不唯一或不合法" >&2
+    exit 1
+fi
 echo "== 编译 Swift 源码 =="
 # 必须显式指定部署目标：本机 CLT 默认 target 是 macosx28.0（比当前系统 macOS 27 新），
 # 缺省编译出的二进制 minos=28.0 会被 LaunchServices 拒绝（"不能与此版本 macOS 配合使用"）。
@@ -43,6 +49,7 @@ done < <(find "$DIR" -maxdepth 1 -name '*.swift' ! -name 'GlmUsage.swift' -print
 while IFS= read -r source; do
     sources+=("$source")
 done < <(find "$DIR/Sources" -maxdepth 1 -name '*.swift' -print | sort)
+if [ -n "$SIGNER" ]; then sources+=(-D GLM_KEYCHAIN_XPC); fi
 swiftc -O -target arm64-apple-macos13.0 -o "$DIR/GlmUsage-bin" "${sources[@]}"
 
 echo "== 打包 .app =="
@@ -72,15 +79,25 @@ cp "$DIR/scripts/update.sh" "$APP/Contents/Resources/update.sh"
 chmod +x "$APP/Contents/Resources/update.sh"
 
 echo "== 签名 =="
-# 优先用本机稳定身份 local-codesign（自签代码签名证书，密钥在 login keychain）：
-# 钥匙串 ACL 按签名身份判定，证书不变则 app 更新后已授权条目继续可用；
-# ad-hoc 签名的 DR 绑定单次构建 cdhash，每次编译都会使钥匙串授权失效（2026-11-11 实测）。
-# 证书缺失（新机器/CI）时回退 ad-hoc，构建永不因此失败。
-if security find-identity -v -p codesigning 2>/dev/null | grep -q 'local-codesign'; then
-  codesign --force --deep --sign "local-codesign" "$APP"
+if [ -n "$SIGNER" ]; then
+  XPC="$APP/Contents/XPCServices/GlmUsageKeychain.xpc"
+  plutil -insert GLMKeychainSigner -string "$SIGNER" "$APP/Contents/Info.plist"
+  if [ -n "${GLM_SIGNED_KEYCHAIN_SERVICE:-}" ]; then
+    # 允许跨工具链复用上次已核准的签名组件。复用后仍须通过固定指纹与双向签名检查。
+    mkdir -p "$(dirname "$XPC")"
+    ditto "$GLM_SIGNED_KEYCHAIN_SERVICE" "$XPC"
+  else
+    "$DIR/scripts/build-keychain-service.sh" "$XPC" "$SIGNER"
+  fi
+  # 必须由内向外单独签名，外层禁止 --deep 重签已固定的组件。
+  codesign --force --options runtime --sign "$SIGNER" "$APP"
+  if ! "$DIR/scripts/check-keychain-release.sh" "$APP" "$DIR/KeychainService/Release.cdhash"; then
+    if [ -n "${GLM_SIGNED_KEYCHAIN_SERVICE:-}" ]; then exit 1; fi
+    echo "   (仅限开发验证。新组件身份未核准，不要覆盖用户已授权的安装版)" >&2
+  fi
 else
-  echo "   (未找到 local-codesign 证书，回退 ad-hoc；更新后需重新授权钥匙串)"
-  codesign --force --deep --sign - "$APP"
+  echo "   (无 local-codesign，仅开发构建，凭据在应用内读取)"
+  codesign --force --sign - "$APP"
 fi
 codesign --verify --deep --strict "$APP"
 

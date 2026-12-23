@@ -23,9 +23,9 @@ final class GLMStartPlanPreload {
     private var result: LoadResult?
     private var waiters: [(LoadResult) -> Void] = []
 
-    /// 手动套餐与环境变量可能属于其他账号，不读取本机赠送用量。
-    static func forRefresh(now: Date, savedConnection: Bool) -> GLMStartPlanPreload? {
-        guard !savedConnection, !CredStore.hasEnvironmentKey else { return nil }
+    /// 没有同源身份或用户逐对确认时，直接使用服务端数据，不打开本机库。
+    static func forRefresh(now: Date, scope: GLMUsageScope) -> GLMStartPlanPreload? {
+        guard scope.includesLocal else { return nil }
         return GLMStartPlanPreload {
             try GLMStartPlanUsage.load(from: GLMLocalModelStats.Period.thirtyDays.windowStart(now: now), to: now)
         }

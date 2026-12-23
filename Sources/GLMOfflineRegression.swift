@@ -20,6 +20,9 @@ enum GLMOfflineRegression {
             try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
             defer { try? FileManager.default.removeItem(at: root) }
             let now = Date(timeIntervalSince1970: 1_800_000_000)
+            try testResetCardPresentation(now: now)
+            try testFlowDesign()
+            try testUnifiedUsage(root: root)
 
             for flag in ["--preview", "--preview-screenshot", "--preview-update-test", "--preview-quota-history",
                          "--preview-background=solid", "--preview-future"] {
@@ -97,6 +100,9 @@ enum GLMOfflineRegression {
                        && GLMRefreshReceipt.comparing(before: receiptBefore,
                        after: receiptBaseline(3, 75, 60), hasFailures: true) == nil,
                        "receipt must require same connection, valid windows and no failures")
+            try expect(GLMRefreshReceipt.comparing(before: receiptBefore,
+                       after: receiptBaseline(3, 75, 55), hasFailures: false)?.changedWindows == [.fiveHour, .sevenDay],
+                       "both changed percentages must be emphasized")
             let sensitiveFailure = GLMRefreshFailureItem(category: "5H 额度",
                 error: "Authorization: Bearer fixture-secret", lastSuccess: "12:00")
             let ordinaryFailure = GLMRefreshFailureItem(category: "MCP", error: "模拟失败", lastSuccess: nil)
@@ -295,8 +301,8 @@ enum GLMOfflineRegression {
             let calendar = Calendar.current
             let todayStart = calendar.startOfDay(for: now)
             let yesterdayStart = calendar.date(byAdding: .day, value: -1, to: todayStart)!
-            let sevenStart = now.addingTimeInterval(-7 * 86_400)
-            let thirtyStart = now.addingTimeInterval(-30 * 86_400)
+            let sevenStart = GLMLocalModelStats.Period.sevenDays.windowStart(now: now)
+            let thirtyStart = GLMLocalModelStats.Period.thirtyDays.windowStart(now: now)
             func insertUsage(_ id: Int, _ date: Date, _ provider: String, _ model: String,
                              _ status: String, _ reported: String, _ computed: Int) throws {
                 let sql = """
@@ -338,8 +344,8 @@ enum GLMOfflineRegression {
             try expect(mergedDays[0].tokens == 220 && mergedDays[1].tokens == nil,
                        "Start Plan daily merge lost a day or fabricated complete missing data")
             let oldestDay = calendar.startOfDay(for: thirtyStart)
-            try expect(startPlan.merging([GLMDayBucket(day: oldestDay, tokens: 0)])[0].tokens == 400,
-                       "Start Plan day chart lost the partial rolling window's full natural day")
+            try expect(startPlan.merging([GLMDayBucket(day: oldestDay, tokens: 0)])[0].tokens == 0,
+                       "start of a 30-day calendar window included the preceding day")
             let missingStartPlan = try GLMStartPlanUsage.load(from: thirtyStart, to: now,
                 databasePath: root.appendingPathComponent("missing.sqlite").path)
             try expect(missingStartPlan.records.isEmpty, "missing optional ZCode database was rejected")
@@ -371,7 +377,7 @@ enum GLMOfflineRegression {
                 CREATE TABLE model_usage (id INTEGER PRIMARY KEY, started_at INTEGER, model_id TEXT, status TEXT,
                     cancelled_by_user INTEGER, output_tokens INTEGER, first_token_at INTEGER, completed_at INTEGER,
                     time_to_first_token_ms INTEGER, input_tokens INTEGER,
-                    cache_read_input_tokens INTEGER, cache_creation_input_tokens INTEGER);
+                    cache_read_input_tokens INTEGER, cache_creation_input_tokens INTEGER, provider_id TEXT);
                 """, nil, nil, nil) == SQLITE_OK, "cannot create local stats table")
             func insertStats(_ id: Int, _ startedAt: Date, _ model: String, _ status: String, _ cancelled: Int,
                              _ output: Int, _ firstToken: Date?, _ completed: Date?, _ ttft: Int?,
@@ -380,7 +386,7 @@ enum GLMOfflineRegression {
                 let sql = """
                     INSERT INTO model_usage VALUES (\(id), \(Int64(startedAt.timeIntervalSince1970 * 1000)),
                         '\(model)', '\(status)', \(cancelled), \(output), \(ms(firstToken)), \(ms(completed)),
-                        \(ttft.map(String.init) ?? "NULL"), \(input), \(cacheRead), \(cacheCreation));
+                        \(ttft.map(String.init) ?? "NULL"), \(input), \(cacheRead), \(cacheCreation), 'account:bigmodel-start-plan');
                     """
                 try expect(sqlite3_exec(statsFixtureDB, sql, nil, nil, nil) == SQLITE_OK,
                            "cannot insert local stats row \(id)")
@@ -461,17 +467,17 @@ enum GLMOfflineRegression {
                        && todayStats.overall?.cacheReadTokens == 1528
                        && todayStats.overall?.cacheHitRate == 1528.0 / 286_210.0,
                        "overall cache hit rate must be the all-model weighted ratio")
-            let sevenStats = try GLMLocalModelStats.load(from: now.addingTimeInterval(-7 * 86_400), to: now,
+            let sevenStats = try GLMLocalModelStats.load(from: GLMLocalModelStats.Period.sevenDays.windowStart(now: now), to: now,
                                                          databasePath: statsPath, calendar: calendar)
             let boundarySeven = sevenStats.rows.first { $0.name == "boundary-model" }
             // 10b. 滚动 7 天窗含昨日尾行（todayStart−1ms）：两行 30tok/1500ms → 20.0，TTFT 均值 150ms
             try expect(boundarySeven?.requests == 2 && boundarySeven?.decodeSamples == 2
                        && boundarySeven?.decodeTps == 20 && boundarySeven?.avgTtftMs == 150,
                        "rolling 7-day window lost the previous day's tail")
-            // 11. 单次 SQL 扫描批量读三周期（生产 refreshLocalModelStats 路径）：与逐周期独立 load
+            // 11. 单次 SQL 扫描批量读三周期（生产 planWindows 路径）：与逐周期独立 load
             //     逐字节一致（同库同查询同累计，口径红线）
             let batchedStats = try GLMLocalModelStats.loadAll(now: now, databasePath: statsPath, calendar: calendar)
-            let thirtyStats = try GLMLocalModelStats.load(from: now.addingTimeInterval(-30 * 86_400), to: now,
+            let thirtyStats = try GLMLocalModelStats.load(from: GLMLocalModelStats.Period.thirtyDays.windowStart(now: now), to: now,
                                                           databasePath: statsPath, calendar: calendar)
             try expect(batchedStats.count == 3 && batchedStats[.today] == todayStats
                        && batchedStats[.sevenDays] == sevenStats && batchedStats[.thirtyDays] == thirtyStats,
@@ -485,13 +491,13 @@ enum GLMOfflineRegression {
                 CREATE TABLE model_usage (id INTEGER PRIMARY KEY, started_at INTEGER, model_id TEXT, status TEXT,
                     cancelled_by_user INTEGER, output_tokens INTEGER, first_token_at INTEGER, completed_at INTEGER,
                     time_to_first_token_ms INTEGER, input_tokens INTEGER,
-                    cache_read_input_tokens INTEGER, cache_creation_input_tokens INTEGER);
+                    cache_read_input_tokens INTEGER, cache_creation_input_tokens INTEGER, provider_id TEXT);
                 """, nil, nil, nil) == SQLITE_OK, "cannot create multi-period stats table")
             func insertMulti(_ id: Int, _ startedAt: Date, _ model: String, _ output: Int, _ input: Int) throws {
                 let ts = Int64(startedAt.timeIntervalSince1970 * 1000)
                 let sql = """
                     INSERT INTO model_usage VALUES (\(id), \(ts), '\(model)', 'completed', 0, \(output),
-                        \(ts), \(ts + 1000), 500, \(input), \(input / 2), 0);
+                        \(ts), \(ts + 1000), 500, \(input), \(input / 2), 0, 'account:bigmodel-start-plan');
                     """
                 try expect(sqlite3_exec(multiPeriodDB, sql, nil, nil, nil) == SQLITE_OK, "cannot insert multi-period row \(id)")
             }
@@ -532,9 +538,9 @@ enum GLMOfflineRegression {
                 CREATE TABLE model_usage (id INTEGER PRIMARY KEY, started_at INTEGER, model_id TEXT, status TEXT,
                     cancelled_by_user INTEGER, output_tokens INTEGER, first_token_at INTEGER, completed_at INTEGER,
                     time_to_first_token_ms INTEGER, input_tokens INTEGER,
-                    cache_read_input_tokens INTEGER, cache_creation_input_tokens INTEGER);
-                INSERT INTO model_usage VALUES (1, \(overallNilMs), 'm-x', 'completed', 0, 0, NULL, NULL, NULL, 80, 0, 0),
-                                               (2, \(overallNilMs), 'm-y', 'completed', 0, 0, NULL, NULL, NULL, 40, 0, 0);
+                    cache_read_input_tokens INTEGER, cache_creation_input_tokens INTEGER, provider_id TEXT);
+                INSERT INTO model_usage VALUES (1, \(overallNilMs), 'm-x', 'completed', 0, 0, NULL, NULL, NULL, 80, 0, 0, 'account:bigmodel-start-plan'),
+                                               (2, \(overallNilMs), 'm-y', 'completed', 0, 0, NULL, NULL, NULL, 40, 0, 0, 'account:bigmodel-start-plan');
                 """, nil, nil, nil) == SQLITE_OK, "cannot seed overall-nil fixture")
             let overallNilStats = try GLMLocalModelStats.load(from: todayStart, to: now, databasePath: overallNilPath, calendar: calendar)
             try expect(overallNilStats.rows.allSatisfy { $0.cacheHitRate == nil }
@@ -1190,15 +1196,15 @@ enum GLMOfflineRegression {
 
                 let saved = GLMQuotaPresentation.comparison(
                     percentText: "82%", pacePermille: 600, kind: .fiveHour, resetPhase: .scheduled)
-                try expect(saved?.difference == 22 && saved?.detailText == "还可用 4 小时 6 分 · 节余 22%",
+                try expect(saved?.difference == 22 && saved?.detailText == "折合 4 小时 6 分 · 比匀速多 22 个百分点",
                            "five-hour allowance and savings")
                 let ahead = GLMQuotaPresentation.comparison(
                     percentText: "32%", pacePermille: 500, kind: .sevenDay, resetPhase: .scheduled)
-                try expect(ahead?.difference == -18 && ahead?.detailText == "还可用 2 天 6 小时 · 超前消耗 18%",
+                try expect(ahead?.difference == -18 && ahead?.detailText == "折合 2 天 6 小时 · 比匀速少 18 个百分点",
                            "seven-day allowance and ahead consumption")
                 try expect(GLMQuotaPresentation.comparison(
                     percentText: "50%", pacePermille: 500, kind: .fiveHour,
-                    resetPhase: .scheduled)?.detailText == "还可用 2 小时 30 分 · 进度正常",
+                    resetPhase: .scheduled)?.detailText == "折合 2 小时 30 分 · 进度正常",
                            "normal pace and hour/minute rounding")
                 try expect(GLMQuotaPresentation.comparison(
                     percentText: "<1%", pacePermille: 600, kind: .fiveHour, resetPhase: .scheduled) == nil
@@ -1292,7 +1298,7 @@ enum GLMOfflineRegression {
             try expect(baseSnapshot != dataSnapshot && !baseSnapshot.containsStructuralChange(to: dataSnapshot),
                        "footer delayed-busy state captured")
             dataSnapshot = baseSnapshot
-            dataSnapshot.refreshReceipt = GLMRefreshReceipt(text: "额度无变化", changedWindow: nil)
+            dataSnapshot.refreshReceipt = GLMRefreshReceipt(text: "额度无变化", changedWindows: [])
             try expect(baseSnapshot != dataSnapshot && !baseSnapshot.containsStructuralChange(to: dataSnapshot),
                        "footer refresh receipt captured")
             dataSnapshot = baseSnapshot
@@ -1637,7 +1643,7 @@ enum GLMOfflineRegression {
             try expect(GLMQuotaHistoryContext.oauth(userInfoId: "fixture-acct-1") == GLMQuotaHistoryContext.oauth(userInfoId: "fixture-acct-1"), "同 id 分区稳定（token 轮换不碎裂）")
             var savedFixture = "old"
             var calls = 0
-            let saveFixture: (String) -> Bool = { candidate in calls += 1; savedFixture = candidate; return true }
+            let saveFixture: (String) -> GLMPlanKeychain.Change = { candidate in calls += 1; savedFixture = candidate; return .confirmed }
             let invalidOutcome = GLMPlanConnection.commit(UsageData(), key: "new", save: saveFixture)
             try expect(invalidOutcome == .invalid && calls == 0 && savedFixture == "old", "invalid key changed saved key")
             let validQuota = Fetcher.parseQuota(["limits": [
@@ -1645,7 +1651,8 @@ enum GLMOfflineRegression {
                 ["type": "CREDIT_LIMIT", "unit": 6, "number": 1, "usage": 10, "currentValue": 1, "remaining": 9, "percentage": 10]
             ]], error: nil, now: Date())
             if validQuota.fiveHour != nil && validQuota.week != nil {
-                try expect(GLMPlanConnection.commit(validQuota, key: "new", save: { _ in false }) == .saveFailed && savedFixture == "old", "failed save changed saved key")
+                try expect(GLMPlanConnection.commit(validQuota, key: "new", save: { _ in .failed }) == .saveFailed && savedFixture == "old", "failed save changed saved key")
+                try expect(GLMPlanConnection.commit(validQuota, key: "new", save: { _ in .unknown }) == .unknown, "unconfirmed save lost")
                 try expect(GLMPlanConnection.commit(validQuota, key: "new", save: saveFixture) == .connected && savedFixture == "new", "verified key not saved")
             } else { throw Failure(description: "quota connection fixture invalid") }
             let syntheticURL = "https://example.invalid/test"
@@ -2001,11 +2008,11 @@ enum GLMOfflineRegression {
             do {
                 defer { CredStore.resetSavedKeyCacheForTesting() }
                 CredStore.useSavedKey("fixture-concurrent-key-0")
-                try expect(!CredStore.forgetSavedKey(delete: { false }), "failed disconnect reported success")
+                try expect(CredStore.forgetSavedKey(delete: { .failed }) == .failed, "failed disconnect reported success")
                 if ProcessInfo.processInfo.environment[CredStore.envKey] == nil {
                     try expect(CredStore.isSavedKeyActive, "failed disconnect discarded cached connection")
                 }
-                try expect(CredStore.forgetSavedKey(delete: { true }) && !CredStore.isSavedKeyActive,
+                try expect(CredStore.forgetSavedKey(delete: { .confirmed }) == .confirmed && !CredStore.isSavedKeyActive,
                            "successful disconnect left cached connection")
                 CredStore.useSavedKey("fixture-concurrent-key-0")
                 var concurrentNeedsUnlockSeen = false
@@ -2253,5 +2260,149 @@ enum GLMOfflineRegression {
             fputs("GlmUsage --self-test: FAIL: \(error)\n", stderr)
             return 1
         }
+    }
+}
+
+extension GLMOfflineRegression {
+    private static func testFlowDesign() throws {
+        let name = "GLMDesignTests.\(UUID().uuidString)"
+        guard let prefs = UserDefaults(suiteName: name) else { throw Failure(description: "flow test preferences") }
+        defer { prefs.removePersistentDomain(forName: name) }
+        try expect(GLMPanelDesign.load(from: prefs) == .flow && GLMPanelDesign.preview(["--preview"]) == .flow,
+                   "new installations and previews open flow")
+        var previous = GLMPanelLayout.default
+        previous.setVisible(false, for: .mcp)
+        previous.setVisible(false, for: .quota)
+        previous.setVisible(false, for: .daily)
+        previous.move(.usage, to: 0)
+        previous.toggleSection(.daily)
+        previous.save(to: prefs)
+        try expect(GLMPanelDesign.load(from: prefs) == .flow && previous.flowSeed == previous,
+                   "upgrades keep custom order, visibility and explicit folding")
+        var upgraded = GLMPanelSnapshot()
+        upgraded.design = GLMPanelDesign.load(from: prefs)
+        upgraded.layout = .decode(prefs.data(forKey: GLMPanelDesign.flowLayoutKey),
+                                  fallback: GLMPanelLayout.load(from: prefs).flowSeed)
+        upgraded.structure.dailyExpanded = upgraded.layout.expandedSections.contains(.daily)
+        try expect(upgraded.displayedCards == [.quota, .peak, .daily, .resetCards] && upgraded.showsExpandedDaily
+                   && upgraded.offersFlowDetails, "upgrade must show the overview even with hidden and folded cards")
+        upgraded.flowDetails = true
+        try expect(upgraded.displayedCards == previous.visibleOrder && !upgraded.showsExpandedDaily
+                   && upgraded.layout == previous, "upgraded details keep the old layout")
+        for design in GLMPanelDesign.allCases {
+            prefs.set(design.rawValue, forKey: GLMPanelDesign.defaultsKey)
+            try expect(GLMPanelDesign.load(from: prefs) == design, "explicit design should persist")
+        }
+        prefs.set("unknown", forKey: GLMPanelDesign.defaultsKey)
+        try expect(GLMPanelDesign.load(from: prefs) == .flow, "unsupported design falls back to flow")
+        var flow = GLMPanelLayout.flowDefault
+        flow.toggleDetail(.speed)
+        flow.save(to: prefs, key: GLMPanelDesign.flowLayoutKey)
+        try expect(GLMPanelLayout.load(from: prefs) == previous &&
+                   GLMPanelLayout.decode(prefs.data(forKey: GLMPanelDesign.flowLayoutKey)) == flow,
+                   "flow must not overwrite classic layout")
+        var state = GLMPanelSnapshot()
+        state.design = .flow
+        state.layout = .flowDefault
+        let compact: [GLMPanelCardID] = [.quota, .peak, .daily, .resetCards]
+        try expect(state.displayedCards == compact && !flow.expandedSections.contains(.history),
+                   "summary and collapsed history")
+        var detail = state
+        detail.flowDetails = true
+        try expect(state.containsStructuralChange(to: detail) && detail.displayedCards == detail.layout.visibleOrder
+                   && state.layout == detail.layout, "details are transient and restore full order")
+        var reordered = detail
+        reordered.layout.move(.peak, to: 5)
+        reordered.layout.setVisible(false, for: .mcp)
+        let inline = GLMFlowSurface(.peak, snapshot: reordered)
+        try expect(inline.kind == .section && inline.rule && reordered.drawsSectionRule(before: .speed),
+                   "a reordered peak row needs the body surface and both dividers")
+        reordered.flowDetails = false
+        try expect(GLMFlowSurface(.peak, snapshot: reordered).kind == .attachedPeak
+                   && !reordered.drawsSectionRule(before: .daily), "overview uses displayed order")
+        reordered.flowDetails = true
+        reordered.layout.setVisible(false, for: .quota)
+        reordered.layout.move(.peak, to: 0)
+        let first = GLMFlowSurface(.peak, snapshot: reordered)
+        try expect(first.kind == .section && !first.rule && reordered.drawsSectionRule(before: .daily),
+                   "no leading rule or quota colors when quota is hidden")
+        try testFlowCardSurfaces()
+        state.structure.dailyExpanded = false
+        try expect(state.displayedCards == compact && state.showsExpandedDaily, "overview ignores folding")
+        state.layout.setVisible(false, for: .quota)
+        try expect(state.offersFlowDetails && state.displayedCards == compact, "quota hidden in details only")
+        for id in GLMPanelCardID.allCases { state.layout.setVisible(id == .quota, for: id) }
+        try expect(!state.offersFlowDetails && state.displayedCards == [.quota, .daily], "no empty disclosure")
+        state.layout.setVisible(false, for: .quota)
+        state.flowDetails = true
+        try expect(state.offersFlowDetails && state.displayedCards.isEmpty, "can leave empty details")
+        state.flowDetails = false
+        state.design = .classic
+        try expect(!state.offersFlowDetails && state.displayedCards.isEmpty && !state.showsExpandedDaily,
+                   "classic respects hidden and folded cards")
+        var changed = detail
+        changed.usage.today.totalCallsText = "31"
+        try expect(changed.cardDiffers(from: detail, id: .daily) && changed.flowTodayCalls == "31 次调用",
+                   "today's calls must refresh the chart")
+        changed.usage.today.errorLine = "unknown"
+        try expect(changed.flowTodayCalls == nil, "do not show stale calls")
+        changed = detail
+        changed.flowPeakExpanded.toggle()
+        try expect(!changed.containsStructuralChange(to: detail) && changed.cardDiffers(from: detail, id: .peak)
+                   && !changed.cardDiffers(from: detail, id: .quota), "peak only redraws its own section")
+        changed.design = .classic
+        try expect(changed.containsStructuralChange(to: detail), "switching designs must install new chrome")
+        var window = state.quota.fiveHour
+        try expect(window.flowPower == 0, "unknown reading is neutral")
+        window.bandPercent = 0; window.barFill = 0
+        try expect(window.flowPower > 0, "exhaustion is distinct from unknown")
+        window.bandPercent = 100; window.barFill = 200
+        try expect(window.flowPower == 1, "full power")
+        window.muted = true
+        try expect(window.flowPower == 0, "unverified reading is neutral")
+        let mode = GLMPreviewMode(arguments: ["--preview-flow-test"])
+        try expect(mode.enabled && mode.autoOpen && mode.testingPopover, "native flow regression must stay offline")
+        print("GLM flow defaults, upgrade, layout isolation, snapshot and freshness: PASS")
+    }
+
+    /// 逐一覆盖九张卡的显隐组合。移动额度、隐藏前卡或收起明细后都要按实际顺序重新取色。
+    private static func testFlowCardSurfaces() throws {
+        let ids = GLMPanelCardID.allCases
+        var moved = GLMPanelLayout.flowDefault
+        moved.move(.usage, to: 0)
+        var split = moved
+        split.move(.peak, to: 5)
+        for order in [GLMPanelLayout.flowDefault, moved, split] {
+            for mask in 0..<(1 << ids.count) {
+                var s = GLMPanelSnapshot()
+                s.design = .flow
+                s.layout = order
+                for (bit, id) in ids.enumerated() { s.layout.setVisible(mask & (1 << bit) != 0, for: id) }
+                for details in [false, true] {
+                    s.flowDetails = details
+                    let cards = s.displayedCards
+                    var overview: [GLMPanelCardID] = [.quota]
+                    if s.layout.isVisible(.peak) { overview.append(.peak) }
+                    overview.append(.daily)
+                    if s.layout.isVisible(.resetCards) { overview.append(.resetCards) }
+                    try expect(cards == (details ? s.layout.visibleOrder : overview), "incorrect flow cards")
+                    let top = cards.first == .quota
+                    let joined = top && cards.dropFirst().first == .peak
+                    for (index, id) in cards.enumerated() {
+                        let surface = GLMFlowSurface(id, snapshot: s)
+                        let kind: GLMFlowSurface.Kind = top && index == 0 ? .quota
+                            : joined && index == 1 ? .attachedPeak : .section
+                        let firstBody = top && index == (joined ? 2 : 1)
+                        try expect(surface.kind == kind && surface.rule == (index > 0 && !firstBody),
+                                   "flow surface or divider: \(id) in \(cards)")
+                    }
+                }
+            }
+        }
+        var notice = GLMPanelSnapshot()
+        notice.design = .flow
+        notice.updateButtonVisible = true
+        try expect(!notice.hasFlowQuotaHeader && !notice.peakFollowsQuota, "banner separates quota from header")
+        print("GLM flow surfaces: PASS (512 visibility masks, 3 orders, overview and details)")
     }
 }

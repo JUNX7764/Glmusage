@@ -8,6 +8,7 @@ enum StackImage {
         let label: String
         let value: String
         let remaining: Double?
+        var muted = false
     }
 
     // 纯几何：badge（峰谷/过期 emoji）挂在文本列左侧向左突出，两行正文从同一 x 起左对齐（5H/7D 对齐）
@@ -31,12 +32,12 @@ enum StackImage {
         ])
         result.append(NSAttributedString(string: line.value, attributes: [
             .font: font,
-            .foregroundColor: GLMRemainingColor.color(line.remaining)
+            .foregroundColor: line.muted ? NSColor.secondaryLabelColor : GLMRemainingColor.color(line.remaining)
         ]))
         return result
     }
 
-    static func make(line1: Line, line2: Line, appearance: NSAppearance? = nil) -> NSImage {
+    static func make(line1: Line, line2: Line, appearance: NSAppearance? = nil, expiringCard: Bool = false) -> NSImage {
         let font = NSFont.monospacedDigitSystemFont(ofSize: 10.0, weight: .semibold)
         let s1 = attributed(line1, font: font)
         let s2 = attributed(line2, font: font)
@@ -45,16 +46,23 @@ enum StackImage {
         let b2 = line2.badge.isEmpty ? nil : NSAttributedString(string: line2.badge, attributes: badgeAttrs)
         let g = geometry(badge1Width: b1?.size().width ?? 0, badge2Width: b2?.size().width ?? 0,
                          text1Width: s1.size().width, text2Width: s2.size().width)
+        // 票券只在有已核实的临期卡时占宽，独占一列，不叠在高峰或过期警示上。
+        let extra: CGFloat = expiringCard ? 16 : 0
         let draw = {
+            if expiringCard {
+                let symbol = NSImage(systemSymbolName: "ticket.fill", accessibilityDescription: nil)?
+                    .withSymbolConfiguration(.init(paletteColors: [.systemOrange]))
+                symbol?.draw(in: NSRect(x: 1, y: 5, width: 14, height: 11))
+            }
             // badge1（峰谷 🔥/过期 ⚠️）挂在两行之间而非钉在 5H 行：emoji 墨迹高 12pt（文字仅 7pt），
             // 原先 y=10.5 会顶着画布上缘（墨迹 11..21）。y=5.5 墨迹带 ≈6..18，中心 12 与两行墨迹块
             // 中心（3.5..20.5 的中点）重合，底缘略高于 7D 行；⚠️ 单独出现时同样居中，语义由 toolTip/status.json 承载
-            if let x = g.badge1X { b1?.draw(at: NSPoint(x: x, y: 5.5)) }
-            if let x = g.badge2X { b2?.draw(at: NSPoint(x: x, y: 0.5)) }
-            s1.draw(at: NSPoint(x: g.textX, y: 10.5))
-            s2.draw(at: NSPoint(x: g.textX, y: 0.5))
+            if let x = g.badge1X { b1?.draw(at: NSPoint(x: x + extra, y: 5.5)) }
+            if let x = g.badge2X { b2?.draw(at: NSPoint(x: x + extra, y: 0.5)) }
+            s1.draw(at: NSPoint(x: g.textX + extra, y: 10.5))
+            s2.draw(at: NSPoint(x: g.textX + extra, y: 0.5))
         }
-        let img = NSImage(size: NSSize(width: ceil(g.width), height: 21), flipped: false) { _ in
+        let img = NSImage(size: NSSize(width: ceil(g.width) + extra, height: 21), flipped: false) { _ in
             // 正常时不钉死绘制外观，由系统按每条菜单栏各自解析动态颜色，兼容双屏不同底色。
             // 显式外观仅供离线像素测试使用，生产渲染始终跟随菜单栏自身外观。
             if let appearance = appearance {

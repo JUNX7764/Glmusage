@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "https://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+    <key>CFBundleIdentifier</key><string>com.local.glm-usage.keychain</string>
+    <key>CFBundleName</key><string>GlmUsageKeychain</string>
+    <key>CFBundleDisplayName</key><string>GlmUsage 钥匙串服务</string>
+    <key>CFBundleExecutable</key><string>GlmUsageKeychain</string>
+    <key>CFBundlePackageType</key><string>XPC!</string>
+    <key>CFBundleVersion</key><string>1</string>
+    <key>CFBundleShortVersionString</key><string>1.0</string>
+    <key>LSMinimumSystemVersion</key><string>13.0</string>
+    <key>XPCService</key><dict>
+        <key>ServiceType</key><string>Application</string>
+        <!-- 与调用者共享登录会话，使用户点击修复后系统可以呈现授权界面。 -->
+        <key>JoinExistingSession</key><true/>
+        <key>RunLoopType</key><string>dispatch_main</string>
+    </dict>
+</dict></plist>
