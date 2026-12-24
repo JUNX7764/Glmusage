@@ -76,6 +76,16 @@ extension AppDelegate {
                 guard let card = panelCardView(id), card.bounds.height > 1, card.flow != nil,
                       abs(card.bounds.width - panelRoot.bounds.width) < 1 else { fail("section \(id)") }
             }
+            for (role, height) in [("fiveHour", 7), ("sevenDay", 6)] {
+                let bar: GLMQuotaBar = view("GLMRole.quota.\(role)")
+                let box = frame(bar)
+                guard abs(box.minX - 21) < 0.5, abs(box.maxX - (panelContentWidth - 21)) < 0.5,
+                      box.height == 22, bar.trackFrame.width == box.width, bar.trackFrame.height == CGFloat(height),
+                      let marker = bar.markerFrame, marker.size == CGSize(width: 4, height: 16),
+                      marker.midY == bar.trackFrame.midY, bar.bounds.contains(marker) else {
+                    fail("flow quota geometry \(role) \(box), \(bar.trackFrame), \(String(describing: bar.markerFrame))")
+                }
+            }
         }
 
         let summaryOrder: [GLMPanelCardID] = [.quota, .peak, .daily, .resetCards]
@@ -95,6 +105,11 @@ extension AppDelegate {
         guard window.firstResponder === five, five.showsDetail,
               reset.stringValue == time, five.dotCountForTesting == 4, seven.dotCountForTesting == 6 else {
             fail("Tab to 5H without losing reset")
+        }
+        if let gap = five.comparisonGapFrameForTesting {
+            guard let marker = five.markerFrame, gap.height == 2, marker.minY - gap.maxY == 1 else {
+                fail("flow comparison line clearance")
+            }
         }
         key(48, "\t")
         guard window.firstResponder === seven, seven.showsDetail else { fail("Tab to week") }
@@ -245,6 +260,7 @@ extension AppDelegate {
         guard panelCardView(.quota)?.flow?.kind == .section, panelCardView(.quota)?.flow?.rule == true,
               panelCardView(.peak)?.flow?.kind == .section, panelCardView(.daily)?.flow?.rule == true,
               findPanelView(panelRoot, identifier: "GLMRole.flow.mark") == nil else { fail("quota in body") }
+        verifyGeometry()
         let weekBar: GLMQuotaBar = view("GLMRole.quota.sevenDay")
         let credit: NSTextField = view("GLMRole.quota.sevenDay.balance")
         let originalBalance = credit.stringValue

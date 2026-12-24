@@ -248,7 +248,11 @@ extension GLMPanelSnapshot.QuotaCard.Window {
 final class GLMQuotaBar: NSView {
     enum Style { case classic, flowHeader, flowBody }
     private let style: Style
-    private var barHeight: CGFloat { style == .classic ? 8 : (kind == .fiveHour ? 7 : 6) }
+    private var isFlow: Bool { style != .classic }
+    private var barHeight: CGFloat {
+        guard isFlow else { return 8 }
+        return kind == .fiveHour ? ExplorerQuotaBarMetrics.primaryHeight : ExplorerQuotaBarMetrics.secondaryHeight
+    }
     private let remaining: Double?
     private let pacePermille: Int?
     private let kind: GLMQuotaWindowKind
@@ -259,23 +263,28 @@ final class GLMQuotaBar: NSView {
     private(set) var showsDetail = false
     var onInteraction: ((Bool) -> Void)?
 
-    var dotCountForTesting: Int { kind.divisions - 1 }
-    var visibleDotFramesForTesting: [CGRect] {
-        let track = NSRect(x: 0, y: bounds.midY - barHeight / 2,
-                           width: bounds.width, height: barHeight)
-        let marker = pacePermille.flatMap {
+    var trackFrame: CGRect {
+        CGRect(x: 0, y: bounds.midY - barHeight / 2, width: bounds.width, height: barHeight)
+    }
+    var markerFrame: CGRect? {
+        pacePermille.flatMap {
             GLMQuotaBarGeometry.markerFrame(width: bounds.width, barY: bounds.minY,
-                                            height: bounds.height, pacePermille: $0)
+                                            height: bounds.height, pacePermille: $0, flow: isFlow)
         }
-        return GLMQuotaBarGeometry.dotFrames(in: track, divisions: kind.divisions).filter {
+    }
+    private func visibleDots(avoiding marker: CGRect?) -> [CGRect] {
+        GLMQuotaBarGeometry.dotFrames(in: trackFrame, divisions: kind.divisions, flow: isFlow).filter {
             !GLMQuotaBarGeometry.dot($0, collidesWith: marker)
         }
     }
-
-    var comparisonGapFrameForTesting: CGRect? {
+    private var comparisonGapFrame: CGRect? {
         GLMQuotaBarGeometry.comparisonGapFrame(width: bounds.width, remaining: remaining,
-                                               pacePermille: pacePermille, showsDetail: showsDetail)
+                                               pacePermille: pacePermille, showsDetail: showsDetail, flow: isFlow)
     }
+
+    var dotCountForTesting: Int { kind.divisions - 1 }
+    var visibleDotFramesForTesting: [CGRect] { visibleDots(avoiding: markerFrame) }
+    var comparisonGapFrameForTesting: CGRect? { comparisonGapFrame }
 
     init(name: String, window: GLMPanelSnapshot.QuotaCard.Window, style: Style = .classic) {
         self.style = style
@@ -286,7 +295,7 @@ final class GLMQuotaBar: NSView {
         detailText = window.interactionDetail
         super.init(frame: .zero)
         translatesAutoresizingMaskIntoConstraints = false
-        heightAnchor.constraint(equalToConstant: style == .classic ? 14 : 18).isActive = true
+        heightAnchor.constraint(equalToConstant: isFlow ? ExplorerQuotaBarMetrics.canvasHeight : 14).isActive = true
         focusRingType = .default
         toolTip = style != .classic ? nil : window.barHint + (detailText == nil ? "" : "；悬停或 Tab 聚焦查看匀速折算详情")
         setAccessibilityElement(true)
@@ -326,7 +335,7 @@ final class GLMQuotaBar: NSView {
     override func draw(_ dirtyRect: NSRect) {
         let onHeader = style == .flowHeader
         let radius = barHeight / 2
-        let track = NSRect(x: 0, y: bounds.midY - radius, width: bounds.width, height: barHeight)
+        let track = trackFrame
         (onHeader ? NSColor.white.withAlphaComponent(0.23) : NSColor.labelColor.withAlphaComponent(0.12)).setFill()
         NSBezierPath(roundedRect: track, xRadius: radius, yRadius: radius).fill()
         var fill = track
@@ -349,17 +358,13 @@ final class GLMQuotaBar: NSView {
             }
         }
 
-        let marker = pacePermille.flatMap {
-            GLMQuotaBarGeometry.markerFrame(width: bounds.width, barY: bounds.minY,
-                                            height: bounds.height, pacePermille: $0)
-        }
+        let marker = markerFrame
         let dark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
         let trackDot = onHeader ? NSColor.white.withAlphaComponent(0.74)
             : (dark ? NSColor.white : NSColor.black).withAlphaComponent(0.35)
         let fillDot = onHeader ? GLMFlowPalette.base.withAlphaComponent(0.75)
             : (dark ? NSColor.black : NSColor.white).withAlphaComponent(0.55)
-        for dot in GLMQuotaBarGeometry.dotFrames(in: track, divisions: kind.divisions)
-        where !GLMQuotaBarGeometry.dot(dot, collidesWith: marker) {
+        for dot in visibleDots(avoiding: marker) {
             trackDot.setFill()
             NSBezierPath(ovalIn: dot).fill()
             guard remaining != nil,
@@ -372,18 +377,24 @@ final class GLMQuotaBar: NSView {
             NSGraphicsContext.current?.restoreGraphicsState()
         }
 
-        if let gap = GLMQuotaBarGeometry.comparisonGapFrame(
-            width: bounds.width, remaining: remaining, pacePermille: pacePermille, showsDetail: showsDetail) {
+        if let gap = comparisonGapFrame {
             (onHeader ? windowSnapshot.flowDeltaTint : windowSnapshot.detailColor).setFill()
-            backingAlignedRect(gap, options: .alignAllEdgesNearest).fill()
+            let line = backingAlignedRect(gap, options: .alignAllEdgesNearest)
+            if isFlow {
+                let cap = min(line.width, line.height) / 2
+                NSBezierPath(roundedRect: line, xRadius: cap, yRadius: cap).fill()
+            } else {
+                line.fill()
+            }
         }
 
-        // 窗口背景色描边把竖线与同色填充分开。两端将整根竖线收在轨道宽度内。
+        // 流光页首和正文均用深色描边，经典继续跟随系统外观。
         guard let marker else { return }
-        (onHeader ? GLMFlowPalette.header : NSColor.windowBackgroundColor).setFill()
+        let border = isFlow ? ExplorerQuotaBarMetrics.markerBorder : 1
+        (isFlow ? GLMFlowPalette.header : NSColor.windowBackgroundColor).setFill()
         NSBezierPath(roundedRect: marker, xRadius: 1, yRadius: 1).fill()
-        (onHeader ? NSColor.white : NSColor.labelColor).setFill()
-        marker.insetBy(dx: 1, dy: 1).fill()
+        (isFlow ? NSColor.white : NSColor.labelColor).setFill()
+        marker.insetBy(dx: border, dy: border).fill()
     }
     override func viewDidChangeEffectiveAppearance() { super.viewDidChangeEffectiveAppearance(); needsDisplay = true }
 }

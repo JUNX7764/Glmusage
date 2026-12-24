@@ -2365,6 +2365,7 @@ extension GLMOfflineRegression {
         try expect(first.kind == .section && !first.rule && reordered.drawsSectionRule(before: .daily),
                    "no leading rule or quota colors when quota is hidden")
         try testFlowCardSurfaces()
+        try testFlowQuotaGeometry()
         state.structure.dailyExpanded = false
         try expect(state.displayedCards == compact && state.showsExpandedDaily, "overview ignores folding")
         state.layout.setVisible(false, for: .quota)
@@ -2401,6 +2402,34 @@ extension GLMOfflineRegression {
         let mode = GLMPreviewMode(arguments: ["--preview-flow-test"])
         try expect(mode.enabled && mode.autoOpen && mode.testingPopover, "native flow regression must stay offline")
         print("GLM flow defaults, upgrade, layout isolation, snapshot and freshness: PASS")
+    }
+
+    private static func testFlowQuotaGeometry() throws {
+        typealias Metrics = ExplorerQuotaBarMetrics
+        typealias Geometry = GLMQuotaBarGeometry
+        try expect(Metrics.primaryHeight == 7 && Metrics.secondaryHeight == 6 && GLMFlowPalette.inset == 21,
+                   "flow track heights and insets")
+        let track = CGRect(x: 0, y: 7.5, width: 288, height: Metrics.primaryHeight)
+        let dots = Geometry.dotFrames(in: track, divisions: 5, flow: true)
+        try expect(dots.count == 4 && dots.allSatisfy { $0.width == 3.2 && $0.height == 3.2 },
+                   "flow dot diameter")
+        let near = CGRect(x: dots[0].maxX + 0.9, y: 3, width: 4, height: 16)
+        try expect(Geometry.dot(dots[0], collidesWith: near)
+                   && !Geometry.dot(dots[0], collidesWith: near.offsetBy(dx: 0.2, dy: 0)),
+                   "flow dots give the marker one point of clearance")
+        let border = Metrics.markerBorder
+        for (pace, x) in [(0, 0), (500, 142), (1000, 284)] {
+            let marker = Geometry.markerFrame(width: 288, barY: 0, height: Metrics.canvasHeight,
+                                              pacePermille: pace, flow: true)
+            try expect(marker == CGRect(x: CGFloat(x), y: 3, width: 4, height: 16)
+                       && marker?.insetBy(dx: border, dy: border).size == CGSize(width: 2, height: 14),
+                       "flow marker centered, clamped and outlined at \(pace)")
+        }
+        let gap = Geometry.comparisonGapFrame(width: 288, remaining: 0, pacePermille: 1000,
+                                               showsDetail: true, flow: true)
+        try expect(gap == CGRect(x: 0, y: 0, width: 288, height: 2), "flow comparison gap")
+        let classic = Geometry.markerFrame(width: 278, barY: 0, height: 14, pacePermille: 500)
+        try expect(classic == CGRect(x: 137, y: 0, width: 4, height: 14), "classic marker stays full height")
     }
 
     /// 逐一覆盖九张卡的显隐组合。移动额度、隐藏前卡或收起明细后都要按实际顺序重新取色。

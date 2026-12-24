@@ -61,7 +61,12 @@ extension AppDelegate {
             let area = GLMQuotaInteractionStack(progress: bar)
             area.addArrangedSubview(bar)
             bar.widthAnchor.constraint(equalTo: area.widthAnchor).isActive = true
+            // 画布向上下各扩展 2pt，等量收回相邻间距，保持轨道和文字的原有位置。
+            if let previous = card.content.arrangedSubviews.last {
+                card.content.setCustomSpacing(4, after: previous)
+            }
             addCardContent(area, to: card)
+            card.content.setCustomSpacing(4, after: area)
             return bar
         }
 

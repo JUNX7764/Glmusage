@@ -439,6 +439,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
                     }
                     view.layoutSubtreeIfNeeded()
                     if let self, self.panelDesign == .flow {
+                        if CommandLine.arguments.contains("--preview-flow-gap") {
+                            guard let bar = self.findPanelView(view, identifier: "GLMRole.quota.fiveHour") as? GLMQuotaBar else {
+                                fputs("GLM preview screenshot: FAIL missing five-hour bar\n", stderr); exit(1)
+                            }
+                            bar.setRowHovered(true)
+                            view.layoutSubtreeIfNeeded()
+                            guard bar.showsDetail else {
+                                fputs("GLM preview screenshot: FAIL no five-hour comparison\n", stderr); exit(1)
+                            }
+                        }
                         guard abs(view.bounds.width - self.panelContentWidth) < 1,
                               self.panelHeaderSlot.frame.height <= 42,
                               self.panelScroll.contentView.bounds.height > 1,

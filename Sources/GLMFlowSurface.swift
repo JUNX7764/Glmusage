@@ -2,7 +2,7 @@ import AppKit
 
 /// 上方的墨色固定不随系统反色，下方主体使用当前面板材质和系统外观。
 enum GLMFlowPalette {
-    static let inset: CGFloat = 21
+    static let inset = ExplorerQuotaBarMetrics.horizontalInset
     static let ink = GLMRemainingColor.dynamic(0x9FE5CB, 0x104E40)
     static let accent = GLMRemainingColor.dynamic(0x92E1BD, 0x177956)
     static let mint = color(0xA1F1CD)
