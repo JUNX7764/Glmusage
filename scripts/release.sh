@@ -102,19 +102,21 @@ if [ -n "$DIRTY" ] || [ -n "$EXTRA_SWIFT" ]; then
     echo "!! 工作区有未提交的发布输入，请从干净检出发布" >&2
     exit 1
 fi
+# Git 允许单独配置一个或多个 pushurl。联网前同时核对拉取和实际推送目标。
+check_origin() {
+    local url="${1%.git}"
+    case "$url" in
+        "https://github.com/$REPO"|"git@github.com:$REPO"|"ssh://git@github.com/$REPO") ;;
+        *) echo "!! origin 的$2地址与发布目标 ${REPO} 不一致" >&2; exit 1 ;;
+    esac
+}
+FETCH_ORIGIN="$(git remote get-url --all origin)"
+PUSH_ORIGIN="$(git remote get-url --push --all origin)"
+check_origin "$FETCH_ORIGIN" "拉取"
+check_origin "$PUSH_ORIGIN" "推送"
 git fetch origin main --quiet
 if [ "$(git rev-parse HEAD)" != "$(git rev-parse origin/main)" ]; then
     echo "!! 本地 HEAD 与 origin/main 不一致，先 push"
-    exit 1
-fi
-
-ORIGIN="$(git remote get-url origin)"
-ORIGIN="${ORIGIN%.git}"
-ORIGIN="${ORIGIN#https://github.com/}"
-ORIGIN="${ORIGIN#git@github.com:}"
-ORIGIN="${ORIGIN#ssh://git@github.com/}"
-if [ "$ORIGIN" != "$REPO" ]; then
-    echo "!! origin 仓库 ${ORIGIN} 与发布目标 ${REPO} 不一致"
     exit 1
 fi
 for expected in \
@@ -166,7 +168,7 @@ cp -R "$APP" "$STAGING/"
 ln -s /Applications "$STAGING/Applications"
 hdiutil create -volname "$EXECUTABLE $TAG" -srcfolder "$STAGING" -ov -format UDZO "$TMP/$EXECUTABLE.dmg" >/dev/null
 ditto -c -k --sequesterRsrc --keepParent "$APP" "$TMP/$EXECUTABLE.zip"
-# zip 附带 SHA256 校验文件：update.sh 下载后 shasum -c 校验，缺失或不匹配即中止
+# update.sh 按同一文件名计算 SHA256 并逐字节比对单行校验文件。
 (cd "$TMP" && shasum -a 256 "$EXECUTABLE.zip" > "$EXECUTABLE.zip.sha256")
 hdiutil verify "$TMP/$EXECUTABLE.dmg" >/dev/null
 unzip -t "$TMP/$EXECUTABLE.zip" >/dev/null
@@ -178,7 +180,7 @@ if [ "$INITIAL_STATE" = draft ] && [ "$STATE" = absent ]; then
     exit 1
 fi
 echo "==> 推送 tag 并创建/补全 GitHub Release"
-git push origin "$TAG"
+git push --no-follow-tags origin "refs/tags/$TAG:refs/tags/$TAG"
 TAG_PUSHED=1
 if [ "$STATE" = draft ]; then
     ASSETS=()

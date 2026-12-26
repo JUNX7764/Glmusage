@@ -94,6 +94,10 @@ extension AppDelegate {
               findPanelView(panelRoot, identifier: "GLMRole.reset.use") == nil,
               !flowHeaderBackdrop.isHidden else { fail("default overview") }
         verifyGeometry()
+        let peakNext: NSTextField = view("GLMRole.peak.next")
+        guard peakNext.bounds.width + 1 >= peakNext.attributedStringValue.size().width else {
+            fail("peak transition clipped \(peakNext.bounds.width) / \(peakNext.attributedStringValue.size().width)")
+        }
         let top = window.frame.maxY
         let dailyFrame = frame(canvas())
         let five: GLMQuotaBar = view("GLMRole.quota.fiveHour")

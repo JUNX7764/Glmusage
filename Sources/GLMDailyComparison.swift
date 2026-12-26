@@ -6,9 +6,16 @@ struct GLMDailyComparisonState: Equatable {
 
     init(baselineDay: Date? = nil) { self.baselineDay = baselineDay }
 
+    /// 未手选时跟随最新一天；滚动窗口换日时，已选日期不能随数组下标漂移。
+    static func remappedSelection(_ index: Int?, from previous: [GLMDayBucket]?,
+                                  to next: [GLMDayBucket]) -> Int? {
+        guard let index, let previous, previous.indices.contains(index) else { return nil }
+        return next.firstIndex { $0.day == previous[index].day }
+    }
+
     static func comparableAmount(_ bucket: GLMDayBucket, now: Date,
                                  calendar: Calendar = .autoupdatingCurrent) -> Double? {
-        guard !calendar.isDate(bucket.day, inSameDayAs: now),
+        guard bucket.day < calendar.startOfDay(for: now),
               let tokens = bucket.tokens, tokens.isFinite, tokens >= 0 else { return nil }
         return tokens
     }

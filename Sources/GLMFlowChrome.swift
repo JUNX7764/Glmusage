@@ -73,7 +73,8 @@ extension AppDelegate {
         identity.addArrangedSubview(brand)
         let version = button(versionText, #selector(manualUpdate), "GLMRole.footer.version",
                              font: .monospacedDigitSystemFont(ofSize: 11.5, weight: .regular))
-        version.toolTip = "\(BuildInfo.version) · 点击检查更新"
+        version.toolTip = s.versionHint
+        version.isEnabled = s.canCheckVersion
         version.setAccessibilityLabel(version.toolTip)
         version.alignment = .center
         let versionWidth = max(45, ceil(version.attributedTitle.size().width) + 8)

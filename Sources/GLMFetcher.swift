@@ -16,14 +16,54 @@ import Foundation
 enum Fetcher {
     static let base = "https://open.bigmodel.cn"
 
-    // 专用 ephemeral 会话：不写磁盘缓存/Cookie，并统一请求与资源超时。
+    // 登录身份只取本次请求头。禁止跨来源跳转，写请求也不能由重定向自动重发。
+    private final class RedirectPolicy: NSObject, URLSessionTaskDelegate {
+        func urlSession(_ session: URLSession, task: URLSessionTask,
+                        willPerformHTTPRedirection response: HTTPURLResponse,
+                        newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) {
+            completionHandler(Fetcher.allowsRedirect(from: task.originalRequest, to: request) ? request : nil)
+        }
+    }
+
+    static func allowsRedirect(from original: URLRequest?, to next: URLRequest) -> Bool {
+        guard original?.httpMethod == "GET", next.httpMethod == "GET",
+              let source = original?.url, let target = next.url,
+              source.scheme == "https", target.scheme == "https", let host = source.host,
+              target.host == host, (source.port ?? 443) == (target.port ?? 443),
+              target.user == nil, target.password == nil else { return false }
+        return true
+    }
+
     private static let session: URLSession = {
         let config = URLSessionConfiguration.ephemeral
         config.urlCache = nil
+        config.httpShouldSetCookies = false
+        config.httpCookieStorage = nil
+        config.urlCredentialStorage = nil
         config.timeoutIntervalForRequest = 15
         config.timeoutIntervalForResource = 25
-        return URLSession(configuration: config)
+        return URLSession(configuration: config, delegate: RedirectPolicy(), delegateQueue: nil)
     }()
+
+    // 外部错误描述可能包含请求详情。只向 UI、诊断和命令行传递可控文案及数字错误码。
+    static func networkFailure(_ error: Error?) -> String {
+        guard let error else { return "bad response" }
+        let ns = error as NSError
+        guard ns.domain == NSURLErrorDomain else { return "网络请求失败" }
+        switch ns.code {
+        case NSURLErrorTimedOut: return "请求超时"
+        case NSURLErrorNotConnectedToInternet: return "网络未连接"
+        case NSURLErrorNetworkConnectionLost: return "网络连接中断"
+        case NSURLErrorCannotConnectToHost, NSURLErrorCannotFindHost: return "无法连接服务器"
+        default: return "网络请求失败（\(ns.code)）"
+        }
+    }
+
+    private static func serviceDate(_ value: Any?) -> Date? {
+        // 接口为毫秒时间戳。秒值会被错读成 1970 年，超大值无法作为有效日历日期显示。
+        guard let ms = GLMNumber.finite(value), (1_000_000_000_000..<253_402_300_800_000).contains(ms) else { return nil }
+        return Date(timeIntervalSince1970: ms / 1000)
+    }
 
     private static let validDateRegex = try? NSRegularExpression(pattern: #"\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}"#)
 
@@ -59,7 +99,7 @@ enum Fetcher {
             }
             guard err == nil, let data = data,
                   let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
-                completion(nil, err?.localizedDescription ?? "bad response"); return
+                completion(nil, networkFailure(err)); return
             }
             guard let code = GLMNumber.integer(obj["code"]), code == 200 else {
                 let code = GLMNumber.integer(obj["code"]).map(String.init) ?? "missing or invalid"
@@ -166,9 +206,8 @@ enum Fetcher {
             }
             let reset: Date?
             if let rawReset = row["nextResetTime"] {
-                if let milliseconds = GLMNumber.finite(rawReset), milliseconds > 0 {
-                    reset = Date(timeIntervalSince1970: milliseconds / 1000)
-                } else { reset = nil; warnings.append("invalid \(window): nextResetTime") }
+                reset = serviceDate(rawReset)
+                if reset == nil { warnings.append("invalid \(window): nextResetTime") }
             } else { reset = nil }
             let entry = LimitEntry(label: label, isFiveHour: isFive, limit: limit, used: used,
                                    remaining: remaining, usedRatio: usedRatio, reset: reset)
@@ -285,7 +324,10 @@ enum Fetcher {
         req.setValue("PERSONAL", forHTTPHeaderField: "Bigmodel-Target-Type")
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         req.setValue("GlmUsage-Menubar/1.0", forHTTPHeaderField: "User-Agent")
-        if let body { req.httpBody = try? JSONSerialization.data(withJSONObject: body) }
+        if let body {
+            guard let encoded = try? JSONSerialization.data(withJSONObject: body) else { return nil }
+            req.httpBody = encoded
+        }
         return req
     }
 
@@ -296,25 +338,28 @@ enum Fetcher {
             completion(ResetCardsResult(fiveHourError: "bad url", weekError: "bad url")); return
         }
         session.dataTask(with: req) { data, resp, err in
-            guard err == nil, let data = data,
-                  let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
-                let error = err?.localizedDescription ?? "bad response"
-                completion(ResetCardsResult(fiveHourError: error, weekError: error)); return
-            }
             if let http = resp as? HTTPURLResponse, http.statusCode != 200 {
                 let error = "HTTP \(http.statusCode)"
                 completion(ResetCardsResult(fiveHourError: error, weekError: error)); return
             }
-            let code = GLMNumber.integer(obj["code"]) ?? -1
-            guard code == 0 else {
-                let error = "code \(code) \(obj["msg"] as? String ?? "")"
+            guard err == nil, let data, let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+                let error = networkFailure(err)
                 completion(ResetCardsResult(fiveHourError: error, weekError: error)); return
             }
-            guard let d = obj["data"] as? [String: Any] else {
-                completion(ResetCardsResult(fiveHourError: "no data", weekError: "no data")); return
-            }
-            completion(parseResetCards(d, now: Date()))
+            completion(parseResetStatus(obj, now: Date()))
         }.resume()
+    }
+
+    static func parseResetStatus(_ obj: [String: Any], now: Date) -> ResetCardsResult {
+        let code = GLMNumber.integer(obj["code"])
+        guard code == 0 else {
+            let error = code.map { "code \($0)" } ?? "missing or invalid code"
+            return ResetCardsResult(fiveHourError: error, weekError: error)
+        }
+        guard let data = obj["data"] as? [String: Any] else {
+            return ResetCardsResult(fiveHourError: "no data", weekError: "no data")
+        }
+        return parseResetCards(data, now: now)
     }
 
     static func parseResetCards(_ data: [String: Any], now: Date) -> ResetCardsResult {
@@ -323,10 +368,9 @@ enum Fetcher {
             guard let list = raw as? [[String: Any]] else { return (nil, "invalid \(key)") }
             var dates: [Date] = []
             for card in list {
-                guard let millis = GLMNumber.finite(card["expire_at"]), millis > 0 else {
+                guard let date = serviceDate(card["expire_at"]) else {
                     return (nil, "invalid \(key) expiration")
                 }
-                let date = Date(timeIntervalSince1970: millis / 1000)
                 if date > now { dates.append(date) }
             }
             return (dates.sorted(), nil)
@@ -342,17 +386,16 @@ enum Fetcher {
     static func useResetCard(jwt: String, maas: String, resetType: ResetCardType,
                              idempotencyKey: String,
                              completion: @escaping (ResetUseOutcome) -> Void) {
-        let trimmed = idempotencyKey.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty, trimmed.count <= 64,
+        guard GLMPendingResetStore.isValidKey(idempotencyKey),
               let req = resetRequest("/api/v1/coding-plan/reset/use", jwt: jwt, maas: maas,
                                      method: "POST",
-                                     body: ["idempotency_key": trimmed,
+                                     body: ["idempotency_key": idempotencyKey,
                                             "reset_type": resetType.rawValue]) else {
-            completion(ResetUseOutcome(used: false, error: "bad request", retryable: false)); return
+            completion(ResetUseOutcome(used: false, error: "bad request", retryable: true)); return
         }
         session.dataTask(with: req) { data, resp, err in
             if let err = err {
-                completion(ResetUseOutcome(used: false, error: err.localizedDescription, retryable: true)); return
+                completion(ResetUseOutcome(used: false, error: networkFailure(err), retryable: true)); return
             }
             guard let data = data,
                   let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
@@ -375,9 +418,8 @@ enum Fetcher {
             return ResetUseOutcome(used: false, error: "服务器未返回有效状态码", retryable: true)
         }
         guard code == 0 else {
-            let msg = (obj["msg"] as? String ?? "").trimmingCharacters(in: .whitespaces)
-            return ResetUseOutcome(used: false, error: "code \(code)\(msg.isEmpty ? "" : " \(msg)")",
-                                   retryable: false)
+            let reason = obj["msg"] as? String == "no available reset" ? "暂无可用重置卡 · " : ""
+            return ResetUseOutcome(used: false, error: "\(reason)code \(code)", retryable: false)
         }
         guard let d = obj["data"] as? [String: Any] else {
             return ResetUseOutcome(used: false, error: "no data", retryable: true)
@@ -401,17 +443,16 @@ enum Fetcher {
         }
     }
 
-    static func parseSubscription(_ data: Any?) -> (SubscriptionInfo?, String?) {
+    static func parseSubscription(_ data: Any?, now: Date = Date()) -> (SubscriptionInfo?, String?) {
         guard let list = data as? [[String: Any]] else { return (nil, "unexpected payload") }
         guard list.allSatisfy({ $0["status"] is String }) else { return (nil, "invalid subscription status") }
-        let now = Date()
         let valid = list.filter { row in
             guard (row["status"] as? String)?.uppercased() == "VALID" else { return false }
             let dates = parseValidDates(row["valid"] as? String ?? "")
             // inCurrentPeriod 表明 valid 可能描述后续周期，不可用其起点排除当前订阅。
             if let current = row["inCurrentPeriod"] as? NSNumber, current.intValue == 0 { return false }
             if (row["inCurrentPeriod"] as? NSNumber)?.intValue != 1, dates.count >= 2, dates[0] > now { return false }
-            if let expiry = parseSubscriptionExpiry(row), expiry < now { return false }
+            if let expiry = parseSubscriptionExpiry(row), expiry <= now { return false }
             return true
         }
         guard !valid.isEmpty else { return (nil, nil) }

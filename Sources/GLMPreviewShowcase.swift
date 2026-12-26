@@ -117,14 +117,18 @@ extension AppDelegate {
         scene(.expiring)
         guard let snapshot = lastPanelSnapshot, snapshot.resetCards.expanded,
               snapshot.resetCards.rows.count == 4, snapshot.resetCards.rows.first?.urgent == true else {
-            fail("expiring cards not automatically expanded")
+            fail("multiple expiring cards must automatically expand")
         }
         guard let use = button("GLMRole.reset.use"), let reset = panelCardView(.resetCards),
               abs(use.convert(use.bounds, to: reset).maxX - (reset.bounds.width - GLMPanelCard.contentInset)) < 1 else {
             fail("card action trailing edge")
         }
         button("GLMRole.reset.toggle")?.performClick(nil)
-        guard lastPanelSnapshot?.resetCards.rows.count == 1 else { fail("lost nearest expiry on collapse") }
+        tickShowcase()
+        guard lastPanelSnapshot?.resetCards.rows.count == 1,
+              lastPanelSnapshot?.resetCards.rows.first?.urgent == true else { fail("lost nearest expiry on collapse") }
+        button("GLMRole.reset.toggle")?.performClick(nil)
+        guard lastPanelSnapshot?.resetCards.rows.count == 4 else { fail("manual expansion lost cards") }
         scene(.empty)
         guard button("GLMRole.reset.use") == nil else { fail("use button visible without cards") }
         scene(.failures)
@@ -144,7 +148,11 @@ extension AppDelegate {
         button("CachePeriod.0")?.performClick(nil)
         button("CacheCollapse")?.performClick(nil)
         settle()
-        guard button("CacheCollapse")?.accessibilityValue() as? String == "今天 · 96%" else { fail("period summary") }
+        // 今日唯一有计量的模型为 5,000,000 / 5,200,000。保留“本机”，避免暗示全账号命中率。
+        let cacheSummary = button("CacheCollapse")?.accessibilityValue() as? String
+        guard cacheStatsPeriod == .today, cacheSummary == "今天 · 本机 96%" else {
+            fail("period summary \(cacheSummary ?? "missing")")
+        }
         let clip = panelScroll.contentView
         clip.scroll(to: NSPoint(x: 0, y: max(0, panelRoot.frame.height - clip.bounds.height)))
         panelScroll.reflectScrolledClipView(clip)

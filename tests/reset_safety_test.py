@@ -10,7 +10,7 @@ class ResetSafetyTest(unittest.TestCase):
     def test_pending_storage_and_confirmation(self):
         with tempfile.TemporaryDirectory() as tmp:
             binary = Path(tmp) / "reset-safety"
-            sources = ["GLMPendingResetStore.swift", "GLMResetConfirmation.swift", "GLMResetIdentity.swift"]
+            sources = ["GLMPrivateFile.swift", "GLMPendingResetStore.swift", "GLMResetConfirmation.swift", "GLMResetIdentity.swift"]
             subprocess.run(["swiftc", "-target", "arm64-apple-macos13.0",
                             *(str(ROOT / "Sources" / name) for name in sources),
                             str(ROOT / "tests/fixtures/reset-safety/main.swift"),

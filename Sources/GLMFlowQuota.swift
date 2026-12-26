@@ -213,23 +213,27 @@ extension AppDelegate {
         let title: NSColor = attached ? .white : (s.flowPeakExpanded ? GLMFlowPalette.ink : .labelColor)
         let secondary: NSColor = attached ? GLMFlowPalette.secondary : .secondaryLabelColor
         let next = p.nextTime + (p.isPeak ? " 起享 5 折" : " 进入高峰")
+        let narrow = panelContentWidth < 320
         let button = GLMPanelAction(title: "", target: self, action: #selector(toggleFlowPeak))
         button.identifier = .init("GLMRole.peak.toggle")
         if attached { button.appearance = NSAppearance(named: .darkAqua) }
         button.isBordered = false
         button.wantsLayer = true; button.layer?.cornerRadius = 5
-        button.setAccessibilityLabel("\(p.badge)，模型\(p.discount)，北京时间\(next)，峰谷说明")
+        let description = "\(p.badge)，模型\(p.discount)，北京时间\(next)"
+        button.toolTip = description
+        button.setAccessibilityLabel(description + "，峰谷说明")
         button.setAccessibilityExpanded(s.flowPeakExpanded)
         let row = panelRow()
         row.translatesAutoresizingMaskIntoConstraints = false
-        row.spacing = panelContentWidth < 320 ? 4 : 6
+        row.spacing = narrow ? 4 : 6
         let icon = panelSymbol(p.isPeak ? "sun.max" : "moon", color: color)
         icon.symbolConfiguration = .init(pointSize: 11.5, weight: .medium)
         row.addArrangedSubview(icon)
         row.addArrangedSubview(panelLabel(p.badge, size: 12, bold: true, color: title))
-        row.addArrangedSubview(panelLabel("模型 " + p.discount, size: 12, bold: true, color: color))
+        row.addArrangedSubview(panelLabel(narrow ? p.discount : "模型 " + p.discount, size: 12, bold: true, color: color))
         row.addArrangedSubview(panelSpacer())
-        let change = panelLabel(next, size: panelContentWidth < 320 ? 10.5 : 11.5, color: secondary)
+        let change = panelLabel(next, size: narrow ? 10.5 : 11.5, color: secondary)
+        change.identifier = .init("GLMRole.peak.next")
         change.maximumNumberOfLines = 1
         change.lineBreakMode = .byTruncatingTail
         row.addArrangedSubview(change)

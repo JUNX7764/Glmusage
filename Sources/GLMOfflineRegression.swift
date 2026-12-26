@@ -14,7 +14,7 @@ enum GLMOfflineRegression {
     }
 
     static func run() -> Int32 {
-        let root = FileManager.default.temporaryDirectory
+        let root = GLMPreviewMode.scratchDirectory
             .appendingPathComponent("GlmUsage-self-test-\(UUID().uuidString)", isDirectory: true)
         do {
             try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
@@ -23,18 +23,21 @@ enum GLMOfflineRegression {
             try testResetCardPresentation(now: now)
             try testFlowDesign()
             try testUnifiedUsage(root: root)
+            try testTransportBoundaries(now: now)
 
             for flag in ["--preview", "--preview-screenshot", "--preview-update-test", "--preview-quota-history",
                          "--preview-background=solid", "--preview-future"] {
                 try expect(GLMPreviewMode(arguments: [flag]).enabled, "standalone preview flag must stay offline")
             }
             let historyPreview = GLMPreviewMode(arguments: ["--preview-quota-history-test"])
-            try expect(historyPreview.enabled && historyPreview.testingPopover && historyPreview.autoOpen && historyPreview.popover,
+            try expect(historyPreview.enabled && historyPreview.testingPopover && historyPreview.autoOpen && historyPreview.popover
+                       && historyPreview.testsKeyboard && !GLMPreviewMode(arguments: ["--preview-popover"]).testsKeyboard
+                       && !GLMPreviewMode(arguments: []).testsKeyboard,
                        "popover tests must start offline and auto-open")
             try expect(!GLMPreviewMode(arguments: ["--once"]).enabled && GLMPreviewMode(arguments: [], previewBundle: true).enabled,
                        "production and preview bundle modes")
             let refreshPreview = GLMPreviewMode(arguments: ["--preview-refresh-test"])
-            try expect(refreshPreview.enabled && refreshPreview.testingPopover && refreshPreview.autoOpen,
+            try expect(refreshPreview.enabled && refreshPreview.testingPopover && refreshPreview.autoOpen && !refreshPreview.testsKeyboard,
                        "refresh preview must be an offline auto-open popover test")
 
             let interactionSuite = "GLMInteractionTest.\(UUID().uuidString)"
@@ -407,6 +410,8 @@ enum GLMOfflineRegression {
             //  4 completed≤first 行剔除、不产生除零          9 缺 cache 列 → 抛错；缺表/缺库 → 空快照
             //  5 大小写模型合并、显示名保留首现              10 毫秒时间戳与 startOfDay 日界、周期外行不进统计
             //  11 单连接批量读三周期与逐周期独立 load 逐字节一致（口径红线）
+            // 固定 UTC 时间可能正好落在本地午夜，导致日内样本晚于查询截止时间。
+            let statsNow = todayStart.addingTimeInterval(12 * 3600)
             let statsPath = root.appendingPathComponent("local-stats.sqlite").path
             var statsFixtureDB: OpaquePointer?
             try expect(sqlite3_open(statsPath, &statsFixtureDB) == SQLITE_OK, "cannot create local stats fixture")
@@ -455,9 +460,9 @@ enum GLMOfflineRegression {
             try insertStats(15, todayStart, "boundary-model", "completed", 0, 10, todayStart, todayStart.addingTimeInterval(1), 100, 20, 0, 0)
             try insertStats(16, todayStart.addingTimeInterval(-0.001), "boundary-model", "completed", 0, 20,
                             todayStart.addingTimeInterval(-1), todayStart.addingTimeInterval(-0.5), 200, 30, 0, 0)
-            try insertStats(17, now, "GLM-5.3", "completed", 0, 0, nil, nil, nil, 0, 0, 0)
+            try insertStats(17, statsNow, "GLM-5.3", "completed", 0, 0, nil, nil, nil, 0, 0, 0)
 
-            let todayStats = try GLMLocalModelStats.load(from: todayStart, to: now, databasePath: statsPath, calendar: calendar)
+            let todayStats = try GLMLocalModelStats.load(from: todayStart, to: statsNow, databasePath: statsPath, calendar: calendar)
             try expect(todayStats.rows.count == 7, "local stats model grouping changed")
             let speedA = todayStats.rows.first { $0.name == "speed-a" }
             // 1. 已知两组行 → decode tps 精确等于 1000×1640/16000 = 102.5（毫秒→秒换算正确），TTFT 均值 3100ms
@@ -505,7 +510,7 @@ enum GLMOfflineRegression {
                        && todayStats.overall?.cacheReadTokens == 1528
                        && todayStats.overall?.cacheHitRate == 1528.0 / 286_210.0,
                        "overall cache hit rate must be the all-model weighted ratio")
-            let sevenStats = try GLMLocalModelStats.load(from: GLMLocalModelStats.Period.sevenDays.windowStart(now: now), to: now,
+            let sevenStats = try GLMLocalModelStats.load(from: GLMLocalModelStats.Period.sevenDays.windowStart(now: statsNow), to: statsNow,
                                                          databasePath: statsPath, calendar: calendar)
             let boundarySeven = sevenStats.rows.first { $0.name == "boundary-model" }
             // 10b. 滚动 7 天窗含昨日尾行（todayStart−1ms）：两行 30tok/1500ms → 20.0，TTFT 均值 150ms
@@ -514,8 +519,8 @@ enum GLMOfflineRegression {
                        "rolling 7-day window lost the previous day's tail")
             // 11. 单次 SQL 扫描批量读三周期（生产 planWindows 路径）：与逐周期独立 load
             //     逐字节一致（同库同查询同累计，口径红线）
-            let batchedStats = try GLMLocalModelStats.loadAll(now: now, databasePath: statsPath, calendar: calendar)
-            let thirtyStats = try GLMLocalModelStats.load(from: GLMLocalModelStats.Period.thirtyDays.windowStart(now: now), to: now,
+            let batchedStats = try GLMLocalModelStats.loadAll(now: statsNow, databasePath: statsPath, calendar: calendar)
+            let thirtyStats = try GLMLocalModelStats.load(from: GLMLocalModelStats.Period.thirtyDays.windowStart(now: statsNow), to: statsNow,
                                                           databasePath: statsPath, calendar: calendar)
             try expect(batchedStats.count == 3 && batchedStats[.today] == todayStats
                        && batchedStats[.sevenDays] == sevenStats && batchedStats[.thirtyDays] == thirtyStats,
@@ -539,8 +544,8 @@ enum GLMOfflineRegression {
                     """
                 try expect(sqlite3_exec(multiPeriodDB, sql, nil, nil, nil) == SQLITE_OK, "cannot insert multi-period row \(id)")
             }
-            let sevenStartDay = calendar.startOfDay(for: GLMLocalModelStats.Period.sevenDays.windowStart(now: now, calendar: calendar))
-            let thirtyStartDay = calendar.startOfDay(for: GLMLocalModelStats.Period.thirtyDays.windowStart(now: now, calendar: calendar))
+            let sevenStartDay = calendar.startOfDay(for: GLMLocalModelStats.Period.sevenDays.windowStart(now: statsNow, calendar: calendar))
+            let thirtyStartDay = calendar.startOfDay(for: GLMLocalModelStats.Period.thirtyDays.windowStart(now: statsNow, calendar: calendar))
             // 30d 边界外（-1ms）与边界整点（首现 lowercase "glm-5"）
             try insertMulti(1, thirtyStartDay.addingTimeInterval(-0.001), "out-of-window", 50, 100)
             try insertMulti(2, thirtyStartDay, "glm-5", 100, 200)
@@ -550,10 +555,10 @@ enum GLMOfflineRegression {
             // today 边界外（-1ms，进 7d/30d）与边界整点（today 首现 UPPER "GLM-5"）
             try insertMulti(5, todayStart.addingTimeInterval(-0.001), "edge-7d-only", 70, 140)
             try insertMulti(6, todayStart, "GLM-5", 300, 600)
-            let multiBatch = try GLMLocalModelStats.loadAll(now: now, databasePath: multiPeriodPath, calendar: calendar)
-            let multiToday = try GLMLocalModelStats.load(from: GLMLocalModelStats.Period.today.windowStart(now: now, calendar: calendar), to: now, databasePath: multiPeriodPath, calendar: calendar)
-            let multiSeven = try GLMLocalModelStats.load(from: GLMLocalModelStats.Period.sevenDays.windowStart(now: now, calendar: calendar), to: now, databasePath: multiPeriodPath, calendar: calendar)
-            let multiThirty = try GLMLocalModelStats.load(from: GLMLocalModelStats.Period.thirtyDays.windowStart(now: now, calendar: calendar), to: now, databasePath: multiPeriodPath, calendar: calendar)
+            let multiBatch = try GLMLocalModelStats.loadAll(now: statsNow, databasePath: multiPeriodPath, calendar: calendar)
+            let multiToday = try GLMLocalModelStats.load(from: GLMLocalModelStats.Period.today.windowStart(now: statsNow, calendar: calendar), to: statsNow, databasePath: multiPeriodPath, calendar: calendar)
+            let multiSeven = try GLMLocalModelStats.load(from: GLMLocalModelStats.Period.sevenDays.windowStart(now: statsNow, calendar: calendar), to: statsNow, databasePath: multiPeriodPath, calendar: calendar)
+            let multiThirty = try GLMLocalModelStats.load(from: GLMLocalModelStats.Period.thirtyDays.windowStart(now: statsNow, calendar: calendar), to: statsNow, databasePath: multiPeriodPath, calendar: calendar)
             try expect(multiBatch[.today] == multiToday
                        && multiBatch[.sevenDays] == multiSeven
                        && multiBatch[.thirtyDays] == multiThirty,
@@ -580,7 +585,7 @@ enum GLMOfflineRegression {
                 INSERT INTO model_usage VALUES (1, \(overallNilMs), 'm-x', 'completed', 0, 0, NULL, NULL, NULL, 80, 0, 0, 'account:bigmodel-start-plan'),
                                                (2, \(overallNilMs), 'm-y', 'completed', 0, 0, NULL, NULL, NULL, 40, 0, 0, 'account:bigmodel-start-plan');
                 """, nil, nil, nil) == SQLITE_OK, "cannot seed overall-nil fixture")
-            let overallNilStats = try GLMLocalModelStats.load(from: todayStart, to: now, databasePath: overallNilPath, calendar: calendar)
+            let overallNilStats = try GLMLocalModelStats.load(from: todayStart, to: statsNow, databasePath: overallNilPath, calendar: calendar)
             try expect(overallNilStats.rows.allSatisfy { $0.cacheHitRate == nil }
                        && overallNilStats.overall?.cacheHitRate == nil
                        && overallNilStats.overall?.inputTokens == 120,
@@ -588,58 +593,73 @@ enum GLMOfflineRegression {
             // 9. 缺 cache 列的 fixture → 抛错（不静默置零）；缺表/缺库 → 空快照
             try expect(sqlite3_exec(statsFixtureDB, "DROP TABLE model_usage", nil, nil, nil) == SQLITE_OK,
                        "cannot prepare missing-table local stats fixture")
-            let missingTableStats = try GLMLocalModelStats.load(from: todayStart, to: now, databasePath: statsPath, calendar: calendar)
+            let missingTableStats = try GLMLocalModelStats.load(from: todayStart, to: statsNow, databasePath: statsPath, calendar: calendar)
             try expect(missingTableStats.rows.isEmpty && missingTableStats.overall == nil,
                        "missing local stats table must be an empty snapshot")
-            let missingTableBatch = try GLMLocalModelStats.loadAll(now: now, databasePath: statsPath, calendar: calendar)
+            let missingTableBatch = try GLMLocalModelStats.loadAll(now: statsNow, databasePath: statsPath, calendar: calendar)
             try expect(missingTableBatch.count == 3
                        && missingTableBatch.values.allSatisfy { $0.rows.isEmpty && $0.overall == nil },
                        "missing local stats table must batch-load as empty snapshots")
             try expect(sqlite3_exec(statsFixtureDB, "CREATE TABLE model_usage (unrecognized TEXT)", nil, nil, nil) == SQLITE_OK,
                        "cannot prepare incompatible local stats fixture")
             var rejectedStatsSchema = false
-            do { _ = try GLMLocalModelStats.load(from: todayStart, to: now, databasePath: statsPath, calendar: calendar) }
+            do { _ = try GLMLocalModelStats.load(from: todayStart, to: statsNow, databasePath: statsPath, calendar: calendar) }
             catch { rejectedStatsSchema = true }
             try expect(rejectedStatsSchema, "unreadable local stats silently became zero")
             var rejectedBatchSchema = false
-            do { _ = try GLMLocalModelStats.loadAll(now: now, databasePath: statsPath, calendar: calendar) }
+            do { _ = try GLMLocalModelStats.loadAll(now: statsNow, databasePath: statsPath, calendar: calendar) }
             catch { rejectedBatchSchema = true }
             try expect(rejectedBatchSchema, "unreadable local stats silently became zero (batched)")
-            let missingStatsFile = try GLMLocalModelStats.load(from: todayStart, to: now,
+            let missingStatsFile = try GLMLocalModelStats.load(from: todayStart, to: statsNow,
                 databasePath: root.appendingPathComponent("missing-local-stats.sqlite").path, calendar: calendar)
             try expect(missingStatsFile.rows.isEmpty, "missing local stats database was rejected")
-            let missingStatsBatch = try GLMLocalModelStats.loadAll(now: now,
+            let missingStatsBatch = try GLMLocalModelStats.loadAll(now: statsNow,
                 databasePath: root.appendingPathComponent("missing-local-stats.sqlite").path, calendar: calendar)
             try expect(missingStatsBatch.count == 3 && missingStatsBatch.values.allSatisfy { $0.rows.isEmpty },
                        "missing local stats database must batch-load as empty snapshots")
 
             // ---- status.json 写盘器（GLMStatusWriter）：临时根 + 注入时钟/写入器，不读真实 status.json ----
-            // 断言对照：原子写选项、心跳窗口内内容去重、内容变化立即写、≥60s 心跳必写并刷新时间戳、
+            // 断言对照：原子替换、心跳窗口内内容去重、内容变化立即写、≥60s 心跳必写并刷新时间戳、
             // 写盘异常不崩不污染指纹、写盘进行中新快照合并为「待写最新」不排队多次。
             // 等待排空必须用 waitForIdle：排空块在提交块内异步排期，直接 queue.sync 会排在它之前。
             var statusClock = Date(timeIntervalSince1970: 1_800_000_000)
             func statusPayload(updatedAt: String, marker: String) -> [String: Any] {
                 ["updatedAt": updatedAt, "lastAttemptAt": updatedAt, "line1": "5H 42%", "marker": marker,
-                 "lastSuccess": ["fiveHour": "2026-01-01T00:00:00Z"], "stale": ["fiveHour": false],
+                 "lastSuccess": ["fiveHour": updatedAt, "week": updatedAt, "tools30d": "fixed"],
+                 "stale": ["fiveHour": false, "week": false],
                  "resetCards": ["5h:2026-01-02 00:00"], "pendingResets": ["k2", "k1"]]
             }
-            var statusWrites: [(options: Data.WritingOptions, updatedAt: String, lastAttemptAt: String, marker: String)] = []
+            var statusWrites: [(updatedAt: String, lastAttemptAt: String, marker: String)] = []
             let statusWriter = GLMStatusWriter(directory: root.appendingPathComponent("status-writer").path,
                 queue: DispatchQueue(label: "GlmUsage.self-test.status"), clock: { statusClock },
-                performWrite: { data, _, options in
+                performWrite: { data, _ in
                     let json = (try JSONSerialization.jsonObject(with: data) as? [String: Any]) ?? [:]
-                    statusWrites.append((options, json["updatedAt"] as? String ?? "",
+                    statusWrites.append((json["updatedAt"] as? String ?? "",
                                          json["lastAttemptAt"] as? String ?? "", json["marker"] as? String ?? ""))
                 })
-            // 1. 首次提交即写盘，且必须带 .atomic 选项
+            // 1. 首次提交即写盘
             statusWriter.submit(.init(payload: statusPayload(updatedAt: "T0", marker: "a")))
-            try expect(statusWriter.waitForIdle() && statusWrites.count == 1 && statusWrites[0].options == [.atomic],
-                       "status writer must persist with the .atomic option")
-            // 2. 心跳窗口内内容未变（仅 updatedAt/lastAttemptAt 逐周期时间戳不同）→ 去重跳过
+            try expect(statusWriter.waitForIdle() && statusWrites.count == 1,
+                       "status writer must persist the first submission")
+            // 2. 心跳窗口内余额未变，尝试时间和两个额度窗口的成功时间同步推进。
             statusClock = statusClock.addingTimeInterval(10)
             statusWriter.submit(.init(payload: statusPayload(updatedAt: "T10", marker: "a")))
             try expect(statusWriter.waitForIdle() && statusWrites.count == 1,
                        "unchanged status payload within the heartbeat window must be deduplicated")
+            let healthy = statusPayload(updatedAt: "T10", marker: "a")
+            for field in [["fiveHour": "", "week": "T10", "tools30d": "fixed"],
+                          ["fiveHour": "T10", "week": "T10", "tools30d": "new"]] {
+                var changed = healthy
+                changed["lastSuccess"] = field
+                try expect(GLMStatusWriter.normalizedData(of: changed) != GLMStatusWriter.normalizedData(of: healthy),
+                           "loss of quota success or slow refresh must be persisted")
+            }
+            var failedStatus = healthy
+            failedStatus["errors"] = ["week": "HTTP 503"]
+            var otherFailure = failedStatus
+            otherFailure["lastSuccess"] = ["fiveHour": "T10", "week": "T8", "tools30d": "fixed"]
+            try expect(GLMStatusWriter.normalizedData(of: failedStatus) != GLMStatusWriter.normalizedData(of: otherFailure),
+                       "the real last success of an errored quota must remain observable")
             // 3. 内容变化 → 立即写
             statusWriter.submit(.init(payload: statusPayload(updatedAt: "T10", marker: "b")))
             try expect(statusWriter.waitForIdle() && statusWrites.count == 2
@@ -656,6 +676,17 @@ enum GLMOfflineRegression {
             statusWriter.submit(.init(payload: statusPayload(updatedAt: "T77", marker: "b")))
             try expect(statusWriter.waitForIdle() && statusWrites.count == 3,
                        "post-heartbeat unchanged payload must be deduplicated again")
+            let releaseWrite = DispatchSemaphore(value: 0)
+            let writing = DispatchSemaphore(value: 0)
+            let blockedWriter = GLMStatusWriter(directory: root.path, performWrite: { _, _ in
+                writing.signal()
+                _ = releaseWrite.wait(timeout: .now() + 2)
+            })
+            blockedWriter.submit(.init(payload: healthy))
+            try expect(writing.wait(timeout: .now() + 3) == .success, "blocked write did not start")
+            let earlyCompletion = blockedWriter.waitForIdle(timeout: 0.02)
+            releaseWrite.signal()
+            try expect(!earlyCompletion && blockedWriter.waitForIdle(), "shutdown must time out without blocking on disk")
             // 6. 默认写入器：真实落盘可读、去重跳过时不改写文件（updatedAt 保留旧值）
             let realStatusDir = root.appendingPathComponent("status-writer-real").path
             let realWriter = GLMStatusWriter(directory: realStatusDir,
@@ -669,15 +700,26 @@ enum GLMOfflineRegression {
                        && readRealStatus()["marker"] as? String == "real"
                        && readRealStatus()["updatedAt"] as? String == "R1",
                        "default status writer must persist readable JSON in the temp root")
+            let fileAttributes = try FileManager.default.attributesOfItem(atPath: realStatusDir + "/status.json")
+            try expect((fileAttributes[.posixPermissions] as? NSNumber)?.intValue == 0o600,
+                       "status.json must only be readable by its owner")
             realWriter.submit(.init(payload: statusPayload(updatedAt: "R2", marker: "real")))
             try expect(realWriter.waitForIdle() && readRealStatus()["updatedAt"] as? String == "R1",
                        "deduplicated submit must not touch status.json")
+            // 已持有的旧文件句柄仍读到完整旧 JSON，新打开的路径读到新值。
+            let previousReader = try FileHandle(forReadingFrom: URL(fileURLWithPath: realStatusDir + "/status.json"))
+            realWriter.submit(.init(payload: statusPayload(updatedAt: "R3", marker: "changed")))
+            try expect(realWriter.waitForIdle() && readRealStatus()["updatedAt"] as? String == "R3",
+                       "new readers must see the changed file")
+            let previousJSON = try JSONSerialization.jsonObject(with: previousReader.readToEnd() ?? Data()) as? [String: Any]
+            try previousReader.close()
+            try expect(previousJSON?["updatedAt"] as? String == "R1", "status writer must replace, not truncate, the existing file")
             // 7. 写盘异常不崩、不污染指纹：失败后同内容再次提交按原样重试并成功
             struct StatusWriteBoom: Error {}
             var statusFailures = 0
             let flakyWriter = GLMStatusWriter(directory: root.appendingPathComponent("status-writer-flaky").path,
                 queue: DispatchQueue(label: "GlmUsage.self-test.status-flaky"), clock: { statusClock },
-                performWrite: { _, _, _ in
+                performWrite: { _, _ in
                     if statusFailures == 0 { statusFailures += 1; throw StatusWriteBoom() }
                     statusFailures += 1
                 })
@@ -696,7 +738,7 @@ enum GLMOfflineRegression {
             var mergeWriteCount = 0
             let mergeWriter = GLMStatusWriter(directory: root.appendingPathComponent("status-writer-merge").path,
                 queue: mergeQueue, clock: { statusClock },
-                performWrite: { data, _, _ in
+                performWrite: { data, _ in
                     let json = (try JSONSerialization.jsonObject(with: data) as? [String: Any]) ?? [:]
                     mergePayloads.append(json["marker"] as? String ?? "")
                     mergeWriteCount += 1
@@ -783,7 +825,7 @@ enum GLMOfflineRegression {
             }
             let useRejected = Fetcher.parseResetUseResponse(["code": 40_001, "msg": "no available reset"], httpStatus: 200)
             try expect(!useRejected.used && !useRejected.retryable
-                       && (useRejected.error?.contains("no available reset") ?? false),
+                       && useRejected.error == "暂无可用重置卡 · code 40001",
                        "definitive reset use rejection was treated as retryable")
             let noStatus = Fetcher.parseResetUseResponse(["code": 0, "data": ["used": true]], httpStatus: nil)
             try expect(!noStatus.used && noStatus.retryable, "unknown HTTP status must preserve the request")
@@ -873,20 +915,24 @@ enum GLMOfflineRegression {
             try expect(slowEntered.wait(timeout: .now() + 2) == .success && quotaArrived.wait(timeout: .now() + 2) == .success,
                        "quota was blocked by delayed slow request")
             releaseSlow.signal()
-            let subscription = Fetcher.parseSubscription([[
+            let fixtureSubscription = [[
                 "status": "VALID", "productName": "Pro",
                 "valid": "2026-09-26 18:18:52-2027-09-26 10:00:00"
-            ]])
+            ]]
+            let subscription = Fetcher.parseSubscription(fixtureSubscription, now: now)
             try expect(subscription.0?.name == "Pro" && subscription.1 == nil,
                        "valid subscription was not parsed")
             try expect(subscription.0?.expireDate.map { Fmt.fullSec.string(from: $0) }
                        == "2027-09-26 10:00:00",
                        "legacy valid range did not fall back to its end date")
+            guard let expiration = subscription.0?.expireDate else { throw Failure(description: "missing expiry") }
+            try expect(Fetcher.parseSubscription(fixtureSubscription, now: expiration).0 == nil,
+                       "expired subscription must be cleared at its boundary")
             let currentCycle = Fetcher.parseSubscription([[
                 "status": "VALID", "productName": "GLM Coding Lite",
                 "valid": "2027-09-26 10:00:00-2028-09-26 10:00:00",
                 "nextRenewTime": "2027-09-26", "inCurrentPeriod": 1
-            ]])
+            ]], now: now)
             try expect(currentCycle.0?.expireDate.map { Fmt.fullSec.string(from: $0) }
                        == "2027-09-26 10:00:00",
                        "nextRenewTime did not select the current cycle boundary")
@@ -1059,6 +1105,9 @@ enum GLMOfflineRegression {
             try expect(!UpdateCheck.canCompare(local: "unknown", remote: "v1.2.0"), "invalid local version accepted")
             try expect(!UpdateCheck.canCompare(local: "v1.2.0", remote: "unknown"), "invalid remote version accepted")
             try expect(UpdateCheck.canCompare(local: "v1.2.0-3-g123", remote: "v1.3.0"), "valid release comparison rejected")
+            for broken in ["v1..2", "v.1.2", "v1.2.", "v+1.2", "v1"] {
+                try expect(!UpdateCheck.canCompare(local: broken, remote: "v2.0.0"), "malformed local build version accepted")
+            }
 
             try expect(UpdateCheck.displayNotes("  ") == "本版本暂未提供详细更新说明", "empty notes fallback")
             try expect(UpdateCheck.displayNotes("## 新增\n- **功能**") == "新增\n• 功能", "notes formatting")
@@ -1409,9 +1458,12 @@ enum GLMOfflineRegression {
                 previousFill = fill
             }
             // 更新检查与脚本都只认附件完整的 Release；最新空 Release 不遮挡最近可安装版本
+            let zip = "https://github.com/JUNX7764/Glmusage/releases/download/v1.0.11/GlmUsage.zip"
+            let zipAsset = ["name": "GlmUsage.zip", "browser_download_url": zip]
+            let checksumAsset = ["name": "GlmUsage.zip.sha256", "browser_download_url": zip + ".sha256"]
             let completeRelease: [String: Any] = [
                 "tag_name": "v1.0.11", "draft": false, "prerelease": false,
-                "assets": [["name": "GlmUsage.zip"], ["name": "GlmUsage.zip.sha256"]],
+                "assets": [zipAsset, checksumAsset],
             ]
             let emptyRelease: [String: Any] = [
                 "tag_name": "v1.0.12", "draft": false, "prerelease": false, "assets": [],
@@ -1426,6 +1478,13 @@ enum GLMOfflineRegression {
                        "release without SHA256 accepted")
             try expect(UpdateCheck.latestDownloadableTag(in: [emptyRelease]) == nil,
                        "release without assets accepted")
+            for assets in [[zipAsset, zipAsset, checksumAsset],
+                           [zipAsset, ["name": "GlmUsage.zip.sha256", "browser_download_url": "https://example.invalid/other"]]] {
+                var wrong = completeRelease
+                wrong["assets"] = assets
+                try expect(UpdateCheck.latestDownloadableTag(in: [wrong]) == nil,
+                           "updater must not offer mismatched or duplicated assets")
+            }
             var notedRelease = completeRelease; notedRelease["body"] = "测试说明"
             let selectedRelease = UpdateCheck.latestDownloadableRelease(in: [emptyRelease, notedRelease])
             try expect(selectedRelease?.tag == "v1.0.11" && selectedRelease?.notes == "测试说明", "notes belong to selected release")
@@ -1730,6 +1789,10 @@ enum GLMOfflineRegression {
             try expect(CredStore.v2FailureMessage(systemKey: Data()) == CredStore.newCredentialMessage, "v2 upgraded classification wrong")
             try expect(CredStore.resolvePlanCredential(envValue: "fixture-api-key", record: fixtureV2).key == "fixture-api-key", "API override lost")
             let legacy = ["oauth:bigmodel:access_token": fixtureV1, "zcodejwttoken": fixtureV1]
+            try expect(CredStore.resolvePlanCredential(envValue: "  fixture-key\r\n", record: legacy).key == "fixture-key"
+                       && CredStore.resolvePlanCredential(envValue: "\n ", record: legacy, secret: fixtureSecret).key == "fixture-token"
+                       && CredStore.resolvePlanCredential(envValue: "first\nsecond", record: legacy, secret: fixtureSecret).key == nil,
+                       "environment override and fallback must agree on whitespace and invalid keys")
             try expect(CredStore.resolvePlanCredential(record: legacy, secret: fixtureSecret).key == "fixture-token", "legacy OAuth fallback failed")
             try expect(CredStore.resolveResetCredential(record: legacy, secret: fixtureSecret).tokens?.jwt == "fixture-token", "legacy reset credential failed")
             try expect(CredStore.resolvePlanCredential(record: [:]).error != CredStore.newCredentialMessage, "missing credential misclassified")
@@ -1738,6 +1801,13 @@ enum GLMOfflineRegression {
             let mixed = ["coding-plan:api-key:bigmodel": "enc:v2:os:fixture:opaque", "coding-plan:api-key:zai": fixtureV1, "oauth:bigmodel:access_token": fixtureV1]
             let mixedPlan = CredStore.resolvePlanCredential(record: mixed, secret: fixtureSecret, systemKey: Data())
             try expect(mixedPlan.key == nil && mixedPlan.error == CredStore.newCredentialMessage, "v2 account silently fell back")
+            for invalid in ["enc:v3:opaque", "broken", "  "] {
+                var unsupported = mixed
+                unsupported["coding-plan:api-key:bigmodel"] = invalid
+                let result = CredStore.resolvePlanCredentialTyped(record: unsupported, secret: fixtureSecret)
+                try expect(result.key == nil && result.context == nil && !result.error.isEmpty,
+                           "an unknown or damaged preferred key must not fall through to another account")
+            }
             let preferredLegacy = ["coding-plan:api-key:bigmodel": fixtureV1, "coding-plan:api-key:zai": "enc:v2:os:fixture:opaque"]
             try expect(CredStore.resolvePlanCredential(record: preferredLegacy, secret: fixtureSecret).key == "fixture-token", "lower-priority v2 hid usable legacy API key")
 
@@ -2069,6 +2139,8 @@ enum GLMOfflineRegression {
             }
             // UpdateProgressController 阶段识别：覆盖无 v 前缀 tag 下载行与 2/5..5/5 全阶段
             try expect(UpdateProgressController.phase(fromLog: "") == nil
+                       && UpdateProgressController.phase(fromLog: "!! /tmp/4/5 文件访问失败\n") == nil
+                       && UpdateProgressController.phase(fromLog: "==> 下载 1.2.3\n!! 4/5\n") == .downloading
                        && UpdateProgressController.phase(fromLog: "==> 1/5 查找并下载最新可安装 Release\n") == nil
                        && UpdateProgressController.phase(fromLog: "==> 1/5 查找\n==> 下载 1.2.3（https://example.invalid/GlmUsage.zip）\n") == .downloading
                        && UpdateProgressController.phase(fromLog: "==> 下载 v2.0.0（https://example.invalid/GlmUsage.zip）\n") == .downloading
@@ -2116,9 +2188,7 @@ enum GLMOfflineRegression {
                 helper.arguments = ["-c", GLMLaunchAgent.helperScript(direction), "self-test-helper",
                                     "\(pid)", fakePlist.path, "/tmp/fixture/GlmUsage.app",
                                     receiptForHelper.path, GLMLaunchAgent.label, "GlmUsage", "\(maxpolls)"]
-                var env = ProcessInfo.processInfo.environment
-                env["PATH"] = mockBin.path + ":/usr/bin:/bin:/usr/sbin:/sbin"
-                helper.environment = env
+                helper.environment = ["PATH": mockBin.path + ":/usr/bin:/bin:/usr/sbin:/sbin"]
                 helper.standardOutput = FileHandle.nullDevice
                 helper.standardError = FileHandle.nullDevice
                 let startedAt = Date()
@@ -2135,8 +2205,8 @@ enum GLMOfflineRegression {
                 return raw
             }
             let sleeper = Process()
-            sleeper.executableURL = URL(fileURLWithPath: "/bin/sh")
-            sleeper.arguments = ["-c", "sleep 0.7"]
+            sleeper.executableURL = URL(fileURLWithPath: "/bin/sleep")
+            sleeper.arguments = ["0.7"]
             try sleeper.run()
             let onElapsed = try runHelper(.bootstrap, pid: sleeper.processIdentifier, bootstrapFails: false)
             sleeper.waitUntilExit()
@@ -2171,8 +2241,8 @@ enum GLMOfflineRegression {
             try expect(GLMLaunchAgent.consumeResultLog(path: receiptForHelper.path)?
                 .contains("跳过接管动作") == true, "OFF 实例守卫必须写回执")
             let stubborn = Process()
-            stubborn.executableURL = URL(fileURLWithPath: "/bin/sh")
-            stubborn.arguments = ["-c", "sleep 5"]
+            stubborn.executableURL = URL(fileURLWithPath: "/bin/sleep")
+            stubborn.arguments = ["5"]
             try stubborn.run()
             let timeoutElapsed = try runHelper(.bootstrap, pid: stubborn.processIdentifier,
                                                bootstrapFails: false, maxpolls: 3)
@@ -2468,8 +2538,17 @@ extension GLMOfflineRegression {
         }
         var notice = GLMPanelSnapshot()
         notice.design = .flow
-        notice.updateButtonVisible = true
-        try expect(!notice.hasFlowQuotaHeader && !notice.peakFollowsQuota, "banner separates quota from header")
+        let ordinary = notice
+        notice.updateAvailable = true
+        try expect(!notice.hasFlowQuotaHeader && !notice.peakFollowsQuota && notice.updateButtonVisible
+            && notice.containsStructuralChange(to: ordinary) && ordinary.containsStructuralChange(to: notice),
+            "showing or removing the update banner must reflow quota and peak")
+        notice.showingCardSettings = true
+        try expect(!notice.updateButtonVisible, "version banner must not interrupt card settings")
+        notice.showingCardSettings = false
+        notice.updateProgressActive = true
+        try expect(!notice.hasFlowQuotaHeader && !notice.peakFollowsQuota && !notice.canCheckVersion && !notice.updateButtonVisible,
+                   "progress row separates quota from header")
         print("GLM flow surfaces: PASS (512 visibility masks, 3 orders, overview and details)")
     }
 }

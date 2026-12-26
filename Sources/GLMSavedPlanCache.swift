@@ -1,5 +1,47 @@
 import Foundation
 
+/// 一次刷新会解读多项 ZCode 字段。静默读取失败后短暂合并重复查询，避免同一轮
+/// 在主线程反复等待 XPC。交互解锁随时生效，并优先于更早发起的后台读取。
+final class GLMZCodeKeyCache {
+    private let lock = NSLock()
+    private var key: Data?
+    private var reading = false
+    private var retryAfter: TimeInterval = 0
+
+    var isUnlocked: Bool {
+        lock.lock(); defer { lock.unlock() }
+        return key != nil
+    }
+
+    func unlock(_ value: Data) {
+        lock.lock(); defer { lock.unlock() }
+        key = value
+    }
+
+    func allowRetry() {
+        lock.lock(); defer { lock.unlock() }
+        retryAfter = 0
+    }
+
+    func read(clock: () -> TimeInterval = { ProcessInfo.processInfo.systemUptime },
+              lookup: () -> Data?) -> Data? {
+        lock.lock()
+        if let key { lock.unlock(); return key }
+        guard !reading, clock() >= retryAfter else { lock.unlock(); return nil }
+        reading = true
+        lock.unlock()
+
+        let value = lookup()
+        lock.lock(); defer { lock.unlock() }
+        reading = false
+        if key == nil {
+            key = value
+            if value == nil { retryAfter = clock() + 5 }
+        }
+        return key
+    }
+}
+
 /// 只缓存本进程的套餐读取状态。钥匙串查询始终在锁外，显式连接/断开优先于在途结果。
 final class GLMSavedPlanCache {
     typealias Result = GLMKeychainReadResult

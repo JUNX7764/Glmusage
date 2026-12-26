@@ -63,10 +63,15 @@ extension AppDelegate {
             addToRoot(editor, in: root)
         } else {
             cardSettingsEditor = nil
-            // 更新进行中：原按钮位置换成进度行（重开面板也在此恢复）；空闲时才显示更新按钮
+            // 发现新版本时显示更新入口。说明和安装进度在原位置替换它。
             if s.updateProgressActive { addToRoot(UpdateProgressRowView(), in: root) }
             else if let confirmation = s.updateConfirmation { addToRoot(makeUpdateConfirmation(tag: confirmation.tag, notes: confirmation.notes, width: panelContentWidth - 32), in: root) }
-            else if s.updateButtonVisible { addToRoot(panelButton("⬆ 新版本可用，点击更新", #selector(onUpdateApp), prominent: true), in: root) }
+            else if s.updateButtonVisible {
+                let update = panelButton("⬆ 新版本可用，点击更新", #selector(onUpdateApp), prominent: true)
+                update.identifier = .init("GLMRole.update.available")
+                update.setAccessibilityLabel("新版本可用，点击查看更新说明")
+                addToRoot(update, in: root)
+            }
 
             // 连接恢复（自动连接恢复特性）：统一判定授权/不可用并给出单一「修复连接」入口
             if s.recoveryAction != .none {
@@ -190,7 +195,8 @@ extension AppDelegate {
         }
         if old.material != new.material || old.planTier != new.planTier || old.planPillTooltip != new.planPillTooltip ||
             old.accountEmail != new.accountEmail || old.accountEmailIsZCode != new.accountEmailIsZCode
-            || (new.isFlow && old.quota.subscriptionLine != new.quota.subscriptionLine) {
+            || (new.isFlow && (old.quota.subscriptionLine != new.quota.subscriptionLine
+                    || old.updateAvailable != new.updateAvailable)) {
             panelInstall(makePanelHeader(new), in: panelHeaderSlot)
             changed = true
         }
@@ -198,7 +204,8 @@ extension AppDelegate {
         if old.material != new.material || old.updateMessage != new.updateMessage
             || old.quotaLastOKText != new.quotaLastOKText || old.refreshInFlight != new.refreshInFlight
             || old.refreshBusy != new.refreshBusy || old.refreshReceipt != new.refreshReceipt
-            || old.failureSummary != new.failureSummary || old.quotaFailure != new.quotaFailure {
+            || old.failureSummary != new.failureSummary || old.quotaFailure != new.quotaFailure
+            || (!new.isFlow && old.updateAvailable != new.updateAvailable) {
             panelInstall(makePanelFooter(new), in: panelFooterSlot)
             changed = true
         }
@@ -341,7 +348,9 @@ extension AppDelegate {
         if previous.design != next.design {
             return savedPanelReadingPosition ?? GLMPanelReadingPosition(cardID: nil, distance: 0, scrollY: 0)
         }
-        if previous.isSecondaryPage && !next.isSecondaryPage {
+        let readingOtherPage = previous.isSecondaryPage || previous.updateConfirmation != nil
+        let enteringOtherPage = next.isSecondaryPage || next.updateConfirmation != nil
+        if readingOtherPage && !enteringOtherPage {
             defer { returnReadingPosition = nil }
             return returnReadingPosition
         }
@@ -349,7 +358,7 @@ extension AppDelegate {
             return GLMPanelReadingPosition(cardID: nil, distance: 0, scrollY: 0)
         }
         let position = capturePanelReadingPosition()
-        if !previous.isSecondaryPage && next.isSecondaryPage {
+        if !readingOtherPage && enteringOtherPage {
             returnReadingPosition = position
             return GLMPanelReadingPosition(cardID: nil, distance: 0, scrollY: 0)
         }
@@ -708,9 +717,8 @@ extension AppDelegate {
             use.widthAnchor.constraint(equalToConstant: 86).isActive = true
             use.heightAnchor.constraint(equalToConstant: 24).isActive = true
             use.isEnabled = model.useButtonEnabled
-            let reason = preview ? "预览模式下无法使用重置卡" : "重置卡使用中"
-            use.toolTip = use.isEnabled ? "使用一张重置卡，立即重置对应额度窗口" : reason
-            use.setAccessibilityLabel(use.isEnabled ? "使用重置卡" : reason)
+            use.toolTip = model.useButtonDisabledReason ?? "使用一张重置卡，立即重置对应额度窗口"
+            use.setAccessibilityLabel(model.useButtonDisabledReason ?? "使用重置卡")
             head.addArrangedSubview(use)
         } else {
             head.addArrangedSubview(panelSymbol("ticket"))
@@ -747,7 +755,10 @@ extension AppDelegate {
         }
         if let summary = model.summary, !compact { addRow(summary, summary: true) }
         for row in model.rows { addRow(row, summary: false) }
-        for line in model.statusLines { addCardContent(panelLabel(line, color: GLMPeakTint.warm), to: card) }
+        for line in model.statusLines {
+            let color: NSColor = s.failureSummary == nil ? GLMPeakTint.warm : .secondaryLabelColor
+            addCardContent(panelLabel(line, color: color), to: card)
+        }
         for line in model.errorLines { addCardContent(panelLabel(line, color: .systemRed), to: card) }
         return card
     }
@@ -1134,7 +1145,7 @@ extension AppDelegate {
         return header
     }
 
-    private func addClassicVersion(to meta: NSView, updateVisible: Bool) -> GLMPanelAction {
+    private func addClassicVersion(to meta: NSView, snapshot: GLMPanelSnapshot) -> GLMPanelAction {
         let shortVersion = BuildInfo.version.split(separator: "-").first.map(String.init) ?? BuildInfo.version
         let version = GLMPanelAction(title: shortVersion, target: self, action: #selector(manualUpdate))
         version.isBordered = false; version.focusRingType = .default; version.wantsLayer = true
@@ -1143,14 +1154,16 @@ extension AppDelegate {
         version.attributedTitle = NSAttributedString(string: shortVersion, attributes: [
             .foregroundColor: GLMPanelUI.material.foreground(.labelColor),
             .font: NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .regular)])
-        version.toolTip = "\(BuildInfo.version) · 点击检查更新"
+        version.toolTip = snapshot.versionHint
+        version.setAccessibilityLabel(version.toolTip)
+        version.isEnabled = snapshot.canCheckVersion
         version.alignment = .center
         version.identifier = NSUserInterfaceItemIdentifier("GLMRole.footer.version")
         version.heightAnchor.constraint(equalToConstant: 24).isActive = true
         version.widthAnchor.constraint(greaterThanOrEqualToConstant: ceil(version.attributedTitle.size().width) + 20).isActive = true
         let dot = GLMAccentDotView(); dot.translatesAutoresizingMaskIntoConstraints = false
         dot.wantsLayer = true; dot.layer?.cornerRadius = 3; dot.layer?.masksToBounds = true
-        dot.isHidden = !updateVisible
+        dot.isHidden = !snapshot.updateButtonVisible
         meta.addSubview(version)
         meta.addSubview(dot)
         NSLayoutConstraint.activate([
@@ -1160,25 +1173,19 @@ extension AppDelegate {
         return version
     }
 
-    // 底栏单行（2026-11-22）：版本胶囊 … spacer … 更新时间 + 刷新按钮；updateMessage 出现时
-    // footer 自然增高（不做 hard 高度约束，面板高度按 fittingSize 计算）。退出仅存 ⚙ 菜单，
-    // ⌘Q 由 GLMPanelRootView 兜底。
-    private func makePanelFooter(_ s: GLMPanelSnapshot) -> NSView {
-        let footer = GLMPanelStack(); footer.orientation = .vertical; footer.alignment = .leading; footer.spacing = 8
-        footer.edgeInsets = NSEdgeInsets()   // NSStackView 默认 6pt insets 会让单行不贴 slot 边缘
-        // 单行不用 NSStackView：gravityAreas 在固定行宽 + 弹性 spacer 下行尾不保证贴右
-        // （实测按钮右缘距 slot 右缘 ~13pt，左右边缘间距不对称），改为普通视图手排约束
-        let meta = NSView(); meta.translatesAutoresizingMaskIntoConstraints = false
-        // 流光把版本入口移到固定页眉，经典保留原版本胶囊。
-        let leading: GLMPanelAction
-        if s.isFlow {
-            leading = flowDetailsButton(s)
-            meta.addSubview(leading)
-        } else {
-            leading = addClassicVersion(to: meta, updateVisible: s.updateButtonVisible)
+    /// 多项失败共用更新时间的位置，不另加警告行。细节保留在悬停、VoiceOver 和详情页。
+    private func makeRefreshStatus(_ s: GLMPanelSnapshot) -> NSView {
+        if let failure = s.failureSummary, !s.showingCardSettings, s.updateConfirmation == nil {
+            let title = s.showingFailureDetails ? "返回面板" : "\(failure.items.count) 项未更新"
+            let details = panelButton(title, #selector(toggleFailureDetails))
+            details.identifier = .init("GLMRole.footer.failureDetails")
+            details.pillNeutral = true
+            details.widthAnchor.constraint(equalToConstant: ceil(details.attributedTitle.size().width) + 16).isActive = true
+            details.toolTip = s.showingFailureDetails ? "返回面板" : failure.details
+            details.setAccessibilityLabel(s.showingFailureDetails ? "返回面板" : failure.text + "，查看详情")
+            if !s.showingFailureDetails { details.setAccessibilityHelp(failure.details) }
+            return details
         }
-        // 更新时间（右一）：成功 → 「额度 HH:mm 更新」；主额度失败 → 红字「刷新失败」，tooltip 保留
-        // 完整 errorLine（含「最后成功 …」原成功时间，时间口径绝不跳到失败时刻）；无数据 → 「—」
         let updatedAt: NSTextField
         if let errorLine = s.quotaFailure {
             updatedAt = panelLabel("刷新失败", size: 11, color: .systemRed)
@@ -1197,9 +1204,30 @@ extension AppDelegate {
         updatedAt.lineBreakMode = .byTruncatingTail
         updatedAt.identifier = NSUserInterfaceItemIdentifier("GLMRole.footer.updatedAt")
         updatedAt.setAccessibilityLabel(updatedAt.toolTip ?? updatedAt.stringValue)
+        return updatedAt
+    }
+
+    // 底栏单行（2026-11-22）：版本胶囊 … spacer … 更新时间 + 刷新按钮；updateMessage 出现时
+    // footer 自然增高（不做 hard 高度约束，面板高度按 fittingSize 计算）。退出仅存 ⚙ 菜单，
+    // ⌘Q 由 GLMPanelRootView 兜底。
+    private func makePanelFooter(_ s: GLMPanelSnapshot) -> NSView {
+        let footer = GLMPanelStack(); footer.orientation = .vertical; footer.alignment = .leading; footer.spacing = 8
+        footer.edgeInsets = NSEdgeInsets()   // NSStackView 默认 6pt insets 会让单行不贴 slot 边缘
+        // 单行不用 NSStackView：gravityAreas 在固定行宽 + 弹性 spacer 下行尾不保证贴右
+        // （实测按钮右缘距 slot 右缘 ~13pt，左右边缘间距不对称），改为普通视图手排约束
+        let meta = NSView(); meta.translatesAutoresizingMaskIntoConstraints = false
+        // 流光把版本入口移到固定页眉，经典保留原版本胶囊。
+        let leading: GLMPanelAction
+        if s.isFlow {
+            leading = flowDetailsButton(s)
+            meta.addSubview(leading)
+        } else {
+            leading = addClassicVersion(to: meta, snapshot: s)
+        }
+        let updatedAt = makeRefreshStatus(s)
         meta.addSubview(updatedAt)
         // 刷新按钮（右二，subtle accent 18% pill）：仅手动刷新在飞时「刷新中…」并禁点，
-        // 自动 10s 轮询不置位；失败信号由更新时间红字承担，按钮文案不变
+        // 自动 10s 轮询不置位；失败信号由同位置的状态或详情按钮承担
         let refresh = GLMPanelAction(title: "刷新", target: self, action: #selector(onRefresh))
         refresh.isBordered = false; refresh.focusRingType = .default; refresh.wantsLayer = true
         refresh.layer?.cornerRadius = 6; refresh.subtleBackground = !s.isFlow
@@ -1249,24 +1277,6 @@ extension AppDelegate {
             updatedAt.leadingAnchor.constraint(greaterThanOrEqualTo: leading.trailingAnchor, constant: 8),
             meta.heightAnchor.constraint(equalToConstant: 28)])
         meta.widthAnchor.constraint(equalTo: footer.widthAnchor).isActive = true
-        if let failure = s.failureSummary, !s.showingCardSettings {
-            let row = panelRow()
-            let label = panelLabel("有 \(failure.items.count) 项未更新", size: 11, color: .systemRed)
-            label.identifier = NSUserInterfaceItemIdentifier("GLMRole.footer.failures")
-            label.maximumNumberOfLines = 2
-            label.lineBreakMode = .byTruncatingTail
-            label.toolTip = failure.details
-            label.setAccessibilityLabel(failure.text + "。详情：" + failure.details.replacingOccurrences(of: "\n", with: "；"))
-            row.addArrangedSubview(label)
-            row.addArrangedSubview(panelSpacer())
-            let details = panelButton(s.showingFailureDetails ? "返回面板" : (s.isFlow ? "失败原因" : "查看详情"), #selector(toggleFailureDetails))
-            details.identifier = NSUserInterfaceItemIdentifier("GLMRole.footer.failureDetails")
-            details.subtleBackground = true
-            details.widthAnchor.constraint(equalToConstant: 78).isActive = true
-            row.addArrangedSubview(details)
-            footer.addArrangedSubview(row)
-            row.widthAnchor.constraint(equalTo: footer.widthAnchor).isActive = true
-        }
         if let msg = s.updateMessage {
             let label = panelLabel(msg, color: .secondaryLabelColor)
             footer.addArrangedSubview(label)

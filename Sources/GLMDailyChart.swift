@@ -139,7 +139,11 @@ final class GLMDailyChartCanvas: NSView {
     }
 
     override func mouseMoved(with event: NSEvent) {
-        let localX = convert(event.locationInWindow, from: nil).x
+        let point = convert(event.locationInWindow, from: nil)
+        // 键盘聚焦后，AppKit 也可能把图外的移动交给当前响应者。
+        // visibleRect 在未裁切的父视图中可能大于画布，不能单靠它判断命中。
+        guard bounds.contains(point), visibleRect.contains(point) else { return }
+        let localX = point.x
         if ProcessInfo.processInfo.environment["GLM_DAILY_DEBUG"] != nil {
             NSLog("GLM_DAILY_DEBUG mouseMoved localX=\(localX) idx=\(dayIndex(atX: localX))")
         }
@@ -159,7 +163,8 @@ final class GLMDailyChartCanvas: NSView {
         let point = convert(event.locationInWindow, from: nil)
         let index = dayIndex(atX: point.x)
         if let start = clickOrigin,
-           index != dayIndex(atX: start.x) || hypot(point.x - start.x, point.y - start.y) >= 3 || !visibleRect.contains(point) {
+           index != dayIndex(atX: start.x) || hypot(point.x - start.x, point.y - start.y) >= 3
+            || !bounds.contains(point) || !visibleRect.contains(point) {
             clickOrigin = nil
         }
         select(index)

@@ -20,6 +20,18 @@ struct GLMOnceReadContext: Equatable {
     }
 }
 
+enum GLMOnceReport {
+    static func cardsLine(_ cards: ResetCards, now: Date) -> String {
+        func summary(_ label: String, _ dates: [Date]?) -> String {
+            guard let dates else { return "\(label) --" }
+            let available = GLMFreshness.availableCards(dates, now: now)
+            let times = available.map { Fmt.fullTime.string(from: $0) }.joined(separator: ", ")
+            return "\(label) x\(available.count)" + (times.isEmpty ? "" : " [\(times)]")
+        }
+        return "cards: " + summary("5h", cards.fiveHour) + " " + summary("week", cards.week)
+    }
+}
+
 func onceMode() {
     let credential = CredStore.loadPlanCredentialTyped()
     guard let key = credential.key else {
@@ -61,8 +73,11 @@ func onceMode() {
         }
     }
     group.enter()
-    Fetcher.fetchToolUsage(apiKey: key, from: GLMLocalModelStats.Period.thirtyDays.windowStart(now: now), to: now, rawKey: start.rawKey) { r, _ in
-        if let r = r { acc.update { $0.tools30d = r } }
+    Fetcher.fetchToolUsage(apiKey: key, from: GLMLocalModelStats.Period.thirtyDays.windowStart(now: now), to: now, rawKey: start.rawKey) { r, error in
+        acc.update {
+            $0.tools30d = r
+            $0.toolsError = r == nil ? (error ?? "no data") : nil
+        }
         group.leave()
     }
     // 重置卡（额度重置卡）+ 套餐到期：与 token 统计同批拉取（登录态 token 与连接 key 相互独立）
@@ -94,7 +109,7 @@ func onceMode() {
         }
         group.leave()
     }
-    _ = group.wait(timeout: .now() + 25)
+    let completed = group.wait(timeout: .now() + 25) == .success
     let live = CredStore.loadPlanCredentialTyped()
     guard start == GLMOnceReadContext(live, rawKey: CredStore.isSavedKeyActive,
                                       scope: GLMUsageScope.current(live), cards: CredStore.loadResetCredential().tokens) else {
@@ -129,17 +144,8 @@ func onceMode() {
     if let t = data.tools30d {
         print("tools 30d: search=\(Fmt.count(t.networkSearch)) webRead=\(Fmt.count(t.webRead))")
     }
-    if let c = data.resetCards {
-        let f5Cards = c.fiveHour ?? []
-        let weekCards = c.week ?? []
-        var s = "cards: 5h x\(f5Cards.count)"
-        let f5 = f5Cards.sorted().map { Fmt.fullTime.string(from: $0) }.joined(separator: ", ")
-        if !f5.isEmpty { s += " [\(f5)]" }
-        s += " week x\(weekCards.count)"
-        let wk = weekCards.sorted().map { Fmt.fullTime.string(from: $0) }.joined(separator: ", ")
-        if !wk.isEmpty { s += " [\(wk)]" }
-        print(s)
-    }
+    if let e = data.toolsError { print("tools 30d error: \(e)") }
+    if let c = data.resetCards { print(GLMOnceReport.cardsLine(c, now: Date())) }
     if let e = data.fiveHourCardsError { print("5h cards error: \(e)") }
     if let e = data.weekCardsError { print("week cards error: \(e)") }
     if let sub = data.subscription {
@@ -155,5 +161,9 @@ func onceMode() {
     if let w = data.weekWarning { print("7d quota warning: \(w)") }
     if let e = data.quotaError { print("quota error: \(e)") }
     print("lastOK: quota=\(Fmt.lastOK(quotaOK)) tokens=\(Fmt.lastOK(tokensOK))")
-    exit(0)
+    guard completed else {
+        fputs("查询超时，以上仅为已返回的部分结果。\n", stderr)
+        exit(1)
+    }
+    exit(quotaOK == nil ? 1 : 0)
 }

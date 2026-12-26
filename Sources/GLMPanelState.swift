@@ -17,8 +17,9 @@ extension AppDelegate {
         s.showingCardSettings = showingCardSettings
         s.updateProgressActive = UpdateProgressController.shared.isActive
         s.updateConfirmation = updateConfirmation.map { .init(tag: $0.tag, notes: $0.notes) }
-        s.updateButtonVisible = (UpdateChecker.shared.available && !preview)
-            || (preview && CommandLine.arguments.contains("--preview-update-notes"))
+        s.updateAvailable = preview
+            ? CommandLine.arguments.contains { ["--preview-update-notes", "--preview-update-test", "--preview-update-available"].contains($0) }
+            : UpdateChecker.shared.available
         s.recoveryAction = recovery
         s.structure = .init(tokenExpanded: tokenExpanded, modelExpandedWindows: expandedModelWindows,
                             dailyExpanded: dailyExpanded, historyExpanded: historyExpanded)
@@ -117,6 +118,10 @@ extension AppDelegate {
                         awaitingInventory: inventory.awaiting.contains(.week)),
             now: now, expanded: resetDetailsExpanded, loginUnsupported: resetLoginUnsupported,
             canUse: !preview && !resetUseInFlight)
+        if s.resetCards.canExpand && !s.resetCards.useButtonEnabled {
+            s.resetCards.useButtonDisabledReason = preview ? "预览模式下无法使用重置卡"
+                : (resetUseInFlight ? "重置卡使用中" : "卡数待更新，请刷新后重试")
+        }
         // 用量情况卡（三窗数值 + 明细 + 异常/过期行）
         let commonLocalFailure = [usage.tokensTodayError, usage.tokens7dError, usage.tokens30dError]
             .allSatisfy { $0 == GLMStartPlanUsage.readFailureMessage }

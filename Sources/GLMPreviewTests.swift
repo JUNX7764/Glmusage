@@ -1,6 +1,28 @@
 import Cocoa
 
 extension AppDelegate {
+    /// AppKit 注册 NSStatusItem 时，窗口可见但高度可能仍为 0。此时 show() 不会显示弹层。
+    /// 只等待离线测试的真实菜单栏锚点，不伪造窗口或跳过后续键盘断言。
+    func whenPreviewAnchorReady(_ open: @escaping () -> Void) {
+        let mode = GLMPreviewMode.current
+        if mode.testsKeyboard { NSApp.activate(ignoringOtherApps: true) }
+        let deadline = ProcessInfo.processInfo.systemUptime + 3
+        func check() {
+            guard mode.testingPopover else { open(); return }
+            if let button = statusItem.button, let window = button.window,
+               window.frame.height > 0, window.screen != nil, !button.bounds.isEmpty {
+                open()
+            } else if ProcessInfo.processInfo.systemUptime < deadline {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { check() }
+            } else {
+                let height = statusItem.button?.window?.frame.height ?? 0
+                fputs("GLM preview: FAIL menu bar anchor unavailable (height \(height)); popover interaction unverified\n", stderr)
+                exit(1)
+            }
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { check() }
+    }
+
     // Optional geometry trace is confined to the isolated fake-data preview.
     func tracePopover(_ reason: String) {
         guard previewPopover && CommandLine.arguments.contains("--preview-trace") else { return }
@@ -251,19 +273,21 @@ extension AppDelegate {
               usage.tools30d?.networkSearch == oldTools?.networkSearch, usage.tools30d?.webRead == oldTools?.webRead,
               fiveHourLastOK == oldTimes.0 && weekLastOK == oldTimes.1 && toolsLastOK == oldTimes.2,
               currentPanelSnapshot().speed.rows == oldSpeedRows else { fail("failure produced receipt or discarded old data") }
-        guard let summary = findPanelView(panelFooterSlot, identifier: "GLMRole.footer.failures") as? NSTextField,
+        guard let summary = findPanelView(panelFooterSlot, identifier: "GLMRole.footer.failureDetails") as? NSButton,
+              summary.title == "3 项未更新",
+              findPanelView(panelFooterSlot, identifier: "GLMRole.footer.updatedAt") == nil,
               let details = summary.toolTip,
               details.contains("请求失败（敏感详情已隐藏）"), details.contains("模拟 MCP 失败"),
               details.contains("本机数据读取失败"), !details.contains("fixture-secret"), !details.contains("Bearer"),
-              summary.accessibilityLabel()?.contains("最后成功") == true,
-              !summary.accessibilityLabel()!.contains("fixture-secret") else { fail("failure summary, tooltip or accessibility sanitization") }
+              summary.accessibilityLabel()?.contains("查看详情") == true,
+              summary.accessibilityHelp() == details, details.contains("最后成功"),
+              summary.accessibilityLabel()?.contains("fixture-secret") == false else { fail("failure summary, tooltip or accessibility sanitization") }
         for view in allViews(panelController.view) {
             guard view.toolTip?.contains("fixture-secret") != true else { fail("sensitive error leaked into a view tooltip") }
         }
         guard currentPanelSnapshot().quota.fiveHour.lastOKLine?.contains("未更新") == true,
               currentPanelSnapshot().mcp.lastOKLine?.contains("未更新") == true else { fail("cards did not retain stale success context") }
-        guard let inspect = findPanelView(panelFooterSlot, identifier: "GLMRole.footer.failureDetails") as? NSButton else { fail("failure details entry missing") }
-        inspect.performClick(nil)
+        summary.performClick(nil)
         let visibleDetails = allViews(panelRoot).compactMap { ($0 as? NSTextField)?.stringValue }.joined()
         guard showingFailureDetails, visibleDetails.contains("模拟 MCP 失败"),
               !visibleDetails.contains("fixture-secret"), visibleDetails.contains("敏感详情已隐藏"),
@@ -462,7 +486,7 @@ extension AppDelegate {
 
     // Test-only AppKit event dispatch. The isolated preview never loads real credentials or history.
     func testHistoryInteraction() {
-        let resultFile = "/tmp/glm_quota_history_test_result.txt"
+        let resultFile = GLMPreviewMode.artifactPath("glm_quota_history_test_result.txt")
         func fail(_ message: String) -> Never {
             fputs("GLM history test: FAIL \(message)\n", stderr)
             try? "FAIL \(message)".write(toFile: resultFile, atomically: true, encoding: .utf8)
@@ -567,7 +591,7 @@ extension AppDelegate {
     // ⚠️ 检查必须用 asyncAfter 链而非嵌套 RunLoop 等待：KVO 处理走 main.async，而主队列
     // 在当前 main-queue 块（本测试自身）排空中不会重入，嵌套 RunLoop 永远等不到它们。
     func testAppearanceObservation() {
-        let resultFile = "/tmp/glm_appearance_test_result.txt"
+        let resultFile = GLMPreviewMode.artifactPath("glm_appearance_test_result.txt")
         func fail(_ message: String) -> Never {
             fputs("GLM appearance test: FAIL \(message)\n", stderr)
             try? "FAIL \(message)".write(toFile: resultFile, atomically: true, encoding: .utf8)
@@ -739,8 +763,7 @@ extension AppDelegate {
         exit(0)
     }
 
-    // 离线回归：每日用量交互（合成数据）。鼠标事件经 NSApp.sendEvent 真实派发
-    // （悬停命中整天宽列、缺失/零日可读、离开保留选中、点击选日、键盘切换），非直接调内部方法。
+    // 卡片设置与各卡折叠入口，使用真实弹层及临时预览布局。
     func testCardSettings() {
         func fail(_ message: String) -> Never {
             fputs("GLM card settings test: FAIL \(message)\n", stderr)
@@ -762,6 +785,7 @@ extension AppDelegate {
             waited += 0.1
             if !popover.isShown { togglePanel() }
         }
+        guard popover.isShown else { fail("popover unavailable; card interaction unverified") }
         // 生产布局偏好基线：preview 全程不得写入，结束前逐字节比对（不假定用户原先没有该配置）
         let productionLayoutData = UserDefaults.standard.data(forKey: GLMPanelLayout.defaultsKey)
         let expectedDefault = GLMPanelCardID.allCases.map(\.rawValue)
@@ -1440,7 +1464,7 @@ extension AppDelegate {
                   pending.usage.sevenDays.lastOKLine?.contains("未更新") == true,
                   pending.usage.thirtyDays.lastOKLine?.contains("未更新") == true,
                   texts(panelController.view).filter({ $0.contains(failure) }).isEmpty,
-                  (findPanelView(panelFooterSlot, identifier: "GLMRole.footer.failures") as? NSTextField)?.toolTip?.contains(failure) == true else {
+                  (findPanelView(panelFooterSlot, identifier: "GLMRole.footer.failureDetails") as? NSButton)?.toolTip?.contains(failure) == true else {
                 fail("stale local usage or centralized failure summary")
             }
             usage.tokensToday = nil
@@ -1459,8 +1483,8 @@ extension AppDelegate {
                   first.usage.today.lastOKLine?.contains("未更新") == true,
                   first.usage.sevenDays.lastOKLine?.contains("未更新") == true,
                   first.usage.thirtyDays.lastOKLine?.contains("未更新") == true,
-                  texts(panelController.view).contains("有 3 项未更新"),
-                  (findPanelView(panelFooterSlot, identifier: "GLMRole.footer.failures") as? NSTextField)?.toolTip?.contains(failure) == true else {
+                  let details = findPanelView(panelFooterSlot, identifier: "GLMRole.footer.failureDetails") as? NSButton,
+                  details.title == "3 项未更新", details.toolTip?.contains(failure) == true else {
                 fail("first local failure or centralized summary")
             }
             usage = saved
@@ -1608,7 +1632,7 @@ extension AppDelegate {
     func testQuotaInteraction() {
         func fail(_ message: String) -> Never {
             fputs("GLM quota test: FAIL \(message)\n", stderr)
-            try? "FAIL \(message)".write(toFile: "/tmp/glm_quota_test_result.txt", atomically: true, encoding: .utf8)
+            try? "FAIL \(message)".write(toFile: GLMPreviewMode.artifactPath("glm_quota_test_result.txt"), atomically: true, encoding: .utf8)
             exit(1)
         }
         func allViews(_ root: NSView) -> [NSView] { [root] + root.subviews.flatMap(allViews) }
@@ -1692,7 +1716,7 @@ extension AppDelegate {
                   let bitmap = card.bitmapImageRepForCachingDisplay(in: card.bounds) else { fail("gap screenshot") }
             card.cacheDisplay(in: card.bounds, to: bitmap)
             guard let data = bitmap.representation(using: .png, properties: [:]) else { fail("gap screenshot encoding") }
-            do { try data.write(to: URL(fileURLWithPath: "/tmp/glm_quota_gap.png"), options: .atomic) }
+            do { try data.write(to: URL(fileURLWithPath: GLMPreviewMode.artifactPath("glm_quota_gap.png")), options: .atomic) }
             catch { fail("gap screenshot write \(error)") }
         }
         group.mouseExited(with: exitEvent)
@@ -1721,14 +1745,14 @@ extension AppDelegate {
               elapsed.remainingLine?.contains("上次剩余 32%") == true,
               elapsed.resetText == "等待重置确认" else { fail("unconfirmed reset presented an old value as live") }
         print("GLM quota test: PASS (dots, collision, comparison gap, hover callback, real Tab/key window, detail restore, VoiceOver, low/ahead warning)")
-        try? "PASS".write(toFile: "/tmp/glm_quota_test_result.txt", atomically: true, encoding: .utf8)
+        try? "PASS".write(toFile: GLMPreviewMode.artifactPath("glm_quota_test_result.txt"), atomically: true, encoding: .utf8)
         exit(0)
     }
 
     func testDailyInteraction() {
         func fail(_ message: String) -> Never {
             fputs("GLM daily test: FAIL \(message)\n", stderr)
-            try? "FAIL \(message)".write(toFile: "/tmp/glm_daily_test_result.txt", atomically: true, encoding: .utf8)
+            try? "FAIL \(message)".write(toFile: GLMPreviewMode.artifactPath("glm_daily_test_result.txt"), atomically: true, encoding: .utf8)
             exit(1)
         }
         // 前一实例刚退出时 popover 偶发未及弹出：重试打开并轮询等待（≤2s），避免启动竞态误报
@@ -1941,6 +1965,18 @@ extension AppDelegate {
                 fail("cannot create exit event")
             }
             NSApp.sendEvent(exitEvent)
+            // 复现聚焦的画布在 mouseExited 之后仍收到图外 mouseMoved。
+            // 直接走响应者回调，避免事件被图外的其他控件消费。
+            for point in [NSPoint(x: -1, y: canvas.bounds.midY),
+                          NSPoint(x: canvas.bounds.maxX + 1, y: canvas.bounds.midY),
+                          NSPoint(x: canvas.bounds.midX, y: -1),
+                          NSPoint(x: canvas.bounds.midX, y: canvas.bounds.maxY + 1)] {
+                guard let move = NSEvent.mouseEvent(with: .mouseMoved, location: canvas.convert(point, to: nil),
+                    modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
+                    context: nil, eventNumber: 0, clickCount: 0, pressure: 0) else { fail("outside move") }
+                canvas.mouseMoved(with: move)
+                guard canvas.selectedIndex == 20 else { fail("outside hover changed date at \(point)") }
+            }
             // 离开图表保留最后选中值
             guard canvas.selectedIndex == 20,
                   dateLabel.stringValue == GLMDailyUsageSectionView.dayText(for: buckets[20].day) else {
@@ -2089,7 +2125,7 @@ extension AppDelegate {
             print("GLM_DAILY_TEST reopen-selects-latest: PASS")
             print("GLM daily test: PASS (immediate hover and drag, stable comparison row, zero/missing, click/Space baseline, absolute Token delta, today rejection, Esc priority, keyboard, VoiceOver, reopen)")
             fflush(stdout)
-            try? "PASS".write(toFile: "/tmp/glm_daily_test_result.txt", atomically: true, encoding: .utf8)
+            try? "PASS".write(toFile: GLMPreviewMode.artifactPath("glm_daily_test_result.txt"), atomically: true, encoding: .utf8)
             exit(0)
         }
         func runStep(_ index: Int) {
@@ -2117,11 +2153,74 @@ extension AppDelegate {
         panelScroll.layoutSubtreeIfNeeded()
         let cards = panelRoot.arrangedSubviews.compactMap { $0 as? GLMPanelCard }
         guard !cards.isEmpty else { fail("missing cards") }
+        if let daily = usage.dailyTokens {
+            for (days, stats) in [(1, usage.tokensToday), (7, usage.tokens7d), (30, usage.tokens30d)] {
+                guard let stats, stats.totalTokens == daily.suffix(days).compactMap(\.tokens).reduce(0, +),
+                      stats.totalTokens == stats.byModel.reduce(0, { $0 + $1.tokens }) else {
+                    fail("preview chart and \(days)-day totals disagree")
+                }
+            }
+        }
         for card in cards {
             let frame = panelController.view.convert(card.bounds, from: card)
             let left = frame.minX
             let right = panelController.view.bounds.width - frame.maxX
             guard abs(left - 16) < 1, abs(right - 16) < 1 else { fail("card margins: left=\(left) right=\(right), expected 16") }
+        }
+        // 模拟后台发现版本。两种布局都需出现入口，只有主动确认后才允许安装。
+        func updateButton() -> NSButton? {
+            findPanelView(panelRoot, identifier: "GLMRole.update.available") as? NSButton
+        }
+        for design in [GLMPanelDesign.flow, .classic] {
+            panelDesign = design
+            buildPanel()
+            guard var ordinary = lastPanelSnapshot else { fail("missing update snapshot") }
+            ordinary.updateAvailable = false
+            applyPanelSnapshot(ordinary)
+            guard updateButton() == nil, ordinary.hasFlowQuotaHeader == (design == .flow) else {
+                fail("unavailable update still has a banner")
+            }
+            rebuildPanel()
+            guard let banner = updateButton(), banner.isEnabled, banner.title.contains("新版本可用"),
+                  lastPanelSnapshot?.hasFlowQuotaHeader == false, updateConfirmation == nil,
+                  !UpdateProgressController.shared.isActive else { fail("missing new version notice") }
+            rebuildPanel()
+            guard updateButton() === banner else { fail("unchanged refresh rebuilt the banner") }
+            banner.performClick(nil)
+            guard updateConfirmation?.tag == "v99.0.0", textScroll(panelRoot) != nil,
+                  updateButton() == nil, !UpdateProgressController.shared.isActive,
+                  handlePanelEscape(), updateConfirmation == nil, updateButton() != nil else {
+                fail("banner did not enter and exit confirmation")
+            }
+            guard let version = findPanelView(panelController.view, identifier: "GLMRole.footer.version") as? NSButton,
+                  version.isEnabled, version.toolTip?.contains("查看更新说明") == true,
+                  version.accessibilityLabel() == version.toolTip else { fail("version entry") }
+            version.performClick(nil)
+            guard updateConfirmation?.tag == "v99.0.0",
+                  !UpdateProgressController.shared.isActive, handlePanelEscape(),
+                  updateConfirmation == nil else { fail("version click or Esc started an install") }
+        }
+        let progress = UpdateProgressController.shared
+        progress.simulateForPreview(phase: .downloading, fraction: 62)
+        rebuildPanel()
+        guard updateButton() == nil, panelRoot.arrangedSubviews.first is UpdateProgressRowView else {
+            fail("progress must replace the update entry")
+        }
+        // 截取实际构建的 NSAlert，避免离线测试打断用户。
+        var alerts = 0
+        progress.finishError("预览：发布包校验失败") { alert in
+            alerts += 1
+            guard !progress.isActive, alert.messageText == "更新失败",
+                  alert.informativeText.contains("校验失败"), alert.buttons.count == 1 else {
+                fail("missing or incomplete update failure alert")
+            }
+        }
+        rebuildPanel()
+        popoverDidClose(Notification(name: NSPopover.didCloseNotification))
+        buildPanel()
+        guard alerts == 1, updateButton()?.isEnabled == true,
+              !panelRoot.arrangedSubviews.contains(where: { $0 is UpdateProgressRowView }) else {
+            fail("failure repeated or retry unavailable")
         }
         updateConfirmation = ("v99.0.0", Array(repeating: "- 版本更新说明，测试较长内容可以滚动查看。", count: 50).joined(separator: "\n"))
         buildPanel(); panelController.view.layoutSubtreeIfNeeded()
@@ -2144,6 +2243,6 @@ extension AppDelegate {
             let expected = style.effective(liquidSupported: Self.supportsLiquidGlass, reduceTransparency: NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency)
             guard backgroundStyle == style, panelBackground.isHidden == (expected == .classicMaterial), panelEffect.isHidden == (expected != .classicMaterial) else { fail("background \(style.rawValue)") }
         }
-        print("GLM update preview: PASS (centered cards, scroll, refresh, cancel, preview install, close, backgrounds)"); exit(0)
+        print("GLM update preview: PASS (update banner in both designs, click/Esc, progress, one failure alert, retry, centered cards, scroll, refresh, cancel, preview install, close, backgrounds)"); exit(0)
     }
 }

@@ -88,6 +88,24 @@ enum GLMKeychainOfflineTests {
         }
         cacheChecks()
 
+        let zcode = GLMZCodeKeyCache()
+        var reads = 0
+        func unavailable() -> Data? { reads += 1; return nil }
+        for _ in 0..<6 { _ = zcode.read(clock: { 10 }, lookup: unavailable) }
+        _ = zcode.read(clock: { 14.9 }, lookup: unavailable)
+        check(reads == 1 && !zcode.isUnlocked, "repeated ZCode fields must share one failed read")
+        _ = zcode.read(clock: { 15 }, lookup: unavailable)
+        check(reads == 2, "silent retry did not recover after the cooldown")
+        zcode.allowRetry()
+        let recoveredKey = zcode.read(clock: { 16 }) {
+            reads += 1
+            check(zcode.read(clock: { 16 }, lookup: unavailable) == nil, "concurrent read must not block")
+            zcode.unlock(Data([1]))
+            return Data([2])
+        }
+        check(recoveredKey == Data([1]) && zcode.read(lookup: unavailable) == recoveredKey && reads == 3,
+              "an explicit unlock must supersede an older background lookup")
+
         for operation in [GLMKeychainAction.savePlan, .deletePlan, .readPlan, .readZCode] {
             let reply = GLMKeychainClient.validatedReply(.unavailable, after: operation)
             let mutation = operation == .savePlan || operation == .deletePlan

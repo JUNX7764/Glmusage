@@ -1,5 +1,10 @@
 import Cocoa
 
+if CommandLine.arguments.contains("--once") && GLMPreviewMode.current.enabled {
+    fputs("--once 不能与离线预览同时使用\n", stderr)
+    exit(2)
+}
+
 // 独立诊断仅校验双方身份与协议，绝不请求凭据。
 if CommandLine.arguments.contains("--keychain-service-test") {
     #if GLM_KEYCHAIN_XPC
@@ -33,6 +38,10 @@ if CommandLine.arguments.contains("--peak-test") {
         ("2026-10-08 15:00", "🔥", peakLine),
         ("2026-10-08 21:00", nil, offPeak("明天 14:00")),
         ("2026-10-09 01:00", nil, offPeak("今天 14:00")),
+        ("2026-10-09 18:00", nil, offPeak("10-12 14:00")),
+        ("2026-10-10 15:00", nil, offPeak("10-12 14:00")),
+        ("2026-10-11 14:00", nil, offPeak("明天 14:00")),
+        ("2026-10-12 14:00", "🔥", peakLine),
     ]
     var failures = 0
     for (c, emoji, line) in cases {
@@ -53,16 +62,29 @@ if CommandLine.arguments.contains("--peak-test") {
     exit(failures == 0 ? 0 : 1)
 }
 
+for option in ["--preview-menubar", "--preview-screenshot"] {
+    guard let i = CommandLine.arguments.firstIndex(of: option) else { continue }
+    guard CommandLine.arguments.count > i + 1, !CommandLine.arguments[i + 1].hasPrefix("--"),
+          !CommandLine.arguments[i + 1].isEmpty else {
+        fputs("\(option) 需要指定 PNG 输出路径\n", stderr)
+        exit(2)
+    }
+}
+
 // 离线菜单栏图标预览：按生产画法渲染一张带 🔥 badge 的 PNG（不启动 GUI、不读凭据），
 // 供 badge 几何/垂直位置调整时放大对比。用法：--preview-menubar <path>
-if let i = CommandLine.arguments.firstIndex(of: "--preview-menubar"), CommandLine.arguments.count > i + 1 {
+if let i = CommandLine.arguments.firstIndex(of: "--preview-menubar") {
     let line1 = StackImage.Line(badge: "🔥", label: "5H", value: "88%", remaining: 0.88)
     let line2 = StackImage.Line(badge: "", label: "7D", value: "45%", remaining: 0.45)
     let img = StackImage.make(line1: line1, line2: line2, expiringCard: CommandLine.arguments.contains("--preview-reset-expiring"))
     if let tiff = img.tiffRepresentation, let rep = NSBitmapImageRep(data: tiff),
        let png = rep.representation(using: .png, properties: [:]) {
         let path = CommandLine.arguments[i + 1]
-        try? png.write(to: URL(fileURLWithPath: path))
+        do { try png.write(to: URL(fileURLWithPath: path), options: .atomic) }
+        catch {
+            fputs("GlmUsage --preview-menubar: 无法写入 PNG 文件\n", stderr)
+            exit(1)
+        }
         print("GlmUsage --preview-menubar: \(img.size) -> \(path)")
     } else {
         fputs("GlmUsage --preview-menubar: render failed\n", stderr)
@@ -85,10 +107,6 @@ if CommandLine.arguments.contains("--confirm-local-usage") {
 }
 
 if CommandLine.arguments.contains("--once") {
-    guard !GLMPreviewMode.current.enabled else {
-        fputs("--once 不能与离线预览同时使用\n", stderr)
-        exit(2)
-    }
     onceMode()
 }
 

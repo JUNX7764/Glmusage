@@ -1,6 +1,6 @@
 # GlmUsage 发布与回滚说明
 
-> 状态：当前发布清单。最后核对：2026-11-13。
+> 发布清单最后核对于 2026-12-26。
 > 本文区分脚本自动检查与仍需人工完成的验收。
 
 ## 1. 发布资产
@@ -21,12 +21,15 @@ git status --short
 ./GlmUsage.app/Contents/MacOS/GlmUsage --self-test
 ./GlmUsage.app/Contents/MacOS/GlmUsage --peak-test
 python3 -m unittest discover -s tests -p '*_test.py'
-bash -n build.sh scripts/update.sh scripts/release.sh
+git ls-files -z -- '*.sh' | xargs -0 -n 1 bash -n
+codesign --verify --deep --strict GlmUsage.app
+scripts/check-keychain-release.sh GlmUsage.app KeychainService/Release.cdhash
+./GlmUsage.app/Contents/MacOS/GlmUsage --keychain-service-test
 ```
 
 准备 `release-notes/vX.Y.Z.md`，以用户可感知的语言说明本次变化；空文件或已有 Release 说明不一致会阻止发布。确认工作区干净、HEAD 已推送且版本号符合变更类型后，执行 `scripts/release.sh vX.Y.Z`。
 
-脚本要求HEAD与origin/main一致，自动完成远端与身份检查、标签创建、构建、二进制自检、Peak 测试、签名验证、DMG / ZIP 打包与校验、SHA256生成以及Release创建或补全；构建优先使用本机稳定`local-codesign`身份，缺失时回退ad-hoc。
+脚本先核对 `origin` 的拉取和实际推送地址。两者均须唯一，且指向本仓库。确认 HEAD 与 `origin/main` 一致后，再创建标签、构建、运行自检和峰谷测试、检查签名、制作 DMG 和 ZIP 及校验文件。推送使用完整标签引用，关闭自动附带其他标签。已有 Release 的资产处理以脚本检查结果为准。
 
 **脚本不会自动执行 Python 回归、真实面板更新、崩溃回滚或最低系统版本验收。**
 
@@ -38,10 +41,14 @@ bash -n build.sh scripts/update.sh scripts/release.sh
 
 ## 3. 更新链路验收
 
-更新器或更新控制器变化后，至少在真实安装副本上验收：
+面板与脚本均要求标签下各有唯一的 ZIP 和 SHA256 文件，下载地址必须与仓库、标签和文件名完全一致。下载仅走 HTTPS。脚本固定计算 `GlmUsage.zip` 的摘要，并与发布脚本生成的单行文件逐字节比较。
+
+下载包和暂存副本都会核对身份、版本和签名。换包前重新检查启动项的标签和实际程序路径。新版需要同一个目标进程连续驻留约 3 秒，最长观察约 10 秒。回滚先等目标进程退出，无法安全恢复时保留旧包备份。
+
+更新器或更新控制器变化后，还需在获准的真实安装副本上验收以下项目。
 
 1. 安装上一个正式 Release；
-2. 从面板点击更新，观察下载、安装和重启；
+2. 确认发现新版时显示更新按钮和版本号圆点，点开说明并确认安装，观察下载、安装和重启。下载或安装失败时应只弹窗一次，后台检查失败不弹窗。
 3. 核对新版版本、额度加载、重置卡、Popover 交互和自启状态；
 4. 注入启动失败，确认旧包恢复并能重新运行；
 5. 覆盖 LaunchAgent 正常、关闭自启和路径含空格等状态；
@@ -64,7 +71,7 @@ bash -n build.sh scripts/update.sh scripts/release.sh
 
 - 当前构建优先使用本机稳定自签身份，缺失时回退ad-hoc；两者均非Developer ID公证。
 - ZIP 与 SHA256 来自同一 Release，尚无独立发布者签名验证。
-- 尚无 CI 和 macOS 13 / 14 / 15 的完整兼容性矩阵。
+- [GitHub Actions](../../.github/workflows/ci.yml) 在 macOS 26 上执行构建、离线自检、峰谷、Python、Shell 和签名校验。它没有覆盖 macOS 13 / 14 / 15 的完整兼容性矩阵或真实升级。
 - 完整面板点击升级与崩溃回滚应成为更新链路变化的固定验收，而非默认假设已完成。
 
-发布说明必须准确描述验证范围，不宣称“全链路可靠”或“所有系统均已验证”。
+发布说明应区分脚本模拟、隔离签名包演练和真实安装验收。参见[工程审查记录](../verification/2026-12-26-project-review.md)。

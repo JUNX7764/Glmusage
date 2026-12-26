@@ -2,7 +2,41 @@ import Foundation
 import SQLite3
 
 extension GLMOfflineRegression {
+    private static func checkDayChange() throws {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = TimeZone(identifier: "America/Santiago")!
+        // 智利此次换日后直接进入 01:00；前一天仍从 00:00 开始。
+        let now = calendar.date(from: DateComponents(year: 2026, month: 9, day: 6, hour: 12))!
+        let start = calendar.startOfDay(for: now)
+        let last = start.addingTimeInterval(-1)
+        let previous = calendar.startOfDay(for: last)
+        guard GLMRefreshSchedule.windowChanged(since: previous, now: start, calendar: calendar),
+              !GLMRefreshSchedule.windowChanged(since: start, now: now, calendar: calendar),
+              !GLMRefreshSchedule.windowChanged(since: nil, now: start, calendar: calendar),
+              GLMFreshness.isUsageStale(lastSuccess: last, hasData: true, now: start, after: 1800, calendar: calendar),
+              !GLMFreshness.isUsageStale(lastSuccess: last, hasData: false, now: start, after: 1800, calendar: calendar),
+              !GLMFreshness.isStale(lastSuccess: last, hasData: true, now: start, after: 600) else {
+            throw Failure(description: "only day-based usage windows should immediately expire at midnight")
+        }
+        let payload: [String: Any] = [
+            "x_time": ["2026-09-04", "2026-09-05", "2026-09-06"],
+            "modelDataList": [["modelName": "test", "tokensUsage": [2, 0, 5]]]
+        ]
+        guard let timeline = GLMDailyUsage.parseTimeline(payload, timeZone: calendar.timeZone),
+              let old = GLMDailyUsage.frame(from: timeline, calendar: calendar, now: last, days: 2),
+              let new = GLMDailyUsage.frame(from: timeline, calendar: calendar, now: now, days: 2),
+              old.map(\.tokens) == [2, 0], new.map(\.tokens) == [0, 5], new.map(\.day) == [previous, start],
+              GLMDailyComparisonState.remappedSelection(1, from: old, to: new) == 0,
+              GLMDailyComparisonState.remappedSelection(0, from: old, to: new) == nil,
+              GLMDailyComparisonState.remappedSelection(nil, from: old, to: new) == nil,
+              GLMDailyComparisonState.comparableAmount(new[1], now: last, calendar: calendar) == nil,
+              GLMDailyUsage.frame(from: .init(times: [start], totals: []), now: now) == nil else {
+            throw Failure(description: "calendar day mapping, selection or future comparison across midnight DST")
+        }
+    }
+
     static func testUnifiedUsage(root: URL) throws {
+        try checkDayChange()
         func check(_ value: Bool, _ message: String) throws {
             if !value { throw Failure(description: "unified usage: " + message) }
         }
@@ -84,5 +118,18 @@ extension GLMOfflineRegression {
         let noCoverage = GLMLocalModelStats.Snapshot.aligned(names: ["API-only"], samples: local.performance?[.today])
         try check(noCoverage.overall == nil && local.performance?[.sevenDays]?.rows.count == 3 &&
                   local.performance?[.thirtyDays]?.rows.count == 5, "sample boundaries or unmatched models leaked")
+        try check(sqlite3_exec(db, """
+            INSERT INTO model_usage(started_at,provider_id,model_id,status,input_tokens,cache_read_input_tokens,cache_creation_input_tokens) VALUES
+            (\(ms(today)), 'account:bigmodel-start-plan','paid','completed',90,91,0),
+            (\(ms(today)), 'account:bigmodel-start-plan','paid','completed',90,-1,0),
+            (\(ms(today)), 'account:bigmodel-start-plan','unmeasured','completed',90,NULL,30),
+            (\(ms(today)), 'account:bigmodel-start-plan','unmeasured','completed',90,1e999,0);
+            """, nil, nil, nil) == SQLITE_OK, "seed unavailable cache readings")
+        let measurements = try GLMLocalModelStats.load(from: today, to: now, databasePath: path, calendar: calendar)
+        let paid = measurements.rows.first { $0.name == "paid" }
+        let unavailable = measurements.rows.first { $0.name == "unmeasured" }
+        try check(paid?.inputTokens == 90 && paid?.cacheHitRate == 0.9 && paid?.decodeSamples == 3
+                  && unavailable?.inputTokens == 0 && unavailable?.cacheHitRate == nil,
+                  "invalid cache readings must not change measured rates, create zero hits or discard speed samples")
     }
 }

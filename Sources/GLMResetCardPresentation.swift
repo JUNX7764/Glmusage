@@ -67,7 +67,7 @@ enum GLMResetCardPresentation {
         return "\(expiring.count) 张重置卡将在 24 小时内到期 · \(row.name) \(row.detail)"
     }
 
-    static func make(fiveHour: Source, week: Source, now: Date, expanded: Bool?,
+    static func make(fiveHour: Source, week: Source, now: Date, expanded: Bool? = nil,
                      loginUnsupported: Bool = false, canUse: Bool = false) -> Card {
         var card = Card()
         guard !loginUnsupported else {
@@ -84,8 +84,12 @@ enum GLMResetCardPresentation {
         if verified { card.countText = "\(all.count) 张" }
         let expiring = current.prefix { $0.date.timeIntervalSince(now) <= soon }
         card.canExpand = !all.isEmpty
+        // 仅在没有手动选择时自动展开多张临期卡。旧库存和待核对的卡不触发展开。
         card.expanded = card.canExpand && (expanded ?? (expiring.count > 1))
-        card.useButtonEnabled = canUse && !all.isEmpty
+        // 已确认用过的卡数只供核对，等待同一会话的新库存后才允许再次选择该卡种。
+        card.useButtonEnabled = canUse && [fiveHour, week].contains { source in
+            !source.awaitingInventory && source.dates?.contains(where: { $0 > now }) == true
+        }
 
         var counts: [String] = []
         for (name, source) in [("5 小时卡", fiveHour), ("周卡", week)] {
@@ -125,6 +129,12 @@ enum GLMResetCardPresentation {
 struct GLMResetInventoryState {
     private(set) var revision: UInt64 = 0
     private(set) var awaiting = Set<ResetCardType>()
+
+    func selectable(_ type: ResetCardType, in cards: ResetCards?, now: Date) -> [Date] {
+        guard !awaiting.contains(type) else { return [] }
+        let dates = type == .fiveHour ? cards?.fiveHour : cards?.week
+        return GLMFreshness.availableCards(dates ?? [], now: now)
+    }
 
     mutating func clearSession() {
         revision &+= 1

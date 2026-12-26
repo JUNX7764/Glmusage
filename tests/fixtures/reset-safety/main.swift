@@ -34,6 +34,28 @@ let original: [String: GLMPendingResetStore.Entry] = [
 try GLMPendingResetStore.saveChecked(original, dir: dir)
 let reloaded = try GLMPendingResetStore.loadChecked(dir: dir)
 check(reloaded == original, "roundtrip must retain expired records")
+let permissions = try fm.attributesOfItem(atPath: dir + "/pending-resets.json")[.posixPermissions] as? NSNumber
+check(permissions?.intValue == 0o600, "only the owner should be able to read pending requests")
+let future = GLMPendingResetStore.Entry(key: "future", createdAt: now.addingTimeInterval(1), owner: ownerA)
+check(GLMPendingResetStore.decision(future, owner: ownerA, volatileSessionMatches: true, now: now) == .invalidRecord,
+      "a clock reversal cannot extend the retry window")
+let badKeys = try directory("bad-keys")
+for key in ["", " ", " leading", "trailing ", "mid\nline", String(repeating: "x", count: 65)] {
+    let invalid = GLMPendingResetStore.Entry(key: key, createdAt: now, owner: ownerA)
+    check(GLMPendingResetStore.decision(invalid, owner: ownerA, volatileSessionMatches: true, now: now) == .invalidRecord,
+          "invalid wire key was eligible for retry")
+    let json: [String: Any] = ["WEEK": ["key": key, "at": now.timeIntervalSince1970, "owner": ownerA]]
+    try JSONSerialization.data(withJSONObject: json).write(to: URL(fileURLWithPath: badKeys + "/pending-resets.json"))
+    rejects("malformed pending key") { _ = try GLMPendingResetStore.loadChecked(dir: badKeys) }
+    rejects("overwriting valid state with an invalid key") {
+        try GLMPendingResetStore.saveChecked(["WEEK": invalid], dir: dir)
+    }
+}
+rejects("same pending key in two different windows") {
+    try GLMPendingResetStore.saveChecked(["WEEK": original["WEEK"]!, "FIVE_HOUR": original["WEEK"]!], dir: dir)
+}
+let afterInvalid = try GLMPendingResetStore.loadChecked(dir: dir)
+check(afterInvalid == original, "a rejected save must leave the pending record intact")
 check(GLMPendingResetStore.decision(reloaded["WEEK"], owner: ownerB, volatileSessionMatches: true, now: now) == .expired, "expired must block")
 check(GLMPendingResetStore.decision(reloaded["FIVE_HOUR"], owner: ownerA, volatileSessionMatches: false, now: now) == .retry, "same verified account across sessions")
 check(GLMPendingResetStore.decision(reloaded["FIVE_HOUR"], owner: ownerB, volatileSessionMatches: true, now: now) == .differentOwner, "other account cannot reuse or clear pending")
@@ -86,6 +108,11 @@ rejects("write failure") { try GLMPendingResetStore.saveChecked(reloaded, dir: b
 let link = try directory("symlink")
 try fm.createSymbolicLink(atPath: link + "/pending-resets.json", withDestinationPath: dir + "/pending-resets.json")
 rejects("symlink") { _ = try GLMPendingResetStore.loadChecked(dir: link) }
+let special = try directory("special")
+check(mkfifo(special + "/pending-resets.json", 0o600) == 0, "create pending FIFO")
+check(mkfifo(special + "/pending-resets.lock", 0o600) == 0, "create lock FIFO")
+rejects("reading FIFO") { _ = try GLMPendingResetStore.loadChecked(dir: special) }
+rejects("locking FIFO") { _ = try GLMPendingResetStore.Lock(dir: special) }
 func testLock() throws {
     let first = try GLMPendingResetStore.Lock(dir: dir)
     rejects("concurrent lock") { _ = try GLMPendingResetStore.Lock(dir: dir) }

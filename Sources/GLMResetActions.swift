@@ -6,7 +6,7 @@ extension AppDelegate {
     private func ensureResetSession(_ session: String) -> Bool {
         guard resetCardSession == session else {
             bindResetCardSession(session)
-            refresh(tokens: true, manual: true)
+            refreshAfterChange()
             setUpdateMessage("ZCode 登录状态已变化，正在刷新重置卡；本次未发送。", dismissAfter: 8)
             return false
         }
@@ -23,11 +23,12 @@ extension AppDelegate {
             }
             guard ensureResetSession(GLMResetIdentity.session(jwt: tokens.jwt, maas: tokens.maas)) else { return }
         }
-        let f5 = GLMFreshness.availableCards(usage.resetCards?.fiveHour ?? [], now: Date())
-        let wk = GLMFreshness.availableCards(usage.resetCards?.week ?? [], now: Date())
+        let now = Date()
+        let f5 = inventory.selectable(.fiveHour, in: usage.resetCards, now: now)
+        let wk = inventory.selectable(.week, in: usage.resetCards, now: now)
         switch (f5.isEmpty, wk.isEmpty) {
         case (true, true):
-            setUpdateMessage("重置卡：暂无可用", dismissAfter: 4)
+            setUpdateMessage(inventory.awaiting.isEmpty ? "重置卡：暂无可用" : "卡数待更新，请刷新后重试", dismissAfter: 4)
         case (false, true):
             beginUseReset(.fiveHour)
         case (true, false):
@@ -68,10 +69,8 @@ extension AppDelegate {
         guard ensureResetSession(session) else { return }
         let accountOwner = CredStore.resetAccountOwner(record: record, maas: maas)
         let owner = accountOwner ?? GLMResetIdentity.volatileOwner
-        let available = GLMFreshness.availableCards(
-            type == .fiveHour ? (usage.resetCards?.fiveHour ?? []) : (usage.resetCards?.week ?? []),
-            now: Date())
-        guard let nearest = available.min() else {
+        let available = inventory.selectable(type, in: usage.resetCards, now: Date())
+        guard let nearest = available.first else {
             setUpdateMessage("\(type.displayName)：暂无可用", dismissAfter: 4); return
         }
         // 仅直接 OAuth token 的 user_info 与本次 maas token 同源；关联账号不猜邮箱。
@@ -85,6 +84,10 @@ extension AppDelegate {
         alert.addButton(withTitle: "使用")
         alert.addButton(withTitle: "取消")
         guard alert.runModal() == .alertFirstButtonReturn else { return }
+        guard !resetUseInFlight, inventory.selectable(type, in: usage.resetCards, now: Date()) == available else {
+            setUpdateMessage("可用卡片已变化，请刷新后重新确认；本次未发送。", dismissAfter: 8)
+            return
+        }
 
         // 持锁覆盖读取、发送和结果清理，避免多个进程各生成一个 key。
         let lock: GLMPendingResetStore.Lock
@@ -112,7 +115,7 @@ extension AppDelegate {
                 && CredStore.resetAccountOwner(record: currentRecord, maas: current.maas) == accountOwner
         }
         guard confirmationStillValid() else {
-            refresh(tokens: true, manual: true)
+            refreshAfterChange()
             setUpdateMessage("ZCode 登录状态已变化，请刷新后重新确认；本次未发送。", dismissAfter: 8); return
         }
         let previous = entries[type.rawValue]
@@ -120,6 +123,8 @@ extension AppDelegate {
         let decision = GLMPendingResetStore.decision(previous, owner: owner,
                                                      volatileSessionMatches: volatileMatches)
         switch decision {
+        case .invalidRecord:
+            setUpdateMessage("重置卡防重记录或系统时间异常，请先核对；本次未发送。", dismissAfter: 10); return
         case .expired:
             setUpdateMessage("该重置卡存在超过 7 天的未决请求，请前往 ZCode 核对余量或使用；本次未发送。", dismissAfter: 10); return
         case .unattributed:
@@ -147,7 +152,7 @@ extension AppDelegate {
                     GLMResetIdentity.forgetVolatile(key: entry.key)
                 } catch { /* 安全保留未决记录 */ }
             }
-            refresh(tokens: true, manual: true)
+            refreshAfterChange()
             setUpdateMessage("ZCode 登录状态已变化，请刷新后重新确认；本次未发送。", dismissAfter: 8); return
         }
         resetUseInFlight = true
@@ -202,8 +207,7 @@ extension AppDelegate {
                 if outcome.used {
                     if self.resetCardSession == session {
                         self.inventory.used(type)
-                        // 已有手动刷新时，下面的重复请求会被合并，仍须立即收回旧的菜单栏提醒。
-                        if self.manualRefreshInFlight { self.renderBar() }
+                        self.updateUI()
                     }
                     self.setUpdateMessage(cleanupFailed
                         ? "已使用\(type.displayName)，但防重记录清理失败；请检查记录文件。"
@@ -219,11 +223,11 @@ extension AppDelegate {
                 // 捕获锁直到异步回调完成，随后在闭包释放时解锁。
                 withExtendedLifetime(lock) {}
                 // 成功/失败都刷新额度与卡数：成功立刻反映新窗口，结果未知用于对账
-                self.refresh(tokens: false, manual: true)
+                self.refreshAfterChange()
                 // 服务端从确认用卡到额度接口反映新窗口可能有秒级延迟：成功后 3 秒补刷一次，避免用量条短暂停在旧值
                 if outcome.used {
                     DispatchQueue.main.asyncAfter(deadline: .now() + 3) { [weak self] in
-                        self?.refresh(tokens: false)
+                        self?.refreshQuotaAfterReset()
                     }
                 }
             }

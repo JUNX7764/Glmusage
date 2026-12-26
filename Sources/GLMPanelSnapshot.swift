@@ -8,7 +8,7 @@ import Foundation
 //   保证「快照相等 ⇔ 渲染内容相等」。分钟粒度意味着 lastOK/重置时间等至多每分钟
 //   产生一次可感知差异，不会让 10s 刷新把快照每轮都打脏。
 // - 全部显式字段 + Equatable；禁止 String(reflecting:) 深比较。
-// - 结构层字段（卡片显隐/排序、设置页、更新横幅/进度行/按钮、恢复入口、展开收起、
+// - 结构层字段（卡片显隐/排序、设置页、更新按钮/确认/进度行、恢复入口、展开收起、
 //   周期切换）单独归类：任一变化必须整棵重建，不走逐卡短路（containsStructuralChange）。
 // - 所有子结构字段带默认值：memberwise 空初始化即可构造基线，供 --self-test 等价性断言。
 
@@ -34,15 +34,20 @@ struct GLMPanelSnapshot: Equatable {
     var flowPeakExpanded = false
     var layout = GLMPanelLayout.default
     var showingCardSettings = false
+    var updateAvailable = false
     var updateProgressActive = false
     var updateConfirmation: Confirmation?
-    var updateButtonVisible = false
+    var canCheckVersion: Bool { !isSecondaryPage && updateConfirmation == nil && !updateProgressActive }
+    var updateButtonVisible: Bool { updateAvailable && canCheckVersion }
     var recoveryAction: GLMConnectionRecovery.Action = .none
     var structure = Structure()
     /// 生效背景、明暗与增强对比度；变化走逐卡/头底增量，不属于布局结构变化。
     var material = GLMPanelMaterial.solid
 
     // MARK: 头部 / 底部（局部更新单元）
+    var versionHint: String {
+        BuildInfo.version + (updateAvailable ? " · 有新版本，点击查看更新说明" : " · 点击检查更新")
+    }
 
     var planTier: GLMPlanTier = .unknown
     var planPillTooltip: String?
@@ -146,6 +151,7 @@ struct GLMPanelSnapshot: Equatable {
         var loginGuidance: String?
         var canExpand = false
         var expanded = false
+        var useButtonDisabledReason: String?
         var summary: Row?
         var rows: [Row] = []
         var statusLines: [String] = []        // 即使多项失败合并，各卡仍保留上次成功时间
@@ -288,7 +294,7 @@ struct GLMPanelSnapshot: Equatable {
 
     // MARK: 分类比较
 
-    /// 结构性变化：布局/设置页/横幅/进度行/更新按钮/恢复入口/展开收起/周期切换。
+    /// 结构性变化：布局/设置页/更新按钮/更新确认/进度行/恢复入口/展开收起/周期切换。
     /// 任一成立必须整棵重建，不得逐卡短路。
     func containsStructuralChange(to other: GLMPanelSnapshot) -> Bool {
         design != other.design || flowDetails != other.flowDetails

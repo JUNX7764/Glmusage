@@ -39,7 +39,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     let panelEffect = NSVisualEffectView()
     let panelBackground = GLMPanelBackground()
     let panelMaterialVeil = GLMPanelMaterialVeil()
-    var backgroundStyle = GLMPanelBackgroundStyle.parse(UserDefaults.standard.string(forKey: GLMPanelBackgroundStyle.defaultsKey))
+    var backgroundStyle: GLMPanelBackgroundStyle = GLMPreviewMode.current.enabled
+        ? .solid : .parse(UserDefaults.standard.string(forKey: GLMPanelBackgroundStyle.defaultsKey))
     var previewMaterialCapabilities: (liquidSupported: Bool, reduceTransparency: Bool, increasedContrast: Bool)?
     private var backgroundObserver: NSObjectProtocol?
     var updateConfirmation: (tag: String, notes: String)?
@@ -87,6 +88,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     var manualRefreshReceiptDismissal: DispatchWorkItem?
     // token 统计每 N 个刷新周期拉一次（主循环 10s × 30 = 5 分钟；额度窗口每轮都刷）
     private let tokenEveryCycles = 30
+    var lastSlowWindowDay: Date?
     // 数据过期阈值：额度 10 分钟、token 统计 30 分钟——超过该时长未成功刷新即在 UI 标 ⚠️
     let quotaStaleAfter: TimeInterval = 600
     private let tokensStaleAfter: TimeInterval = 1800
@@ -316,8 +318,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         if preview {
             if CommandLine.arguments.contains("--preview-dark") { NSApp.appearance = NSAppearance(named: .darkAqua) }
             // 几何测试需保留展开模型所需的高度余量；每日图交互由独立测试覆盖。
-            if CommandLine.arguments.contains("--preview-quota-history-test") { try? FileManager.default.removeItem(atPath: "/tmp/glm_quota_history_test_result.txt") }
-            if CommandLine.arguments.contains("--preview-appearance-test") { try? FileManager.default.removeItem(atPath: "/tmp/glm_appearance_test_result.txt") }
             installPreviewData()
             // 卡片设置回归的基线必须是默认布局：忽略生产 UserDefaults 里可能存在的自定义顺序
             panelLayout = panelDesign.defaultLayout
@@ -360,7 +360,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
                 NSApp.activate(ignoringOtherApps: true)
             }
             if GLMPreviewMode.current.autoOpen {
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak self] in
+                whenPreviewAnchorReady { [weak self] in
                     guard let self = self else { return }
                     self.togglePanel()
                     if CommandLine.arguments.contains("--preview-popover-test") {
@@ -491,7 +491,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         }
         rebuildPanel()
         renderBar()
-        // 面板内更新进度：状态翻转时重建面板（按钮↔进度行），进度百分比由进度行自刷；
+        // 面板内更新进度：状态翻转时重建面板，进度百分比由进度行自刷；
         // 菜单栏 toolTip 同步更新状态，面板关闭时更新也在后台继续
         updateProgressObserver = NotificationCenter.default.addObserver(
             forName: UpdateProgressController.didChangeNotification, object: nil, queue: .main
@@ -577,10 +577,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     }
     var fiveHourStale: Bool { isStale(fiveHourLastOK, hasData: usage.fiveHour != nil, after: quotaStaleAfter) }
     var weekStale: Bool { isStale(weekLastOK, hasData: usage.week != nil, after: quotaStaleAfter) }
-    var tokensTodayStale: Bool { isStale(tokensTodayLastOK, hasData: usage.tokensToday != nil, after: tokensStaleAfter) }
-    var tokens7dStale: Bool { isStale(tokens7dLastOK, hasData: usage.tokens7d != nil, after: tokensStaleAfter) }
-    var tokens30dStale: Bool { isStale(tokens30dLastOK, hasData: usage.tokens30d != nil, after: tokensStaleAfter) }
-    var toolsStale: Bool { isStale(toolsLastOK, hasData: usage.tools30d != nil, after: tokensStaleAfter) }
+    // 按自然日统计的窗口在换日后立即待更新，不能把昨日快照当作今日的新数据。
+    private func usageStale(_ lastOK: Date?, hasData: Bool) -> Bool {
+        GLMFreshness.isUsageStale(lastSuccess: lastOK, hasData: hasData, now: Date(), after: tokensStaleAfter)
+    }
+    var tokensTodayStale: Bool { usageStale(tokensTodayLastOK, hasData: usage.tokensToday != nil) }
+    var tokens7dStale: Bool { usageStale(tokens7dLastOK, hasData: usage.tokens7d != nil) }
+    var tokens30dStale: Bool { usageStale(tokens30dLastOK, hasData: usage.tokens30d != nil) }
+    var toolsStale: Bool { usageStale(toolsLastOK, hasData: usage.tools30d != nil) }
     var fiveHourCardsStale: Bool {
         isStale(fiveHourCardsLastOK, hasData: usage.resetCards?.fiveHour != nil, after: cardsStaleAfter)
     }
@@ -590,9 +594,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     var subscriptionStale: Bool {
         isStale(subscriptionLastOK, hasData: usage.subscription != nil, after: cardsStaleAfter)
     }
-    // 每日桶：与慢项同节奏刷新；超过 30 分钟未成功视为过期（仅用于简短「待更新」提示）
+    // 每日桶与周期用量共用换日和 30 分钟过期规则。
     var dailyStale: Bool {
-        isStale(dailyLastOK, hasData: usage.dailyTokens != nil, after: tokensStaleAfter)
+        usageStale(dailyLastOK, hasData: usage.dailyTokens != nil)
     }
 
     private func attachBarAppearanceObserver() {
@@ -639,16 +643,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
 
     // 菜单栏显示：5H / 7D 两行堆叠（显示余额）；峰谷/过期 emoji 作为 badge 向左突出，正文列保持对齐
     // （⚠️ 放在峰谷 emoji 之后，不影响 Peak 判定；token 组无菜单栏行，仅在下拉菜单标注）
-    /// 进度行自己刷新文本与百分比；这里只在「进行中」状态翻转时重建面板（按钮↔进度行），
-    /// 并刷新菜单栏 toolTip。失败时面板若开着，额外给一条可重试的提示。
+    /// 进度行自己更新百分比。安装失败由更新控制器提示一次，面板恢复更新入口。
     private func updateProgressDidChange() {
-        let active = UpdateProgressController.shared.isActive
-        if active != updateProgressWasActive {
+        let progress = UpdateProgressController.shared
+        let active = progress.isActive
+        if active != updateProgressWasActive || progress.phase == .failed {
             updateProgressWasActive = active
-            rebuildPanel(force: true)   // 按钮↔进度行是结构变化，不走快照短路
-            if !active, UpdateProgressController.shared.phase == .failed {
-                setUpdateMessage("更新失败，详见弹窗提示", dismissAfter: 8)
-            }
+            rebuildPanel()
         }
         renderBar()
     }
@@ -709,7 +710,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     // 旧 1s 限频由写盘器去重取代（时间戳字段剔除出比对 payload，更新下载高频 renderBar 不再触发写盘）。
     private lazy var statusWriter: GLMStatusWriter = {
         // 预览/GUI 回归进程与自检同款隔离：不写真实自诊断文件（临时目录，系统自动回收）
-        GLMStatusWriter(directory: preview ? NSTemporaryDirectory() + "GlmUsage-preview-status" : Self.supportDir)
+        GLMStatusWriter(directory: preview ? GLMPreviewMode.artifactPath("GlmUsage-preview-status") : Self.supportDir)
     }()
 
     // 自诊断：把渲染内容经 GLMStatusWriter 写到本地，便于排查
@@ -730,6 +731,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             "tokens7d": tokens7dLastOK.map { Fmt.iso8601.string(from: $0) } ?? "",
             "tokens30d": tokens30dLastOK.map { Fmt.iso8601.string(from: $0) } ?? "",
             "tools30d": toolsLastOK.map { Fmt.iso8601.string(from: $0) } ?? "",
+            "daily": dailyLastOK.map { Fmt.iso8601.string(from: $0) } ?? "",
             "fiveHourCards": fiveHourCardsLastOK.map { Fmt.iso8601.string(from: $0) } ?? "",
             "weekCards": weekCardsLastOK.map { Fmt.iso8601.string(from: $0) } ?? "",
             "subscription": subscriptionLastOK.map { Fmt.iso8601.string(from: $0) } ?? ""
@@ -738,6 +740,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             "fiveHour": fiveHourStale, "week": weekStale,
             "tokensToday": tokensTodayStale, "tokens7d": tokens7dStale,
             "tokens30d": tokens30dStale, "tools30d": toolsStale,
+            "daily": dailyStale,
             "fiveHourCards": fiveHourCardsStale, "weekCards": weekCardsStale,
             "subscription": subscriptionStale
         ]
@@ -960,6 +963,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     }
 
     func handlePanelEscape() -> Bool {
+        if updateConfirmation != nil {
+            cancelUpdateConfirmation()
+            return true
+        }
         if showingCardSettings {
             if cardSettingsEditor?.cancelDrag() != true { finishCardSettings() }
             return true
@@ -978,13 +985,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
 
     func installClickMonitors() {
         removeClickMonitors()
-        globalClickMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] _ in
-            let location = NSEvent.mouseLocation
-            DispatchQueue.main.async {
-                guard let self = self, self.popover.isShown else { return }
-                if let button = self.statusItem.button, let window = button.window,
-                   window.convertToScreen(button.convert(button.bounds, to: nil)).contains(location) { return }
-                self.popover.performClose(nil)
+        // 离线交互测试使用 applicationDefined，不让其他应用中的真实点击关闭测试弹层。
+        if !GLMPreviewMode.current.testingPopover {
+            globalClickMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] _ in
+                let location = NSEvent.mouseLocation
+                DispatchQueue.main.async {
+                    guard let self = self, self.popover.isShown else { return }
+                    if let button = self.statusItem.button, let window = button.window,
+                       window.convertToScreen(button.convert(button.bounds, to: nil)).contains(location) { return }
+                    self.popover.performClose(nil)
+                }
             }
         }
         localClickMonitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown, .keyDown]) { [weak self] event in
@@ -1067,12 +1077,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     }
 
     @objc func manualUpdate() {
+        guard let snapshot = lastPanelSnapshot, snapshot.canCheckVersion else { return }
+        if snapshot.updateAvailable { onUpdateApp(); return }
         if preview { setUpdateMessage("预览：当前已是最新版本", dismissAfter: 3); return }
         setUpdateMessage("正在检查更新…")
         UpdateChecker.shared.check(force: true) { [weak self] in
             guard let self = self else { return }
-            let message = UpdateChecker.shared.lastError ?? (UpdateChecker.shared.available ? "发现新版本" : "当前已是最新版本")
-            self.setUpdateMessage(message, dismissAfter: 3)
+            // 后续操作的结果优先。即使用户已经关闭面板，也不会替他重开。
+            guard self.updateMessage == "正在检查更新…" else { self.rebuildPanel(); return }
+            if UpdateChecker.shared.available, UpdateChecker.shared.lastError == nil {
+                self.setUpdateMessage(nil)
+                if self.panelDisplayed, self.lastPanelSnapshot?.canCheckVersion == true { self.onUpdateApp() }
+            } else {
+                self.setUpdateMessage(UpdateChecker.shared.lastError ?? "当前已是最新版本", dismissAfter: 3)
+            }
         }
     }
 
@@ -1176,6 +1194,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
 
     private var connectingPlan = false
     private(set) var keychainInteractionInFlight = false
+    var refreshAfterKeychain = false
     private let keychainQueue = DispatchQueue(label: "GlmUsage.keychain-interaction", qos: .userInitiated)
 
     // 系统弹窗可能等待很久，不能让菜单栏主线程同步等待。授权期间合并重复点击。
@@ -1190,6 +1209,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
                 guard let self else { return }
                 self.keychainInteractionInFlight = false
                 finish(self, outcome)
+                if self.refreshAfterKeychain { self.refreshAfterChange() }
             }
         }
     }
@@ -1201,7 +1221,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         bindHistoryContext(nil)
         setUpdateMessage("钥匙串操作结果待确认，正在重新读取", dismissAfter: 8)
         updateUI()
-        refresh(tokens: true)
+        refreshAfterChange()
     }
 
     @objc func onRepairConnection() {
@@ -1226,7 +1246,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         }) { app, unlocked in
             if unlocked {
                 app.setUpdateMessage("凭据已解锁，正在恢复自动读取", dismissAfter: 4)
-                app.refresh(tokens: true, manual: true)
+                app.refreshAfterChange()
             } else {
                 app.setUpdateMessage("暂时无法解锁钥匙串，可重试或点击「GLM 用量」检查连接", dismissAfter: 8)
             }
@@ -1278,7 +1298,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
                     app.bindHistoryContext(nil)
                     app.updateUI()
                     app.setUpdateMessage("已断开连接，改用 ZCode 凭据自动读取", dismissAfter: 5)
-                    app.refresh(tokens: true, manual: true)
+                    app.refreshAfterChange()
                 }
                 app.presentPanelForFeedback(trigger: .asyncCallback)
             }
@@ -1297,7 +1317,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             presentPanelForFeedback(trigger: .modalReturn)
             return
         }
-        guard !key.unicodeScalars.contains(where: { CharacterSet.whitespacesAndNewlines.union(.controlCharacters).contains($0) }) else {
+        guard CredStore.isValidPlanKey(key) else {
             setUpdateMessage("请只粘贴套餐 API Key", dismissAfter: 4)
             presentPanelForFeedback(trigger: .modalReturn)
             return
@@ -1325,7 +1345,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
                         app.lastAttemptAt = Date()
                         app.applyQuota(result)
                         app.setUpdateMessage("套餐已连接，正在刷新", dismissAfter: 5)
-                        app.refresh(tokens: true, manual: true)
+                        app.refreshAfterChange()
                     }
                     app.presentPanelForFeedback(trigger: .asyncCallback)
                 }
@@ -1352,7 +1372,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         refresh(tokens: true, manual: true)
     }
 
-    // 更新检查完成后无条件重建菜单：横幅出现/消失都靠它自愈（刷新周期 ≤10s 也会兜底重建）
+    // 新版本通过面板更新按钮和版本号圆点提示。后台检查失败不会弹窗。
     private func checkForUpdate() {
         UpdateChecker.shared.check { [weak self] in self?.updateUI() }
     }
@@ -1511,7 +1531,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     }
     @objc private func cancelUpdateConfirmation() { updateConfirmation = nil; buildPanel() }
     @objc func onUpdateApp() {
-        if preview && CommandLine.arguments.contains("--preview-update-notes") {
+        guard lastPanelSnapshot?.updateButtonVisible == true else { return }
+        if preview {
             updateConfirmation = ("v99.0.0", "## 新增\n- 面板背景可自由切换\n\n## 优化\n- 更新前可查看本次变化")
             buildPanel(); return
         }
@@ -1528,15 +1549,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         }
         AnonymousStats.updateConfirmed()
         if Bundle.main.bundleURL.path.contains("/AppTranslocation/") {
-            let alert = NSAlert(); alert.messageText = "无法原地更新"
-            alert.informativeText = "GlmUsage 正在从临时位置运行，无法原地替换。请退出应用，把 GlmUsage.app 拖入「应用程序」文件夹后从那里打开。"
-            alert.addButton(withTitle: "好"); alert.runModal(); buildPanel(); return
+            UpdateProgressController.shared.finishError("无法从临时位置更新。请退出应用，将 GlmUsage.app 移到「应用程序」后重新打开。")
+            return
         }
         guard let script = Bundle.main.path(forResource: "update", ofType: "sh") else {
             NSWorkspace.shared.open(UpdateCheck.releasesPage); buildPanel(); return
         }
         UpdateProgressController.shared.start(script: script, tag: confirmation.tag, appPath: Bundle.main.bundleURL.path)
-        buildPanel()
+        rebuildPanel()
     }
 
     @objc func onQuit() { NSApp.terminate(nil) }

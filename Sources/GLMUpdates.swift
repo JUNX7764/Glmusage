@@ -3,9 +3,9 @@ import Cocoa
 
 // 从应用直接启动更新子进程，保留 TCC 的责任应用归属。
 // nohup 与独立的临时脚本确保应用退出换包后，子进程仍能完成更新或回滚。
-// 进度在下拉面板内原位展示（更新按钮变进度行），不再弹独立窗口、不抢占焦点：
+// 进度在下拉面板内原位展示，不弹独立窗口、不抢占焦点：
 // 任务与 UI 解耦，关闭面板不影响更新，重开面板时根据这里的状态恢复进度行；
-// 失败另用 alert 兜底，因为那一刻面板可能已经关闭。
+// 用户确认安装后，失败由应用弹窗提示。换包导致旧进程已退出时，改由脚本兜底。
 final class UpdateProgressController: NSObject {
     static let shared = UpdateProgressController()
     static let didChangeNotification = Notification.Name("GlmUsage.UpdateProgress.didChange")
@@ -16,7 +16,7 @@ final class UpdateProgressController: NSObject {
 
     private(set) var phase: Phase = .idle
     private(set) var fraction: Double = 0   // 仅 downloading 阶段有意义，0–100
-    /// 进行中（含安装重启阶段）；失败/结束后恢复为可点击的更新按钮
+    /// 进行中（含安装重启阶段）暂时禁用版本号入口。
     var isActive: Bool { [.preparing, .downloading, .verifying, .staging, .installing].contains(phase) }
     var statusLine: String {
         switch phase {
@@ -56,8 +56,8 @@ final class UpdateProgressController: NSObject {
             /bin/bash "$1/update.sh" "$2" "$3" > "$1/log" 2>&1
             result=$?
             printf '%s' "$result" > "$1/result.tmp" && /bin/mv "$1/result.tmp" "$1/result"
-            if [ "$result" -ne 0 ] && /usr/bin/grep -q '4/5' "$1/log"; then
-                detail=$(/usr/bin/grep '!!' "$1/log" | /usr/bin/tail -1)
+            if [ "$result" -ne 0 ] && /usr/bin/grep -q '^==> 4/5 ' "$1/log" && ! kill -0 "$4" 2>/dev/null; then
+                detail=$(/usr/bin/grep '^!! ' "$1/log" | /usr/bin/tail -1)
                 /usr/bin/osascript - "${detail:-更新未完成，请查看日志。}" "$1/log" <<'APPLESCRIPT' >/dev/null 2>&1
             on run argv
                 display dialog ((item 1 of argv) & return & return & "日志：" & (item 2 of argv)) with title "更新失败" buttons {"好"} default button 1 with icon caution
@@ -73,7 +73,7 @@ final class UpdateProgressController: NSObject {
             notify()
             let launch = Process()
             launch.executableURL = URL(fileURLWithPath: "/usr/bin/nohup")
-            launch.arguments = ["/bin/bash", wrapper.path, dir.path, tag, appPath]
+            launch.arguments = ["/bin/bash", wrapper.path, dir.path, tag, appPath, String(ProcessInfo.processInfo.processIdentifier)]
             launch.currentDirectoryURL = dir
             launch.standardInput = FileHandle.nullDevice
             launch.standardOutput = FileHandle.nullDevice; launch.standardError = FileHandle.nullDevice
@@ -97,10 +97,15 @@ final class UpdateProgressController: NSObject {
 
     /// 从 update.sh 日志解析当前更新阶段（纯函数，--self-test 覆盖无 v 前缀 tag 与全阶段识别）。
     static func phase(fromLog log: String) -> Phase? {
-        if log.contains("4/5") || log.contains("5/5") { return .installing }
-        if log.contains("3/5") { return .staging }
-        if log.contains("2/5") { return .verifying }
-        if log.contains("==> 下载 ") { return .downloading }
+        for line in log.split(separator: "\n").reversed() where line.hasPrefix("==> ") {
+            switch line.dropFirst(4).split(separator: " ").first {
+            case "4/5", "5/5": return .installing
+            case "3/5": return .staging
+            case "2/5": return .verifying
+            case "下载": return .downloading
+            default: continue
+            }
+        }
         return nil
     }
 
@@ -123,8 +128,8 @@ final class UpdateProgressController: NSObject {
         }
         if let result = try? String(contentsOf: dir.appendingPathComponent("result"), encoding: .utf8) {
             if result != "0" {
-                let detail = log.components(separatedBy: .newlines).last(where: { $0.contains("!!") }) ?? "更新未完成，请查看日志。"
-                finishError(detail.replacingOccurrences(of: "!! ", with: ""))
+                let detail = log.components(separatedBy: .newlines).last(where: { $0.hasPrefix("!! ") })
+                finishError(detail.map { String($0.dropFirst(3)) } ?? "更新未完成，请查看日志。")
             } else {
                 // 正常路径下旧进程已被脚本替换重启，走不到这里；兜底停止轮询
                 timer?.invalidate(); timer = nil
@@ -133,14 +138,21 @@ final class UpdateProgressController: NSObject {
         }
     }
 
-    private func finishError(_ detail: String) {
+    /// 只用于用户发起的安装。先停止轮询并恢复更新入口，关闭面板也能收到这一次失败提示。
+    func finishError(_ detail: String, present: (NSAlert) -> Void = { _ = $0.runModal() }) {
         timer?.invalidate(); timer = nil
-        phase = .failed
-        notify()   // 先恢复面板里的更新按钮，再模态弹窗
-        let alert = NSAlert(); alert.messageText = "更新失败"; alert.informativeText = detail
-        if let dir = directory { alert.informativeText += "\n\n日志：\(dir.appendingPathComponent("log").path)" }
-        alert.addButton(withTitle: "好"); alert.runModal()
+        let logURL = directory?.appendingPathComponent("log")
         directory = nil
+        phase = .failed
+        notify()
+        let alert = NSAlert()
+        alert.messageText = "更新失败"
+        alert.informativeText = GLMRefreshFailureSummary.sanitized(detail)
+        if let logURL, FileManager.default.fileExists(atPath: logURL.path) {
+            alert.informativeText += "\n\n日志：\(logURL.path)"
+        }
+        alert.addButton(withTitle: "好")
+        present(alert)
     }
 
     /// 视觉预览专用：不启动子进程，仅呈现进行中的进度行。
@@ -150,7 +162,7 @@ final class UpdateProgressController: NSObject {
     }
 }
 
-/// 下拉面板内的更新进度行：原位替换「新版本可用」按钮。
+/// 下拉面板内的更新进度行，原位替换安装确认。
 /// 自身订阅进度通知刷新文本与进度条，避免每 0.25s 重建整个面板；
 /// 面板关闭后重开，buildPanel 会新建本行并同步到当前进度。
 final class UpdateProgressRowView: NSView {
@@ -245,11 +257,11 @@ enum UpdateCheck {
         if let dash = core.firstIndex(of: "-") { core = String(core[..<dash]) }
         guard !core.isEmpty else { return nil }
         var parts: [Int] = []
-        for seg in core.split(separator: ".") {
-            guard let n = Int(seg), n >= 0 else { return nil }
+        for seg in core.split(separator: ".", omittingEmptySubsequences: false) {
+            guard !seg.isEmpty, seg.utf8.allSatisfy({ (48...57).contains($0) }), let n = Int(seg) else { return nil }
             parts.append(n)
         }
-        return parts.isEmpty ? nil : parts
+        return parts.count >= 2 ? parts : nil
     }
 
     static func canCompare(local: String, remote: String) -> Bool {
@@ -279,8 +291,12 @@ enum UpdateCheck {
                   release["draft"] as? Bool != true, release["prerelease"] as? Bool != true
             else { continue }
             let assets = release["assets"] as? [[String: Any]] ?? []
-            let names = Set(assets.compactMap { $0["name"] as? String })
-            if names.contains("GlmUsage.zip") && names.contains("GlmUsage.zip.sha256") {
+            let base = releasesPage.absoluteString + "/download/\(tag)/"
+            let valid = ["GlmUsage.zip", "GlmUsage.zip.sha256"].allSatisfy { name in
+                let matches = assets.filter { $0["name"] as? String == name }
+                return matches.count == 1 && matches[0]["browser_download_url"] as? String == base + name
+            }
+            if valid {
                 return (tag, release["body"] as? String ?? "")
             }
         }
@@ -326,7 +342,7 @@ final class UpdateChecker {
     func check(force: Bool = false, completion: @escaping () -> Void = {}) {
         if BuildInfo.version == "unknown" { completion(); return }   // 非 build.sh 产物：无版本可比，不发请求
         if inFlight { completions.append(completion); return }
-        if !force, let last = lastCheck, Date().timeIntervalSince(last) < UpdateCheck.interval {
+        if !force, let last = lastCheck, (0..<UpdateCheck.interval).contains(Date().timeIntervalSince(last)) {
             completion()
             return
         }

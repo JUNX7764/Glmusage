@@ -5,23 +5,25 @@ enum GLMQuotaCycleStoreError: Error { case invalidPartition, unsafePath, invalid
 
 final class GLMQuotaCycleStore {
     typealias Writer = (Data, URL) throws -> Void
-    private struct FileSignature: Equatable {
-        let dev: dev_t
-        let ino: ino_t
-        let mtimeSec: Int
-        let mtimeNsec: Int
-        let size: off_t
+    private enum FileVersion: Equatable {
+        case missing
+        case regular(dev: dev_t, ino: ino_t, mtimeSec: Int, mtimeNsec: Int, size: off_t)
     }
 
     private let root: URL
     private let writer: Writer
     private var protectedPartitions: Set<String> = []
-    private var verifiedSignatures: [String: FileSignature] = [:]
+    private var versions: [String: FileVersion] = [:]
+    private var needsRecheck: Set<String> = []
 
-    private static func fileSignature(atPath path: String) -> FileSignature? {
+    private static func fileVersion(atPath path: String) throws -> FileVersion {
         var info = stat()
-        guard lstat(path, &info) == 0, (info.st_mode & S_IFMT) == S_IFREG else { return nil }
-        return FileSignature(
+        guard lstat(path, &info) == 0 else {
+            if errno == ENOENT { return .missing }
+            throw GLMQuotaCycleStoreError.unsafePath
+        }
+        guard (info.st_mode & S_IFMT) == S_IFREG else { throw GLMQuotaCycleStoreError.unsafePath }
+        return .regular(
             dev: info.st_dev,
             ino: info.st_ino,
             mtimeSec: info.st_mtimespec.tv_sec,
@@ -39,35 +41,32 @@ final class GLMQuotaCycleStore {
         }
         let directory = root.appendingPathComponent(partition, isDirectory: true)
         let file = directory.appendingPathComponent("history-v1.json")
-        for path in [root.path, directory.path, file.path] {
+        for path in [root.path, directory.path] {
             var info = stat()
-            if lstat(path, &info) == 0 && (info.st_mode & S_IFMT) == S_IFLNK {
-                throw GLMQuotaCycleStoreError.unsafePath
+            if lstat(path, &info) == 0 {
+                guard (info.st_mode & S_IFMT) == S_IFDIR else { throw GLMQuotaCycleStoreError.unsafePath }
+            } else if errno != ENOENT {
+                throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
             }
         }
         return file
     }
     func isProtected(partition: String) -> Bool { protectedPartitions.contains(partition) }
     func load(partition: String) throws -> GLMQuotaCycleState {
-        let file = try location(partition)
-        guard FileManager.default.fileExists(atPath: file.path) else {
-            verifiedSignatures.removeValue(forKey: partition)
-            return GLMQuotaCycleState()
-        }
         do {
-            let sigBefore = Self.fileSignature(atPath: file.path)
-            let data = try Data(contentsOf: file)
-            let state = try JSONDecoder().decode(GLMQuotaCycleState.self, from: data)
-            guard Self.validate(state) else { throw GLMQuotaCycleStoreError.invalidData }
-            let sigAfter = Self.fileSignature(atPath: file.path)
-            if let sig = sigBefore, sig == sigAfter {
-                verifiedSignatures[partition] = sig
-            } else {
-                verifiedSignatures.removeValue(forKey: partition)
+            let file = try location(partition)
+            let before = try Self.fileVersion(atPath: file.path)
+            var state = GLMQuotaCycleState()
+            if before != .missing {
+                guard let data = try GLMPrivateFile.readIfPresent(file) else { throw GLMQuotaCycleStoreError.unsafePath }
+                state = try JSONDecoder().decode(GLMQuotaCycleState.self, from: data)
+                guard Self.validate(state) else { throw GLMQuotaCycleStoreError.invalidData }
             }
+            guard before == (try Self.fileVersion(atPath: file.path)) else { throw GLMQuotaCycleStoreError.unsafePath }
+            versions[partition] = before
+            needsRecheck.remove(partition)
             return state
         } catch {
-            verifiedSignatures.removeValue(forKey: partition)
             protectedPartitions.insert(partition)
             throw error
         }
@@ -76,24 +75,32 @@ final class GLMQuotaCycleStore {
         let file = try location(partition)
         guard !protectedPartitions.contains(partition) else { throw GLMQuotaCycleStoreError.protectedFile }
         guard Self.validate(state) else { throw GLMQuotaCycleStoreError.invalidData }
-        if FileManager.default.fileExists(atPath: file.path) {
-            let currentSig = Self.fileSignature(atPath: file.path)
-            if currentSig == nil || verifiedSignatures[partition] != currentSig {
-                _ = try load(partition: partition)
-            }
-        } else {
-            verifiedSignatures.removeValue(forKey: partition)
-        }
-        do {
-            try writer(JSONEncoder().encode(state), file)
-        } catch {
-            verifiedSignatures.removeValue(forKey: partition)
+        // 不另建常驻锁文件。只在同一分区的版本核对和写入期间持有目录锁。
+        let directory = file.deletingLastPathComponent()
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true,
+                                                attributes: [.posixPermissions: 0o700])
+        let fd = Darwin.open(directory.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        guard fd >= 0 else { throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno)) }
+        defer { Darwin.close(fd) }
+        guard flock(fd, LOCK_EX | LOCK_NB) == 0 else { throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno)) }
+        // 其他进程可能写入了完全合法、但比本进程更新的历史。仅重新解码再覆盖仍会丢记录。
+        let current: FileVersion
+        do { current = try Self.fileVersion(atPath: file.path) }
+        catch {
+            protectedPartitions.insert(partition)
             throw error
         }
-        if let newSig = Self.fileSignature(atPath: file.path) {
-            verifiedSignatures[partition] = newSig
-        } else {
-            verifiedSignatures.removeValue(forKey: partition)
+        if let previous = versions[partition], previous != current {
+            protectedPartitions.insert(partition)
+            throw GLMQuotaCycleStoreError.protectedFile
+        }
+        if versions[partition] == nil || needsRecheck.contains(partition) { _ = try load(partition: partition) }
+        do {
+            try writer(JSONEncoder().encode(state), file)
+            versions[partition] = try Self.fileVersion(atPath: file.path)
+        } catch {
+            needsRecheck.insert(partition)
+            throw error
         }
     }
     static func validate(_ state: GLMQuotaCycleState) -> Bool {
@@ -148,14 +155,6 @@ final class GLMQuotaCycleStore {
         try fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: root.path)
         try fm.createDirectory(at: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         try fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: dir.path)
-        let tmp = dir.appendingPathComponent(".history-\(UUID().uuidString).tmp")
-        let fd = Darwin.open(tmp.path, O_WRONLY | O_CREAT | O_EXCL, mode_t(0o600))
-        guard fd >= 0 else { throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno)) }
-        let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
-        defer { try? handle.close(); try? fm.removeItem(at: tmp) }
-        try handle.write(contentsOf: data); try handle.synchronize(); try handle.close()
-        guard Darwin.rename(tmp.path, destination.path) == 0 else {
-            throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
-        }
+        try GLMPrivateFile.write(data, to: destination)
     }
 }

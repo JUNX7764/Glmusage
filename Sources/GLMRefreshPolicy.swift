@@ -7,6 +7,12 @@ enum GLMFreshness {
         return now.timeIntervalSince(lastSuccess) > after
     }
 
+    static func isUsageStale(lastSuccess: Date?, hasData: Bool, now: Date, after: TimeInterval,
+                             calendar: Calendar = .current) -> Bool {
+        guard hasData, let lastSuccess else { return hasData }
+        return !calendar.isDate(lastSuccess, inSameDayAs: now) || now.timeIntervalSince(lastSuccess) > after
+    }
+
     static func availableCards(_ cards: [Date], now: Date) -> [Date] {
         cards.filter { $0 > now }.sorted()
     }
@@ -49,6 +55,11 @@ enum GLMRefreshDispatch {
 }
 
 enum GLMRefreshSchedule {
+    static func windowChanged(since startOfDay: Date?, now: Date = Date(), calendar: Calendar = .current) -> Bool {
+        guard let startOfDay else { return false }
+        return startOfDay != calendar.startOfDay(for: now)
+    }
+
     static func slowItemsDue(cycle: Int, every: Int = 5, manual: Bool) -> Bool {
         manual || (every > 0 && cycle % every == 0)
     }

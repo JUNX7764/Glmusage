@@ -6,6 +6,7 @@ import re
 import shutil
 import subprocess
 import tempfile
+import textwrap
 import unittest
 from pathlib import Path
 
@@ -109,7 +110,9 @@ case "$out" in
         printf '%s' "$MOCK_RELEASES_JSON" > "$out"
         ;;
     *.sha256)
-        if [ "${MOCK_SHA256_BAD:-0}" = 1 ]; then
+        if [ "${MOCK_SHA256_WRONG_FILE:-0}" = 1 ]; then
+            (cd "$(dirname "$out")" && /usr/bin/shasum -a 256 releases.json > "$out")
+        elif [ "${MOCK_SHA256_BAD:-0}" = 1 ]; then
             printf '%064d  %s\n' 0 "GlmUsage.zip" > "$out"
         else
             (cd "$(dirname "$out")" && /usr/bin/shasum -a 256 "$(basename "${out%.sha256}")" > "$out")
@@ -137,6 +140,9 @@ if [ "${MOCK_CODESIGN_FAIL:-0}" = 1 ]; then
 fi
 if [ "${MOCK_CODESIGN_VERIFY_FAIL:-0}" = 1 ]; then
     case " $* " in *" --verify "*) exit 47 ;; esac
+fi
+if [ "${MOCK_STAGE_SIGNATURE_FAIL:-0}" = 1 ]; then
+    case "${!#}" in *"/new/"*.app) exit 47 ;; esac
 fi
 if [ "$3" = "-R" ]; then
     case "${!#}" in
@@ -209,7 +215,13 @@ case "$1" in
         exit 0 ;;
     diff|fetch|tag) exit 0 ;;
     push) exit "${MOCK_GIT_PUSH_FAIL:-0}" ;;
-    remote) echo "https://github.com/${MOCK_ORIGIN_REPO}.git"; exit 0 ;;
+    remote)
+        if [[ " $* " == *" --push "* ]] && [ -n "${MOCK_PUSH_URLS:-}" ]; then
+            printf '%s\n' "$MOCK_PUSH_URLS"
+        else
+            echo "https://github.com/${MOCK_ORIGIN_REPO}.git"
+        fi
+        exit 0 ;;
     describe) echo "v9.9.9"; exit 0 ;;
     rev-parse)
         case " $* " in *" -q "*"refs/tags/"*) exit 1 ;; esac
@@ -296,7 +308,7 @@ exit 0
         plist = self.home / "Library" / "LaunchAgents" / f"{LABEL}.plist"
         plist.parent.mkdir(parents=True)
         with plist.open("wb") as handle:
-            plistlib.dump({"ProgramArguments": [str(installed / "Contents" / "MacOS" / EXECUTABLE)]}, handle)
+            plistlib.dump({"Label": LABEL, "ProgramArguments": [str(installed / "Contents" / "MacOS" / EXECUTABLE)]}, handle)
         self.state.write_text("old process")
         self.env.update({"MOCK_AGENT_ACTIVE": "1", "MOCK_PAYLOAD": str(payload), "MOCK_TARGET": str(installed), "MOCK_EXECUTABLE": EXECUTABLE})
         return installed
@@ -308,6 +320,34 @@ exit 0
             ["bash", str(UPDATE), "v2.0.0", str(installed or self.apps / APP_NAME)], env=env, text=True,
             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, check=False,
         )
+
+    def test_update_dialog_only_after_switch_and_previous_process_exit(self):
+        # Execute the actual embedded wrapper with a failed fixture and no AppleScript.
+        source = (ROOT / "Sources" / "GLMUpdates.swift").read_text()
+        wrapper = textwrap.dedent(source.split('let wrapperText = """\n', 1)[1].split('"""', 1)[0])
+        self.assertEqual(wrapper.count("/usr/bin/osascript"), 1)
+        self._mock("dialog-probe", 'printf "dialog\\n" >> "$MOCK_LOG"\n')
+        wrapper = wrapper.replace("/usr/bin/osascript", "dialog-probe")
+        script = self.base / "run.sh"
+        script.write_text(wrapper)
+        subprocess.run(["/bin/bash", "-n", str(script)], check=True)
+        old = subprocess.Popen(["/usr/bin/true"])
+        old.wait()
+        cases = [("!! /tmp/4/5/other", old.pid, False),
+                 ("==> 3/5 stage", old.pid, False),
+                 ("==> 4/5 switch", os.getpid(), False),
+                 ("==> 4/5 switch", old.pid, True)]
+        for i, (line, pid, notify) in enumerate(cases):
+            with self.subTest(line=line, notify=notify):
+                directory = self.base / f"failed-{i}"
+                directory.mkdir()
+                (directory / "update.sh").write_text('echo "$STAGE"\necho "!! fixture"\nexit 1\n')
+                self.log.write_text("")
+                proc = subprocess.run(["/bin/bash", str(script), str(directory), "v2.0.0", str(self.apps), str(pid)],
+                                      env=dict(self.env, STAGE=line), timeout=5)
+                self.assertEqual(proc.returncode, 1)
+                self.assertEqual((directory / "result").read_text(), "1")
+                self.assertEqual(self.log_lines().count("dialog"), int(notify))
 
     def test_update_uses_only_own_label_and_cleans_up(self):
         installed = self.prepare_update()
@@ -353,6 +393,16 @@ exit 0
         curls = [line for line in self.log_lines() if line.startswith("curl")]
         self.assertTrue(any(zip_url in line for line in curls))
         self.assertFalse(any("releases/latest/download" in line for line in curls))
+
+    def test_duplicate_release_assets_preserve_old_app_and_service(self):
+        installed = self.prepare_update()
+        releases = json.loads(self.env["MOCK_RELEASES_JSON"])
+        releases[0]["assets"].append(releases[0]["assets"][0])
+        result = self.run_update(MOCK_RELEASES_JSON=json.dumps(releases))
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertEqual(self.marker(installed), "old")
+        self.assertFalse(any("bootout" in line for line in self.log_lines()))
+        self.assertTrue(self.state.exists())
 
     def test_no_complete_release_preserves_old_app_and_service(self):
         installed = self.prepare_update()
@@ -524,6 +574,32 @@ if [ "${{MOCK_OTHER_COPY:-0}}" = 1 ]; then echo "99998 /other/${{MOCK_APP_NAME}}
         self.assertFalse(any(line.startswith("mv ") for line in self.log_lines()))
         self.assertTrue(self.state.exists())
 
+    def test_checksum_must_describe_the_zip_itself(self):
+        installed = self.prepare_update()
+        result = self.run_update(MOCK_SHA256_WRONG_FILE="1")
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertIn("SHA256", result.stdout)
+        self.assertEqual(self.marker(installed), "old")
+        self.assertFalse(any(line.startswith(("unzip ", "self-test", "launchctl bootout ")) for line in self.log_lines()))
+
+    def test_staged_copy_reverified_before_stopping_old_app(self):
+        installed = self.prepare_update()
+        result = self.run_update(MOCK_STAGE_SIGNATURE_FAIL="1")
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertIn("暂存后的应用", result.stdout)
+        self.assertEqual(self.marker(installed), "old")
+        self.assertTrue(self.state.exists())
+        self.assertFalse(any(line.startswith(("launchctl bootout ", "mv ")) for line in self.log_lines()))
+
+    def test_foreign_target_identity_rejected_before_download(self):
+        installed = self.prepare_update()
+        info = installed / "Contents" / "Info.plist"
+        info.write_bytes(plistlib.dumps({**plistlib.loads(info.read_bytes()), "CFBundleIdentifier": "other.app"}))
+        result = self.run_update()
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertIn("当前应用身份", result.stdout)
+        self.assertFalse(any(line.startswith(("curl ", "launchctl ")) for line in self.log_lines()))
+
     def test_translocated_install_aborts_before_network(self):
         translocated = self.base / "trans" / "AppTranslocation" / "51B81EF9-6DC0-4347-A923-59C0F946670D" / "d"
         installed = self.make_app(translocated, "v1.0.0", "old")
@@ -604,6 +680,34 @@ if [ "${{MOCK_OTHER_COPY:-0}}" = 1 ]; then echo "99998 /other/${{MOCK_APP_NAME}}
         self.assertTrue(self.state.exists())
         bootstraps = [line for line in self.log_lines() if "bootstrap" in line]
         self.assertEqual(len(bootstraps), 2)
+
+    def test_changing_pid_does_not_pass_health_check(self):
+        installed = self.prepare_update()
+        self._mock("ps", r'''
+if [ -e "$MOCK_STATE" ]; then
+    pid=99999
+    if [ "$(cat "$MOCK_TARGET/Contents/Resources/marker")" = new ]; then
+        pid="$(cat "$MOCK_STATE.pid" 2>/dev/null || echo 99000)"
+        echo "$((pid+1))" > "$MOCK_STATE.pid"
+    fi
+    echo "$pid $MOCK_TARGET/Contents/MacOS/$MOCK_EXECUTABLE"
+fi
+''')
+        result = self.run_update(**self._kill_shim_env())
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertIn("启动后未稳定驻留", result.stdout)
+        self.assertEqual(self.marker(installed), "old")
+        self.assertTrue(self.state.exists())
+
+    def test_old_process_timeout_does_not_spawn_another_copy(self):
+        installed = self.prepare_update()
+        shim = self.base / "ignore-stop.sh"
+        shim.write_text('kill() { return 0; }\n')
+        result = self.run_update(MOCK_AGENT_ACTIVE="0", BASH_ENV=str(shim))
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertIn("旧进程仍未退出", result.stdout)
+        self.assertEqual(self.marker(installed), "old")
+        self.assertFalse(any(s.startswith(("open ", "launchctl bootstrap ")) for s in self.log_lines()))
 
     def test_unhealthy_first_bootstrap_unloads_job_before_rollback_restart(self):
         # 首次启动只写 plist；尚未重新登录时的更新会首次注册这个任务。
@@ -705,6 +809,19 @@ if [ "${{MOCK_OTHER_COPY:-0}}" = 1 ]; then echo "99998 /other/${{MOCK_APP_NAME}}
         self.assertIn("已加载的 LaunchAgent", result.stdout)
         self.assertFalse(any("bootout" in line for line in self.log_lines()))
 
+    def test_agent_label_and_program_must_match_the_same_app(self):
+        installed = self.prepare_update()
+        plist = self.home / "Library" / "LaunchAgents" / f"{LABEL}.plist"
+        original = plistlib.loads(plist.read_bytes())
+        for delta in [{"Label": "other.label"}, {"Program": "/other/GlmUsage"}]:
+            with self.subTest(delta=delta):
+                plist.write_bytes(plistlib.dumps({**original, **delta}))
+                result = self.run_update()
+                self.assertNotEqual(result.returncode, 0, result.stdout)
+                self.assertIn("LaunchAgent", result.stdout)
+                self.assertEqual(self.marker(installed), "old")
+                self.assertFalse(any("bootout" in line for line in self.log_lines()))
+
     def prepare_release(self):
         project = self.base / "release-project"
         (project / "scripts").mkdir(parents=True)
@@ -748,6 +865,7 @@ echo "build" >> "$MOCK_LOG"
         self.assertEqual(result.returncode, 0, result.stdout)
         lines = self.log_lines()
         push = next(i for i, line in enumerate(lines) if line.startswith("git push"))
+        self.assertEqual(lines[push], "git push --no-follow-tags origin refs/tags/v9.9.9:refs/tags/v9.9.9")
         self.assertLess(lines.index("build"), push)
         self.assertLess(lines.index("service-handshake"), push)
         self.assertLess(lines.index("self-test"), push)
@@ -943,6 +1061,17 @@ echo "build" >> "$MOCK_LOG"
         self.assertNotEqual(result.returncode, 0, result.stdout)
         self.assertFalse(any(line.startswith("git tag") for line in self.log_lines()))
         self.assertFalse(any(line.startswith("git push") for line in self.log_lines()))
+
+    def test_different_or_additional_push_target_stops_before_fetch(self):
+        project = self.prepare_release()
+        foreign = "https://github.com/someone/other-repository.git"
+        for urls in [foreign, f"https://github.com/{REPO}.git\n{foreign}"]:
+            with self.subTest(urls=urls):
+                result = self.run_release(project, MOCK_PUSH_URLS=urls)
+                self.assertNotEqual(result.returncode, 0, result.stdout)
+                self.assertIn("推送", result.stdout)
+                self.assertFalse(any(line.startswith(("git fetch", "git tag", "git push", "gh release"))
+                                     for line in self.log_lines()))
 
     def test_wrong_updater_label_is_rejected_before_tagging(self):
         project = self.prepare_release()

@@ -95,6 +95,6 @@ extension AppDelegate {
         }
         bindUsageScope(GLMUsageScope.current(CredStore.loadPlanCredentialTyped()))
         updateUI()
-        refresh(tokens: true, manual: true)
+        refreshAfterChange()
     }
 }

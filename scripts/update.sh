@@ -26,10 +26,16 @@ NEW_VERSION=""
 TARGET_TAG="$1"
 INSTALLED="$2"
 [[ "$TARGET_TAG" =~ ^v?[0-9]+(\.[0-9]+)+$ ]] || { echo "!! 目标版本无效"; exit 1; }
-[ -d "$INSTALLED" ] && [ "$(basename "$INSTALLED")" = "$APP_NAME" ] || { echo "!! 应用路径无效"; exit 1; }
+[ -d "$INSTALLED" ] && [ ! -L "$INSTALLED" ] && [ "$(basename "$INSTALLED")" = "$APP_NAME" ] || { echo "!! 应用路径无效"; exit 1; }
 INSTALLED="$(cd "$(dirname "$INSTALLED")" && pwd -P)/${APP_NAME}"
 BINARY="${INSTALLED}/Contents/MacOS/${EXECUTABLE}"
-[ -x "$BINARY" ] || { echo "!! 当前应用缺少可执行文件"; exit 1; }
+[ -f "$BINARY" ] && [ -x "$BINARY" ] && [ ! -L "$BINARY" ] || { echo "!! 当前应用缺少可执行文件"; exit 1; }
+matches_app() {
+    local info="$1/Contents/Info.plist"
+    [ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$info" 2>/dev/null)" = "$LABEL" ] &&
+        [ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$info" 2>/dev/null)" = "$EXECUTABLE" ]
+}
+matches_app "$INSTALLED" || { echo "!! 当前应用身份不符，已中止"; exit 1; }
 # 从下载目录直接运行的应用会被 Gatekeeper 挂载到只读的 App Translocation 位置，
 # 暂存与换包必然失败；在联网下载前就给出可操作的指引。
 case "$INSTALLED" in
@@ -86,22 +92,39 @@ job_program() {
     awk '/^[[:space:]]*program = / { sub(/^[[:space:]]*program = /, ""); print; exit }' <<< "$1"
 }
 
+matches_agent() {
+    local program
+    [ -f "$AGENT_PLIST" ] && [ ! -L "$AGENT_PLIST" ] || return 1
+    [ "$(/usr/libexec/PlistBuddy -c 'Print :Label' "$AGENT_PLIST" 2>/dev/null)" = "$LABEL" ] || return 1
+    [ "$(/usr/libexec/PlistBuddy -c 'Print :ProgramArguments:0' "$AGENT_PLIST" 2>/dev/null)" = "$BINARY" ] || return 1
+    # Program 可覆盖 ProgramArguments 的可执行路径，存在时必须同样匹配。
+    if program="$(/usr/libexec/PlistBuddy -c 'Print :Program' "$AGENT_PLIST" 2>/dev/null)"; then
+        [ "$program" = "$BINARY" ] || return 1
+    fi
+    return 0
+}
+
 start_and_wait() {
+    local previous="" current="" stable=0
     # 启动判定按用户意图：plist 偏好存在或原 job 已加载 → bootstrap 接管拉起
     # （回滚路径同规则）；两者皆无（用户意图无记录）→ open -n 普通启动，不猜测
     if [ "$AGENT" = 1 ] || [ "$PREF_PLIST" = 1 ]; then
+        matches_agent || { echo "!! LaunchAgent 配置已变化，停止加载"; return 1; }
         launchctl bootstrap "gui/${MYUID}" "$AGENT_PLIST" || { echo "!! LaunchAgent 加载失败，无法启动应用"; return 1; }
         BOOTSTRAPPED=1
     else
         open -n "$INSTALLED" || { echo "!! 应用启动命令失败"; return 1; }
     fi
     for _ in 1 2 3 4 5 6 7 8 9 10; do
-        if [ -n "$(target_pids)" ]; then
-            sleep 1
-            if [ -n "$(target_pids)" ]; then
-                return 0
-            fi
+        current="$(target_pids)"
+        # 不能把崩溃后换 PID 的反复拉起、或同时存在的多个实例当作稳定驻留。
+        if [[ "$current" =~ ^[0-9]+$ ]] && [ "$current" = "$previous" ]; then
+            stable=$((stable + 1))
+            if [ "$stable" -ge 3 ]; then return 0; fi
+        else
+            stable=0
         fi
+        previous="$current"
         sleep 1
     done
     echo "!! ${EXECUTABLE} 启动后未稳定驻留"
@@ -118,10 +141,13 @@ rollback() {
         launchctl bootout "gui/${MYUID}/${LABEL}" >/dev/null 2>&1
     fi
     stop_target
-    sleep 1
+    if ! wait_target_exit; then
+        echo "!! 目标进程仍未退出，停止回滚以避免重复启动"
+        return 1
+    fi
     if [ -d "$BACKUP" ]; then
         if [ -d "$INSTALLED" ]; then
-            rm -rf "$INSTALLED"
+            mv "$INSTALLED" "$WORK/failed.app" || { echo "!! 无法移开启动失败的版本，已保留备份"; return 1; }
         fi
         mv "$BACKUP" "$INSTALLED" || {
             echo "!! 旧包恢复失败，备份保留在：${BACKUP}"
@@ -154,7 +180,7 @@ trap on_exit EXIT
 echo "==> 1/5 查找并下载最新可安装 Release"
 # 不假设 releases/latest 一定带附件：人工建 Release 或上传中断时会留下空 Release。
 # 用 macOS 自带 JXA 解析 GitHub JSON，跳过 draft/prerelease 及 ZIP/SHA256 不完整的条目。
-if ! curl -fsSL --max-time 60 \
+if ! curl -fsSL --proto '=https' --proto-redir '=https' --max-time 60 \
     -H 'Accept: application/vnd.github+json' -H 'User-Agent: GlmUsage-Updater' \
     -o "${TMP}/releases.json" "$API_URL"; then
     echo "!! Release 信息获取失败，请检查网络后重试"
@@ -169,14 +195,10 @@ function run(argv) {
     const zipName = argv[1] + ".zip";
     for (const release of releases) {
         if (release.tag_name !== argv[2] || release.draft || release.prerelease || !Array.isArray(release.assets)) { continue; }
-        let zip = null;
-        let checksum = null;
-        for (const asset of release.assets) {
-            if (asset.name === zipName) { zip = asset; }
-            if (asset.name === zipName + ".sha256") { checksum = asset; }
-        }
-        if (zip && checksum && typeof release.tag_name === "string") {
-            return [zip.browser_download_url, checksum.browser_download_url, release.tag_name].join("\t");
+        const zip = release.assets.filter(asset => asset && asset.name === zipName);
+        const checksum = release.assets.filter(asset => asset && asset.name === zipName + ".sha256");
+        if (zip.length === 1 && checksum.length === 1 && typeof release.tag_name === "string") {
+            return [zip[0].browser_download_url, checksum[0].browser_download_url, release.tag_name].join("\t");
         }
     }
     return "";
@@ -204,18 +226,19 @@ DOWNLOAD_PROGRESS=--silent
 if [ -n "${UPDATE_PROGRESS_FILE:-}" ]; then
     DOWNLOAD_PROGRESS=--progress-bar
 fi
-if ! curl -fL "$DOWNLOAD_PROGRESS" --max-time 180 -o "${TMP}/GlmUsage.zip" "$ZIP_URL" 2>"${UPDATE_PROGRESS_FILE:-/dev/null}"; then
+if ! curl -fL --proto '=https' --proto-redir '=https' "$DOWNLOAD_PROGRESS" --max-time 180 -o "${TMP}/GlmUsage.zip" "$ZIP_URL" 2>"${UPDATE_PROGRESS_FILE:-/dev/null}"; then
     echo "!! 发布包下载失败，请稍后重试"
     exit 1
 fi
 
 echo "==> 2/5 校验发布包"
 # SHA256 校验：release.sh 随包上传 GlmUsage.zip.sha256，缺失或不匹配即中止
-if ! curl -fsSL --max-time 60 -o "${TMP}/GlmUsage.zip.sha256" "$SHA256_URL"; then
+if ! curl -fsSL --proto '=https' --proto-redir '=https' --max-time 60 -o "${TMP}/GlmUsage.zip.sha256" "$SHA256_URL"; then
     echo "!! 校验文件下载失败（Release 缺少 SHA256 或网络异常），已中止"
     exit 1
 fi
-if ! (cd "$TMP" && shasum -a 256 -c GlmUsage.zip.sha256); then
+# 与 release.sh 的单行产物逐字节比对。不能由校验文件选择实际参与校验的文件。
+if ! (cd "$TMP" && shasum -a 256 GlmUsage.zip | cmp -s - GlmUsage.zip.sha256); then
     echo "!! 发布包 SHA256 校验失败，已中止"
     exit 1
 fi
@@ -225,7 +248,7 @@ if ! unzip -q -o "${TMP}/GlmUsage.zip" -d "$TMP"; then
 fi
 NEW_APP="${TMP}/${APP_NAME}"
 NEW_BINARY="${NEW_APP}/Contents/MacOS/${EXECUTABLE}"
-if [ ! -x "$NEW_BINARY" ]; then
+if [ -L "$NEW_APP" ] || [ -L "$NEW_BINARY" ] || [ ! -f "$NEW_BINARY" ] || [ ! -x "$NEW_BINARY" ]; then
     echo "!! 发布包内容异常（缺可执行文件）"
     exit 1
 fi
@@ -243,9 +266,7 @@ if [ "$(version_newer "$NEW_VERSION" "$OLD_VERSION")" = yes ]; then :; else
     exit 1
 fi
 # 纵深防御：URL 白名单与 SHA256 之外，再复验发布包身份，防止同源包内容错装
-NEW_BUNDLE_ID="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "${NEW_APP}/Contents/Info.plist" 2>/dev/null)" || { echo "!! 发布包缺少 Bundle Identifier，已中止"; exit 1; }
-[ -n "$NEW_BUNDLE_ID" ] || { echo "!! 发布包缺少 Bundle Identifier，已中止"; exit 1; }
-[ "$NEW_BUNDLE_ID" = "$LABEL" ] || { echo "!! 发布包 Bundle Identifier（${NEW_BUNDLE_ID}）与 ${LABEL} 不符，已中止"; exit 1; }
+matches_app "$NEW_APP" || { echo "!! 发布包 Bundle Identifier 或可执行文件名不符，已中止"; exit 1; }
 if ! codesign --verify --deep --strict "$NEW_APP"; then
     echo "!! 新版本签名校验未通过，已中止"
     exit 1
@@ -273,9 +294,8 @@ if JOB_INFO="$(launchctl print "gui/${MYUID}/${LABEL}" 2>/dev/null)"; then
     [ "$LOADED_BINARY" = "$BINARY" ] || { echo "!! 已加载的 LaunchAgent 指向另一副本或无法确认，已中止"; exit 1; }
     JOB_LOADED=1
 fi
-if [ -f "$AGENT_PLIST" ]; then
-    AGENT_BINARY="$(/usr/libexec/PlistBuddy -c 'Print :ProgramArguments:0' "$AGENT_PLIST" 2>/dev/null || true)"
-    [ "$AGENT_BINARY" = "$BINARY" ] || { echo "!! LaunchAgent 指向另一副本，已中止（若确要更新此副本，请先移除或修正 ~/Library/LaunchAgents/com.local.glm-usage.plist）"; exit 1; }
+if [ -e "$AGENT_PLIST" ] || [ -L "$AGENT_PLIST" ]; then
+    matches_agent || { echo "!! LaunchAgent 指向另一副本或配置无效，已中止"; exit 1; }
     PREF_PLIST=1
 elif [ "$JOB_LOADED" = 1 ]; then
     # 曾加载但偏好缺失（旧版关闭开关只删 plist、不解除托管的遗留状态）：保守保留托管
@@ -311,9 +331,19 @@ if ! cp -R "$NEW_APP" "$STAGE"; then
     exit 1
 fi
 [ -x "${STAGE}/Contents/MacOS/${EXECUTABLE}" ] || { echo "!! 暂存后的新版本内容异常，已中止"; exit 1; }
+if ! matches_app "$STAGE" || [ "$(/usr/libexec/PlistBuddy -c 'Print :CUBuildVersion' "$STAGE/Contents/Info.plist")" != "$NEW_VERSION" ] \
+    || ! codesign --verify --deep --strict "$STAGE"; then
+    echo "!! 暂存后的应用身份、版本或签名校验失败，已中止"
+    exit 1
+fi
+if [ "$PREF_PLIST" = 1 ] && ! matches_agent; then
+    echo "!! 暂存时 LaunchAgent 配置已变化，已中止"; exit 1
+fi
 
 echo "==> 4/5 停止 ${LABEL} 并切换版本"
 if [ "$AGENT" = 1 ]; then
+    JOB_INFO="$(launchctl print "gui/${MYUID}/${LABEL}" 2>/dev/null)" && [ "$(job_program "$JOB_INFO")" = "$BINARY" ] \
+        || { echo "!! 已加载的 LaunchAgent 身份已变化，已中止"; exit 1; }
     launchctl bootout "gui/${MYUID}/${LABEL}"
 fi
 STOPPED=1

@@ -102,8 +102,9 @@ extension AppDelegate {
         }
         // 每日用量预览：合成 30 个自然日桶（今日部分累计进图，与生产 frame 规则一致）。
         // 预览仅展示目标体验；生产数据来自真实接口（Gate 已于 2026-11-06 验收）。
+        let daily = previewDailyBuckets()
         usage.dailyTokens = (newZCode && empty) || CommandLine.arguments.contains("--preview-daily-unavailable")
-            ? nil : previewDailyBuckets()
+            ? nil : daily
         // 头部邮箱预览（假数据；生产邮箱只来自现有凭据库且不可得即隐藏）
         if showcase || CommandLine.arguments.contains("--preview-email") {
             usage.accountEmailIsZCode = CommandLine.arguments.contains("--preview-email-zcode")
@@ -148,14 +149,6 @@ extension AppDelegate {
             .sevenDays: stats7d,
             .thirtyDays: stats7d
         ]
-        // 经典版回归夹具也由用量清单驱动，额外提供一个仅有 API 用量的模型。
-        if panelDesign == .classic, !empty, !CommandLine.arguments.contains("--preview-long") {
-            usage.tokensToday?.byModel = [("GLM-5.3-Flash", 1200000), ("glm-4.5-air", 640000)]
-            let models = stats7dRows.enumerated().map { ($0.element.name, Double(5 - $0.offset) * 120000) }
-            let allModels = models + [("api-only", 40000)]
-            usage.tokens7d?.byModel = allModels
-            usage.tokens30d?.byModel = allModels
-        }
         localModelStatsLastOK = now
         if empty {
             localModelStatsLastOK = nil
@@ -165,13 +158,21 @@ extension AppDelegate {
         if CommandLine.arguments.contains("--preview-errors") {
             localModelStatsError = "模拟本机数据读取失败"
         }
-        if showcase || (panelDesign == .flow && !empty && !newZCode && !CommandLine.arguments.contains("--preview-long")) {
-            // 演示时三个汇总周期要可区分，今日总量与日图一致。
-            let today = usage.dailyTokens?.last?.tokens ?? 0
+        if showcase || (!empty && !newZCode && !CommandLine.arguments.contains("--preview-long")) {
+            // 两种样式共用日图合计。隐藏每日图的夹具也不应把另三个窗口显示成零。
             func totals(days: Int, calls: Double) -> ModelUsage {
-                let sum = usage.dailyTokens?.suffix(days).compactMap { $0.tokens }.reduce(0, +) ?? today
+                let sum = daily.suffix(days).compactMap(\.tokens).reduce(0, +)
+                if panelDesign == .classic, !showcase, days > 1 {
+                    // 保留本机样本和仅在 API 出现的模型，按总量分配整数 Token。
+                    let count = stats7dRows.count
+                    let unit = floor(sum / Double(count * (count + 1) / 2 + 1))
+                    var models = stats7dRows.enumerated().map { ($0.element.name, Double(count - $0.offset) * unit) }
+                    models.append(("api-only", sum - models.reduce(0) { $0 + $1.1 }))
+                    return ModelUsage(totalTokens: sum, totalCalls: calls, byModel: models)
+                }
+                let flash = (sum * 0.7).rounded()
                 return ModelUsage(totalTokens: sum, totalCalls: calls,
-                                  byModel: [("GLM-5.3-Flash", sum * 0.7), ("glm-5.3-flashx", sum * 0.3)])
+                                  byModel: [("GLM-5.3-Flash", flash), ("glm-5.3-flashx", sum - flash)])
             }
             usage.tokensToday = totals(days: 1, calls: 142)
             usage.tokens7d = totals(days: 7, calls: 721)

@@ -44,17 +44,10 @@ enum GLMPlanKeychain {
 // 读取；读取结果仅进程内缓存，绝不落盘。后台路径一律 non-interactive（与 GLMPlanKeychain
 // 同一红线：background reads must never prompt），交互式读取只在用户显式解锁时发生。
 enum ZCodeSystemKey {
-    private static let lock = NSLock()
-    private static var cached: Data?
-
-    static var isUnlocked: Bool {
-        lock.lock(); defer { lock.unlock() }
-        return cached != nil
-    }
-
-    static func cache(_ key: Data) {
-        lock.lock(); cached = key; lock.unlock()
-    }
+    private static let store = GLMZCodeKeyCache()
+    static var isUnlocked: Bool { store.isUnlocked }
+    static func cache(_ key: Data) { store.unlock(key) }
+    static func allowRetry() { store.allowRetry() }
 
     /// 单次 keychain 查询。interactive=true 时允许系统弹授权框（仅用户显式解锁路径）。
     static func valueData(interactive: Bool) -> Data? {
@@ -64,14 +57,9 @@ enum ZCodeSystemKey {
         return CredStore.base64urlDecode(text)
     }
 
-    /// 后台读取：优先进程内缓存，miss 时 non-interactive 查询（成功才缓存；失败不缓存，
-    /// 下一轮刷新会重试，用户授权后自动恢复）。
+    /// 后台只允许非交互查询。失败后 5 秒内复用未授权状态，手动刷新可提前重试。
     static func shared() -> Data? {
-        lock.lock(); let hit = cached; lock.unlock()
-        if let hit { return hit }
-        guard let fresh = valueData(interactive: false) else { return nil }
-        cache(fresh)
-        return fresh
+        store.read { valueData(interactive: false) }
     }
 }
 
@@ -99,6 +87,7 @@ enum CredStore {
 
     /// 只由刷新入口调用，普通状态查询、回调校验和用卡流程不能触发重试。
     static func retrySavedPlanIfDue(manual: Bool) -> Bool {
+        if manual { ZCodeSystemKey.allowRetry() }
         guard !hasEnvironmentKey else { return false }
         return savedPlan.retryIfDue(manual: manual) { GLMPlanKeychain.read(interactive: false) }
     }
@@ -126,7 +115,18 @@ enum CredStore {
         return false
     }
     static var hasEnvironmentKey: Bool {
-        ProcessInfo.processInfo.environment[envKey]?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
+        environmentCredential(ProcessInfo.processInfo.environment[envKey]) != nil
+    }
+
+    static func isValidPlanKey(_ key: String) -> Bool {
+        !key.isEmpty && key.rangeOfCharacter(from: CharacterSet.whitespacesAndNewlines.union(.controlCharacters)) == nil
+    }
+
+    private static func environmentCredential(_ raw: String?) -> TypedPlanCredential? {
+        guard let key = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !key.isEmpty else { return nil }
+        // 明确提供了覆盖项但格式损坏时，不能偷偷切换到钥匙串或 ZCode 账号。
+        guard isValidPlanKey(key) else { return .init(key: nil, error: "GLM_API_KEY 格式有误", mode: nil) }
+        return .init(key: key, error: "", mode: .apiKey)
     }
 
     static var isSavedKeyActive: Bool {
@@ -160,10 +160,7 @@ enum CredStore {
         return (result.key, result.error)
     }
     static func loadPlanCredentialTyped() -> TypedPlanCredential {
-        let envValue = ProcessInfo.processInfo.environment[envKey]
-        if let value = envValue, !value.trimmingCharacters(in: .whitespaces).isEmpty {
-            return .init(key: value, error: "", mode: .apiKey)
-        }
+        if let env = environmentCredential(ProcessInfo.processInfo.environment[envKey]) { return env }
         switch readSavedKey() {
         case .key(let key): return .init(key: key, error: "", mode: .apiKey)
         case .unavailable: return .init(key: nil, error: keychainUnavailableMessage, mode: nil)
@@ -171,15 +168,15 @@ enum CredStore {
         }
     }
     static func resolvePlanCredentialTyped(envValue: String? = nil, record: [String: String], secret: String? = nil, systemKey: Data? = nil) -> TypedPlanCredential {
-        if let value = envValue, !value.trimmingCharacters(in: .whitespaces).isEmpty {
-            return .init(key: value, error: "", mode: .apiKey)
-        }
+        if let env = environmentCredential(envValue) { return env }
         // 优先级：preferredApiKey > oauth:bigmodel:access_token > oauth:linked_bigmodel。
         // 严禁静默降级：高优先级候选存在（非空）且加密不可用/解密失败时必须直接报错，
         // 绝不跳过它去读取低优先级或关联账号的凭据。
         if let apiCandidate = preferredApiKey(record: record) {
-            if apiCandidate.hasPrefix("enc:v2:env:") { return .init(key: nil, error: newCredentialMessage, mode: nil) }
-            if let key = decrypt(apiCandidate, secret: secret, systemKey: systemKey), !key.isEmpty {
+            if apiCandidate.hasPrefix("enc:") && !apiCandidate.hasPrefix("enc:v1:") && !apiCandidate.hasPrefix("enc:v2:os:") {
+                return .init(key: nil, error: newCredentialMessage, mode: nil)
+            }
+            if let key = decrypt(apiCandidate, secret: secret, systemKey: systemKey), isValidPlanKey(key) {
                 return .init(key: key, error: "", mode: .apiKey)
             }
             if apiCandidate.hasPrefix("enc:v2:") {
@@ -226,10 +223,10 @@ enum CredStore {
     }
 
     static func preferredApiKey(record obj: [String: String]) -> String? {
-        // 包含新版候选，避免跳过优先账户后静默使用其他账户。
+        // 先按字段选择账号，再解码。格式未知或损坏的非空候选也必须阻止降级。
         var candidates: [(key: String, enc: String)] = []
         for (k, v) in obj {
-            guard (v.hasPrefix("enc:v1:") || v.hasPrefix("enc:v2:")), k.contains("api-key"), k.contains("coding-plan") else {
+            guard !v.isEmpty, k.contains("api-key"), k.contains("coding-plan") else {
                 continue
             }
             candidates.append((k, v))

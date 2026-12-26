@@ -28,9 +28,9 @@ final class GLMQuotaCycleCoordinator {
     private var currentContext: GLMQuotaHistoryContext?
     private var activation: UInt64 = 0
     private var epoch: UInt64 = 0
-    // These fields are confined to queue. Persistent partitions can be reused on A→B→A.
+    // 仅由 queue 使用。持久分区切回时复用；临时身份离开后不能再次访问，不逐次留存。
     private var entries: [String: Entry] = [:]
-    private var activations: [UInt64: Entry] = [:]
+    private var activeEntry: (generation: UInt64, entry: Entry)?
 
     init(root: URL, writer: @escaping GLMQuotaCycleStore.Writer = GLMQuotaCycleStore.writePrivateJSON,
          loader: ((String) throws -> GLMQuotaCycleState)? = nil, deliveryQueue: DispatchQueue = .main, deliver: @escaping (GLMQuotaCycleSnapshot) -> Void) {
@@ -42,19 +42,18 @@ final class GLMQuotaCycleCoordinator {
         lock.lock(); activation &+= 1; epoch = 0
         let generation = activation; currentContext = context; lock.unlock()
         queue.async {
-            guard let context else { return }
-            let key = context.partition ?? "session-\(generation)"
+            guard let context else { self.activeEntry = nil; return }
             let entry: Entry
-            if let existing = self.entries[key] { entry = existing }
+            if let partition = context.partition, let existing = self.entries[partition] { entry = existing }
             else {
                 entry = Entry(context)
                 if let partition = context.partition {
                     do { entry.state = try self.loader?(partition) ?? self.store.load(partition: partition) }
                     catch { entry.isProtected = true }
+                    self.entries[partition] = entry
                 }
-                self.entries[key] = entry
             }
-            self.activations[generation] = entry
+            self.activeEntry = (generation, entry)
             self.publish(entry, generation: generation)
         }
     }
@@ -80,7 +79,8 @@ final class GLMQuotaCycleCoordinator {
     func observe(_ sample: GLMQuotaObservation, token: GLMQuotaCaptureToken) {
         queue.async {
             guard self.isCurrent(token), sample.requestStartedAt == token.requestStartedAt,
-                  let entry = self.activations[token.activation] else { return }
+                  let active = self.activeEntry, active.generation == token.activation else { return }
+            let entry = active.entry
             let old = entry.state
             self.reducer.ingest(sample, into: &entry.state)
             guard entry.state != old else { return }
@@ -97,7 +97,10 @@ final class GLMQuotaCycleCoordinator {
     }
     func record(_ evidence: GLMQuotaOperationEvidence, token: GLMQuotaCaptureToken) {
         queue.async {
-            guard let entry = self.activations[token.activation] else { return }
+            // 用卡结果可晚于切换。已知分区仍能接收未归属证据，旧的匿名会话不能污染新会话。
+            let previous = token.context.partition.flatMap { self.entries[$0] }
+            let active = self.activeEntry?.generation == token.activation ? self.activeEntry?.entry : nil
+            guard let entry = active ?? previous, entry.context == token.context else { return }
             let current = self.isCurrent(token, includeEpoch: false)
             let safe = GLMQuotaOperationEvidence(operationHash: evidence.operationHash,
                 originalRequestedAt: evidence.originalRequestedAt, responseAt: evidence.responseAt,
@@ -144,6 +147,6 @@ final class GLMQuotaCycleCoordinator {
     func drain() { queue.sync {} }
     func testCurrentState() -> GLMQuotaCycleState? {
         lock.lock(); let generation = activation; lock.unlock()
-        return queue.sync { activations[generation]?.state }
+        return queue.sync { activeEntry?.generation == generation ? activeEntry?.entry.state : nil }
     }
 }

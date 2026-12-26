@@ -30,7 +30,7 @@ GlmUsage 是 macOS 13+、Apple Silicon 的 GLM Coding Plan 原生 AppKit 菜单�
 ./GlmUsage.app/Contents/MacOS/GlmUsage --self-test
 ./GlmUsage.app/Contents/MacOS/GlmUsage --peak-test
 python3 -m unittest discover -s tests -p '*_test.py' -v
-bash -n build.sh scripts/update.sh scripts/release.sh
+git ls-files -z -- '*.sh' | xargs -0 -n 1 bash -n
 codesign --verify --deep --strict GlmUsage.app
 ```
 

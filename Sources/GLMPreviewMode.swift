@@ -11,14 +11,31 @@ struct GLMPreviewMode {
     let enabled: Bool
     let popover: Bool
     let testingPopover: Bool
+    let testsKeyboard: Bool
     let autoOpen: Bool
 
+    /// macOS 的 Foundation 临时目录可能忽略测试运行器指定的 TMPDIR。
+    static var scratchDirectory: URL {
+        if let path = ProcessInfo.processInfo.environment["TMPDIR"], path.hasPrefix("/") {
+            return URL(fileURLWithPath: path, isDirectory: true)
+        }
+        return FileManager.default.temporaryDirectory
+    }
+
+    /// 每个预览进程各用自己的结果文件，避免冲掉另一轮验收或读到旧结果。
+    static func artifactPath(_ name: String) -> String {
+        scratchDirectory
+            .appendingPathComponent("\(ProcessInfo.processInfo.processIdentifier)-\(name)").path
+    }
+
     init(arguments: [String], previewBundle: Bool = false, bundledPopover: Bool = false) {
-        let tests: Set<String> = [
-            "--preview-flow-test", "--preview-popover-test", "--preview-daily-test", "--preview-quota-test", "--preview-quota-history-test",
-            "--preview-card-settings-test", "--preview-perf-test", "--preview-material-test", "--preview-hover-test", "--preview-refresh-test"
+        let keyboard: Set<String> = [
+            "--preview-flow-test", "--preview-daily-test", "--preview-quota-test", "--preview-quota-history-test",
+            "--preview-card-settings-test", "--preview-perf-test", "--preview-material-test"
         ]
-        testingPopover = !tests.isDisjoint(with: arguments)
+        testsKeyboard = !keyboard.isDisjoint(with: arguments)
+        testingPopover = testsKeyboard || !Set(["--preview-popover-test", "--preview-hover-test", "--preview-refresh-test"])
+            .isDisjoint(with: arguments)
         popover = testingPopover || bundledPopover || arguments.contains("--preview-popover")
         autoOpen = testingPopover || bundledPopover || arguments.contains("--preview-auto-open")
         enabled = previewBundle || bundledPopover || arguments.contains { $0 == "--preview" || $0.hasPrefix("--preview-") }

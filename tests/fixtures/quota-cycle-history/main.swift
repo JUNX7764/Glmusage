@@ -226,6 +226,36 @@ case "storeNestedAndSymlink":
     try! FileManager.default.createSymbolicLink(at: root.appendingPathComponent(p), withDestinationURL: FileManager.default.temporaryDirectory)
     do { try store.save(state, partition: p); check(false, "symlink rejected") } catch { }
     print("PASS: storeNestedAndSymlink")
+case "storeExternalReplacement":
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: root) }
+    let first = GLMQuotaCycleStore(root: root), second = GLMQuotaCycleStore(root: root)
+    let p = String(repeating: "d", count: 64), q = String(repeating: "e", count: 64)
+    var state = GLMQuotaCycleState()
+    let reducer = GLMQuotaCycleReducer(policy: GLMQuotaCyclePolicy())
+    reducer.ingest(sample(0, 4000), into: &state)
+    try! first.save(state, partition: p)
+    let stale = try! second.load(partition: p)
+    reducer.ingest(sample(10, 3800), into: &state)
+    let fd = Darwin.open(root.appendingPathComponent(p).path, O_RDONLY | O_DIRECTORY)
+    check(fd >= 0 && flock(fd, LOCK_EX | LOCK_NB) == 0, "lock fake writer")
+    do { try first.save(state, partition: p); check(false, "must not write through another writer's lock") } catch {}
+    check(!first.isProtected(partition: p), "busy lock should allow retry")
+    Darwin.close(fd)
+    try! first.save(state, partition: p)
+    do { try second.save(stale, partition: p); check(false, "stale writer overwrote a newer valid snapshot") } catch {}
+    check(second.isProtected(partition: p) && (try! first.load(partition: p)) == state, "newer history not preserved")
+    _ = try! second.load(partition: q)
+    try! first.save(state, partition: q)
+    do { try second.save(stale, partition: q); check(false, "file appeared after initial load") } catch {}
+    check(second.isProtected(partition: q) && (try! first.load(partition: q)) == state, "first creator lost")
+    let other = String(repeating: "f", count: 64)
+    let dir = root.appendingPathComponent(other)
+    try! FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+    check(mkfifo(dir.appendingPathComponent("history-v1.json").path, 0o600) == 0, "make history FIFO")
+    do { _ = try first.load(partition: other); check(false, "reading a pipe may block all history updates") } catch {}
+    check(first.isProtected(partition: other), "special file not protected")
+    print("PASS: storeExternalReplacement")
 case "coordinatorIsolation":
     let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
     defer { try? FileManager.default.removeItem(at: root) }
@@ -248,6 +278,28 @@ case "coordinatorIsolation":
     coordinator.observe(sample(20, 1000), token: token)
     coordinator.drain()
     check(coordinator.testCurrentState()?.current?.lastObservation.remainingCredits == 2800, "old epoch refused")
+    let account = GLMQuotaHistoryContext.oauth(userInfoId: "fixture-oauth")
+    coordinator.activate(account)
+    let named = coordinator.capture(requestStartedAt: t.addingTimeInterval(-1))!
+    coordinator.observe(sample(0, 2800), token: named)
+    coordinator.drain()
+    let baseline = coordinator.testCurrentState()?.current?.id
+    let op = GLMQuotaOperationEvidence(operationHash: String(repeating: "a", count: 64),
+        originalRequestedAt: t, responseAt: t.addingTimeInterval(2), isWeek: true,
+        result: .confirmedUsed, baselineCycleID: baseline, attributionProven: true)
+    coordinator.activate(.oauth)
+    let volatile = coordinator.capture(requestStartedAt: t.addingTimeInterval(-1))!
+    coordinator.observe(sample(0, 5700), token: volatile)
+    coordinator.activate(nil)
+    coordinator.activate(.oauth)
+    coordinator.record(op, token: named)
+    coordinator.record(op, token: volatile)
+    coordinator.drain()
+    check(coordinator.testCurrentState() == GLMQuotaCycleState(), "anonymous session reused old account evidence")
+    coordinator.activate(account)
+    coordinator.drain()
+    check(coordinator.testCurrentState()?.operations[op.operationHash]?.attributionProven == false,
+          "late result must stay with its known partition without attribution")
     print("PASS: coordinatorIsolation")
 case "ambiguousPending":
     let r = GLMQuotaCycleReducer(policy: GLMQuotaCyclePolicy())

@@ -14,6 +14,7 @@ class QuotaCycleHistoryTest(unittest.TestCase):
         subprocess.run(["swiftc", "-target", "arm64-apple-macos13.0",
                         str(ROOT / "Sources/GLMQuotaCycleHistory.swift"),
                         str(ROOT / "Sources/GLMQuotaCycleContext.swift"),
+                        str(ROOT / "Sources/GLMPrivateFile.swift"),
                         str(ROOT / "Sources/GLMQuotaCycleStore.swift"),
                         str(ROOT / "Sources/GLMQuotaCycleCoordinator.swift"),
                         str(ROOT / "Sources/GLMPanelVisuals.swift"),
@@ -65,6 +66,9 @@ class QuotaCycleHistoryTest(unittest.TestCase):
 
     def test_store_nested_and_symlink(self):
         self.case("storeNestedAndSymlink")
+
+    def test_store_external_replacement(self):
+        self.case("storeExternalReplacement")
 
     def test_coordinator_isolation(self):
         self.case("coordinatorIsolation")

@@ -31,13 +31,26 @@ extension AppDelegate {
                 && savedConnection == CredStore.isSavedKeyActive)
     }
 
+    /// 用卡、账号或本机合计范围变化后，之前已经发出的请求无法代替本次对账。
+    /// 结束旧回执的等待，两个 gate 会各自合并一次后续请求，绝不重发用卡操作。
+    func refreshAfterChange() {
+        guard !preview else { return }
+        if keychainInteractionInFlight {
+            refreshAfterKeychain = true
+            return
+        }
+        invalidateManualRefreshSession()
+        refresh(tokens: true, manual: true)
+    }
+
     func refresh(tokens: Bool, manual: Bool = false) {
-        guard !keychainInteractionInFlight else { return }
+        guard !preview, !keychainInteractionInFlight else { return }
         // 手动重入不再向 gate 重复排队；自动在飞时的第一次手动请求仍由 gate 合并为一次后续全量刷新。
         if manual, beginManualRefresh() == nil { return }
         // 本轮静默重读恢复后，补齐上次受阻的慢项。即使旧刷新还没结束也排队补一次。
-        let recovered = !preview && CredStore.retrySavedPlanIfDue(manual: manual)
-        let requireFresh = manual || recovered
+        let recovered = CredStore.retrySavedPlanIfDue(manual: manual)
+        let requireFresh = manual || recovered || GLMRefreshSchedule.windowChanged(since: lastSlowWindowDay)
+        if requireFresh { refreshAfterKeychain = false }
         GLMRefreshDispatch.start(slowDue: tokens || requireFresh, quota: { refreshQuota(manual: requireFresh) }, slow: {
             guard refreshGate.begin(manual: requireFresh) else { return }
             performSlowRefresh()
@@ -136,10 +149,17 @@ extension AppDelegate {
 
     private func refreshQuota(manual: Bool) {
         let ready = quotaGate.begin(manual: manual)
-        if ready { performQuotaRefresh() }
+        if ready { performQuotaRefresh(fullRefreshFollows: manual) }
     }
 
-    private func performQuotaRefresh() {
+    /// 用卡成功 3 秒后的只读对账不能被较早发出的额度请求吞掉。只排一次，不重复用卡。
+    func refreshQuotaAfterReset() {
+        guard !preview else { return }
+        if keychainInteractionInFlight { refreshAfterKeychain = true; return }
+        if quotaGate.begin(manual: true) { performQuotaRefresh() }
+    }
+
+    private func performQuotaRefresh(fullRefreshFollows: Bool = false) {
         lastAttemptAt = Date()
         let credential = CredStore.loadPlanCredentialTyped()
         bindPlanCredential(credential)
@@ -152,13 +172,12 @@ extension AppDelegate {
         }
         let savedConnection = CredStore.isSavedKeyActive
         let connectionGeneration = planConnectionGeneration
-        // 账号变化不能等到下一个五分钟周期，更不能把旧来源的缓存带进新连接。
-        if let previous = usageScope {
-            let current = GLMUsageScope.current(credential)
-            if previous != current {
-                bindUsageScope(current)
-                if refreshGate.begin(manual: true) { performSlowRefresh() }
-            }
+        // 换套餐会先清空 usageScope。nil（尚未绑定）和 .unavailable（本轮只取服务端）必须区分。
+        let current = GLMUsageScope.current(credential)
+        let scopeChanged = usageScope != current
+        if scopeChanged {
+            bindUsageScope(current)
+            updateUI()
         }
         let startedAt = Date()
         let historyToken = historyCoordinator?.capture(requestStartedAt: startedAt)
@@ -178,6 +197,8 @@ extension AppDelegate {
                 self.finishQuota(data)
             }
         }
+        // 先发额度请求，再补慢项。手动刷新本身已安排慢项，不能再排第二轮。
+        if scopeChanged && !fullRefreshFollows && refreshGate.begin(manual: true) { performSlowRefresh() }
     }
 
     private func finishQuota(_ fresh: UsageData) {
@@ -207,6 +228,10 @@ extension AppDelegate {
 
     private func performSlowRefresh() {
         let group = DispatchGroup()
+        // API 时间参数只到秒，三个网络窗口与本机 SQLite 共用同一截止秒。
+        let now = Date(timeIntervalSince1970: floor(Date().timeIntervalSince1970))
+        let windowDay = Calendar.current.startOfDay(for: now)
+        lastSlowWindowDay = windowDay
         let credential = CredStore.loadPlanCredentialTyped()
         bindPlanCredential(credential)
         guard let key = credential.key else {
@@ -245,6 +270,12 @@ extension AppDelegate {
                 guard let self else { return }
                 guard self.isCurrentConnection(credential, savedConnection: savedConnection,
                                                generation: connectionGeneration) else { return }
+                if (section == .models || section == .tools),
+                   GLMRefreshSchedule.windowChanged(since: windowDay) {
+                    // 请求跨过午夜，旧窗口的结果不可写成今天的成功记录。
+                    _ = self.refreshGate.begin(manual: true)
+                    return
+                }
                 if section == .models {
                     let current = GLMUsageScope.current(credential)
                     self.bindUsageScope(current)
@@ -284,8 +315,6 @@ extension AppDelegate {
             }
         }
 
-        // API 时间参数只到秒，三个网络窗口与本机 SQLite 共用同一截止秒。
-        let now = Date(timeIntervalSince1970: floor(Date().timeIntervalSince1970))
         let preload = GLMStartPlanPreload.forRefresh(now: now, scope: scope)
         // 三个时间窗完成后同批应用，避免在途时显示不同时刻的组合。
         let modelGroup = DispatchGroup()
@@ -425,6 +454,13 @@ extension AppDelegate {
             // 每日桶：失败保留旧值（不显示技术错误行）；结果未知时沿用上次图表
             let daily = GLMFreshness.apply(fresh: fresh.dailyTokens, failure: fresh.dailyTokensError,
                 old: usage.dailyTokens, oldLastOK: dailyLastOK, oldError: usage.dailyTokensError, now: now)
+            if let buckets = fresh.dailyTokens {
+                dailySelectedIndex = GLMDailyComparisonState.remappedSelection(dailySelectedIndex,
+                    from: usage.dailyTokens, to: buckets)
+                var comparison = GLMDailyComparisonState(baselineDay: dailyBaselineDay)
+                comparison.validate(buckets: buckets, now: now)
+                dailyBaselineDay = comparison.baselineDay
+            }
             usage.dailyTokens = daily.value; dailyLastOK = daily.lastOK; usage.dailyTokensError = daily.error
         }
         if section.includes(.tools) {

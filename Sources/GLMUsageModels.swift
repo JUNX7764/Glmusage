@@ -164,7 +164,7 @@ enum GLMStartPlanUsage {
 ///   且 output_tokens > 0。
 /// - TTFT = AVG(time_to_first_token_ms)，仅统计 > 0 的行；显示一位小数秒，tok/s 显示整数。
 /// - 命中率 = SUM(cache_read)/SUM(input)（input 为含缓存的总输入，整体行 = 全模型合计比值）；
-///   `input_tokens ≤ 0` 的行不进任何分母；整窗无 cache_read>0 且 cache_creation>0 的模型
+///   缺少读取计量、读取量超过总输入或计数非法的行不进缓存分母；整窗均无读取或写入活动的模型
 ///   命中率为 nil（界面显示 `—`，与真实 0% 严格区分）。
 /// - 缺表/库不存在 → 空快照（旧版 ZCode 合法状态）；schema 不识别（缺列/字段类型异常）→
 ///   ReadFailure 明确异常态，绝不静默置零。
@@ -319,7 +319,7 @@ enum GLMLocalModelStats {
 
         mutating func add(key: String, model: String, output: Double,
                           firstToken: Double?, completed: Double?, ttft: Double?,
-                          input: Double, cacheRead: Double, cacheCreation: Double) {
+                          input: Double, cacheRead: Double?, cacheCreation: Double) {
             if accums[key] == nil { order.append(key); accums[key] = Accum(displayName: model) }
             var accum = accums[key]!
             accum.requests += 1
@@ -332,10 +332,9 @@ enum GLMLocalModelStats {
             }
             // TTFT 仅统计 > 0 的行
             if let ttft, ttft > 0 { accum.ttftSum += ttft; accum.ttftCount += 1 }
-            // 缓存活动 = 任一纳入行 cache_read>0 或 cache_creation>0（与 input 行数无关，计划口径字面）
-            if cacheRead > 0 || cacheCreation > 0 { accum.hasCacheActivity = true }
-            // input_tokens ≤ 0 的行不进任何分母/分子（除零守卫）
-            if input > 0 {
+            // input 已含缓存。非法计量不能拉低/抬高命中率，也不能把其他缺样本的行变成 0%。
+            if input > 0, let cacheRead, cacheRead >= 0, cacheRead <= input, cacheCreation >= 0 {
+                if cacheRead > 0 || cacheCreation > 0 { accum.hasCacheActivity = true }
                 accum.inputTokens += input
                 accum.cacheReadTokens += cacheRead
             }
@@ -409,7 +408,9 @@ enum GLMLocalModelStats {
         var buckets = windows.map { WindowAccumulator(startMs: $0.1) }
         func cell(_ index: Int32) throws -> Double? {
             switch sqlite3_column_type(statement, index) {
-            case SQLITE_INTEGER, SQLITE_FLOAT: return sqlite3_column_double(statement, index)
+            case SQLITE_INTEGER, SQLITE_FLOAT:
+                let value = sqlite3_column_double(statement, index)
+                return value.isFinite ? value : nil
             case SQLITE_NULL: return nil
             default: throw ReadFailure()   // 字段类型不识别 = schema 守卫，不静默造 0
             }
@@ -421,16 +422,13 @@ enum GLMLocalModelStats {
             let startedAtMs = sqlite3_column_double(statement, 0)
             let model = String(cString: rawModel).trimmingCharacters(in: .whitespacesAndNewlines)
             guard !model.isEmpty else { throw ReadFailure() }
-            let output = try cell(4) ?? 0
+            let output = max(0, try cell(4) ?? 0)
             let firstToken = try cell(5)
             let completed = try cell(6)
             let ttft = try cell(7)
-            let rawInput = try cell(8) ?? 0
-            let read = try cell(9)
+            let input = try cell(8) ?? 0
+            let cacheRead = try cell(9)
             let cacheCreation = try cell(10) ?? 0
-            // 缺失缓存计数不能作为零命中拉低已有样本的比例。
-            let input = read != nil || cacheCreation > 0 ? rawInput : 0
-            let cacheRead = read ?? 0
             let key = model.lowercased()
             for i in buckets.indices where startedAtMs >= buckets[i].startMs {
                 buckets[i].add(key: key, model: model, output: output,
@@ -490,13 +488,18 @@ enum GLMDailyUsage {
         formatter.locale = Locale(identifier: "en_US_POSIX")
         formatter.dateFormat = "yyyy-MM-dd"
         formatter.timeZone = timeZone
+        // 日标签指整个自然日。先用正午解析，再取当日首个实际存在的时刻。
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = timeZone
+        formatter.defaultDate = calendar.date(from: DateComponents(year: 2001, month: 1, day: 1, hour: 12))
         var times: [Date] = []
         times.reserveCapacity(rawLabels.count)
         for raw in rawLabels {
             // round-trip 校验：ICU 对分隔符/补零宽松（"2026/11/05" 也能被 "yyyy-MM-dd" 解析），
             // 必须反向格式化后与原文全等，确保标签确实是规定格式，不靠猜
-            guard let text = raw as? String, let date = formatter.date(from: text),
-                  formatter.string(from: date) == text else { return nil }
+            guard let text = raw as? String, let noon = formatter.date(from: text),
+                  formatter.string(from: noon) == text else { return nil }
+            let date = calendar.startOfDay(for: noon)
             if let last = times.last, date <= last { return nil }   // 严格递增：重复/乱序直接拒绝
             times.append(date)
         }
@@ -527,21 +530,22 @@ enum GLMDailyUsage {
     /// 注意：timeline 求和与响应 totalUsage（周期表数字）不承诺配平，两者来源独立。
     static func frame(from timeline: Timeline, calendar: Calendar = .current,
                       now: Date, days: Int = 30, coverageStart: Date? = nil) -> [GLMDayBucket]? {
-        guard days > 0 else { return nil }
-        guard let todayStart = calendar.date(from: calendar.dateComponents([.year, .month, .day], from: now)),
-              let oldest = calendar.date(byAdding: .day, value: -(days - 1), to: todayStart) else { return nil }
+        guard days > 0, timeline.times.count == timeline.totals.count else { return nil }
+        let todayStart = calendar.startOfDay(for: now)
+        guard let first = calendar.date(byAdding: .day, value: -(days - 1), to: todayStart) else { return nil }
+        let oldest = max(calendar.startOfDay(for: first), coverageStart.map { calendar.startOfDay(for: $0) } ?? .distantPast)
         var sums: [Date: Double] = [:]
         for (index, raw) in timeline.times.enumerated() {
-            guard timeline.totals[index].isFinite else { return nil }
+            guard timeline.totals[index].isFinite, timeline.totals[index] >= 0 else { return nil }
             let day = calendar.startOfDay(for: raw)
-            let admissible = day >= oldest && day <= todayStart
-                && (coverageStart == nil || day >= calendar.startOfDay(for: coverageStart!))
-            if admissible { sums[day] = timeline.totals[index] }
+            if day >= oldest && day <= todayStart { sums[day] = timeline.totals[index] }
         }
         var buckets: [GLMDayBucket] = []
         buckets.reserveCapacity(days)
         for offset in 0..<days {
-            guard let day = calendar.date(byAdding: .day, value: offset - (days - 1), to: todayStart) else { return nil }
+            guard let date = calendar.date(byAdding: .day, value: offset - (days - 1), to: todayStart) else { return nil }
+            // 某些时区在午夜切换夏令时，当天的 01:00 不是其他日期的日界。
+            let day = calendar.startOfDay(for: date)
             buckets.append(GLMDayBucket(day: day, tokens: sums[day]))
         }
         return buckets
