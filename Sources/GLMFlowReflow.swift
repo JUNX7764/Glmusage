@@ -33,9 +33,13 @@ struct GLMFlowReflow {
         rearranging = previous.containsStructuralChange(to: next)
             || previous.flowPeakExpanded != next.flowPeakExpanded
             || previous.resetCards.expanded != next.resetCards.expanded
+        let sameScene = previous.design == next.design && previous.connection == next.connection
+            && previous.accountEmail == next.accountEmail && previous.accountEmailIsZCode == next.accountEmailIsZCode
+            && previous.material == next.material
         defer {
-            if rearranging || previous.material != next.material || previous.accountEmail != next.accountEmail {
-                GLMCardMotion.line(in: app)?.removeFromSuperlayer()
+            // 先逐卡采样，再一次移除旧树中所有折叠光线。其他装饰与控件不受影响。
+            if rearranging || !sameScene {
+                for line in GLMCardMotion.lines(in: app) { line.removeFromSuperlayer() }
             }
         }
         if previous.connection == next.connection && previous.design == next.design && previous.quota != next.quota {
@@ -45,9 +49,7 @@ struct GLMFlowReflow {
         }
         guard rearranging, !previous.isSecondaryPage else { return }
         // 快速进入明细时，不能让正在长出的同一张图突然跳到满高。只交接起始时刻。
-        if previous.flowSummary != next.flowSummary, previous.design == next.design,
-           previous.connection == next.connection, previous.accountEmail == next.accountEmail,
-           previous.accountEmailIsZCode == next.accountEmailIsZCode, previous.material == next.material {
+        if previous.flowSummary != next.flowSummary, sameScene {
             if previous.daily == next.daily, previous.showsExpandedDaily, next.showsExpandedDaily {
                 let canvas = app.findPanelView(app.panelRoot, identifier: "GLMRole.daily.canvas") as? GLMDailyChartCanvas
                 chartStart = canvas?.reveal.startedAt
@@ -72,7 +74,7 @@ struct GLMFlowReflow {
             guard let card = app.panelCardView(id) else { continue }
             tops[id] = card.frame.minY - app.panelScroll.contentView.bounds.minY
             let toggled = expanded(id, in: old) != expanded(id, in: next)
-            if (id == .daily && previous.flowSummary != next.flowSummary) || toggled {
+            if sameScene && ((id == .daily && previous.flowSummary != next.flowSummary) || toggled) {
                 bottoms[id] = GLMCardMotion.bottom(card, in: app)
             }
             if toggled {

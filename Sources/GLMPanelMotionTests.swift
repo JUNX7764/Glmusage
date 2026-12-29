@@ -132,9 +132,10 @@ extension AppDelegate {
         func depth(_ card: GLMPanelCard) -> CALayer? {
             card.layer?.sublayers?.first { $0.name == GLMCardMotion.depth }
         }
-        func fold() -> CALayer? { GLMCardMotion.line(in: self) }
+        func folds() -> [CALayer] { GLMCardMotion.lines(in: self) }
         func foldFrame(_ id: GLMPanelCardID) -> CGFloat {
-            guard let card = panelCardView(id), let line = fold(), let frame = line.presentation(),
+            guard let card = panelCardView(id), let line = GLMCardMotion.line(for: card, in: self),
+                  let frame = line.presentation(),
                   let move = line.animation(forKey: motion.prefix + "position.y") as? CABasicAnimation,
                   let from = move.fromValue as? CGFloat else { fail("missing shared edge \(id)") }
             let y = frame.position.y
@@ -144,12 +145,55 @@ extension AppDelegate {
                   && abs(line.position.y - card.frame.maxY) < 0.01, "edge presentation")
             return y - panelScroll.contentView.bounds.minY
         }
-        func checkReversal(_ y: CGFloat) {
-            let move = fold()?.animation(forKey: motion.prefix + "position.y") as? CABasicAnimation
-            let fade = fold()?.animation(forKey: motion.prefix + "opacity") as? CAKeyframeAnimation
+        func checkReversal(_ y: CGFloat, for id: GLMPanelCardID) {
+            guard let card = panelCardView(id), let line = GLMCardMotion.line(for: card, in: self) else {
+                fail("missing returning edge \(id)")
+            }
+            let move = line.animation(forKey: motion.prefix + "position.y") as? CABasicAnimation
+            let fade = line.animation(forKey: motion.prefix + "opacity") as? CAKeyframeAnimation
             guard let start = move?.fromValue as? CGFloat, (fade?.values?.first as? CGFloat ?? 0) > 0.1
             else { fail("missing returning edge") }
             check(abs(start - panelScroll.contentView.bounds.minY - y) < 1.5, "edge jumped \(y) -> \(start)")
+        }
+        func checkParallelFolds() {
+            guard let overview = lastPanelSnapshot, let host = panelRoot.layer else { fail("parallel fixture") }
+            let unrelated = CALayer()
+            unrelated.name = GLMCardMotion.depth
+            host.addSublayer(unrelated)
+            defer { unrelated.removeFromSuperlayer() }
+            // 一次假数据重排同时改变峰谷卡和每日图，验证排在第二的每日图能独立反向接续。
+            var expanded = overview
+            expanded.flowPeakExpanded.toggle()
+            expanded.flowDetails.toggle()
+            // 在较短的概览视口内取样，再反向展开，确保采样点始终可见。
+            GLMFlowMotion.$suppressMotion.withValue(true) { applyPanelSnapshot(expanded) }
+            applyPanelSnapshot(overview)
+            let original = folds()
+            guard original.count == 2, let daily = panelCardView(.daily),
+                  GLMCardMotion.line(for: daily, in: self) === original.last else { fail("two folds") }
+            wait(0.065)
+            let y = foldFrame(.daily)
+            applyPanelSnapshot(expanded)
+            checkReversal(y, for: .daily)
+            check(original.allSatisfy { $0.superlayer == nil } && folds().count == 2, "old folds after reversal")
+
+            var account = expanded, source = expanded, material = expanded
+            account.accountEmail = "other@example.invalid"
+            source.accountEmailIsZCode.toggle()
+            material.material = .init(style: expanded.material.style, dark: !expanded.material.dark,
+                                      increasedContrast: expanded.material.increasedContrast)
+            for changed in [account, source, material] {
+                applyPanelSnapshot(changed)
+                check(folds().isEmpty && unrelated.superlayer === host, "fold cleanup")
+                applyPanelSnapshot(overview)
+                check(folds().isEmpty, "fold carried across identity or material")
+                applyPanelSnapshot(expanded)
+                check(folds().count == 2, "parallel folds not restored")
+            }
+            wait(motion.geometry + motion.quick)
+            check(folds().isEmpty && unrelated.superlayer === host, "parallel folds did not settle")
+            GLMFlowMotion.$suppressMotion.withValue(true) { applyPanelSnapshot(overview) }
+            print("GLM parallel folds: PASS (second edge reversed, account, source, material, unrelated layer)")
         }
         for design in [GLMPanelDesign.flow, .classic] {
             if design != panelDesign {
@@ -206,7 +250,7 @@ extension AppDelegate {
                     wait(0.065)
                     let edge = foldFrame(.daily)
                     toggleFlowDetails()
-                    checkReversal(edge)
+                    checkReversal(edge, for: .daily)
                     print("GLM shared daily progress=\(reading) -> \(chart().reveal.progress)")
                     frame("trail")
                     if CommandLine.arguments.contains("--preview-motion-frames") {
@@ -238,7 +282,8 @@ extension AppDelegate {
                     check(mark == nil || (lastPanelSnapshot?.quota.fiveHour.barFill ?? 0) == 0, "unlit mark")
                     wait(motion.glint)
                 }
-                check(fold() == nil && depth(card) == nil && depth(lower) == nil, "decorations not removed")
+                check(folds().isEmpty && depth(card) == nil && depth(lower) == nil, "decorations not removed")
+                if design == .flow { checkParallelFolds() }
                 daily = chart()
             }
             func pointer(_ type: NSEvent.EventType, _ index: Int) -> NSEvent {
@@ -281,7 +326,7 @@ extension AppDelegate {
                 let edge = lighting && step == 1 ? foldFrame(design == .flow ? .peak : .usage) : nil
                 check(action.sendAction(action.action, to: action.target)
                       && button(section).isAccessibilityExpanded() != expanded, "disclosure action")
-                if let edge { checkReversal(edge) }
+                if let edge { checkReversal(edge, for: design == .flow ? .peak : .usage) }
                 let start = turnStart(disclosure())
                 check((start != nil) == moving, "disclosure motion")
                 if let start {
@@ -433,7 +478,7 @@ extension AppDelegate {
                     toggleFlowDetails()
                 }
                 let logo = findPanelView(root, identifier: "GLMRole.flow.mark") as? GLMFlowMark
-                check(logo?.isIlluminated != true && fold() == nil && panelCardView(.quota).flatMap(depth) == nil,
+                check(logo?.isIlluminated != true && folds().isEmpty && panelCardView(.quota).flatMap(depth) == nil,
                       "reduced decorations")
                 change(0.32)
                 button(refresh).highlight(true)
@@ -446,7 +491,7 @@ extension AppDelegate {
             presentPanelContent()
             popoverWillClose(Notification(name: NSPopover.willCloseNotification))
             let stopped = findPanelView(root, identifier: "GLMRole.flow.mark") as? GLMFlowMark
-            check(stopped?.isIlluminated != true && fold() == nil && panelCardView(.quota).flatMap(depth) == nil
+            check(stopped?.isIlluminated != true && folds().isEmpty && panelCardView(.quota).flatMap(depth) == nil
                   && bar().reveal.progress == 1, "close cleanup")
             presentPanelContent()
             check((bar().reveal.progress < 1) == moving && (!lighting || stopped?.isIlluminated != false), "reopen")

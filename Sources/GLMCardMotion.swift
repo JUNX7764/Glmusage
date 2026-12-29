@@ -10,8 +10,13 @@ enum GLMCardMotion {
         let opacity: CGFloat
     }
 
-    static func line(in app: AppDelegate) -> CALayer? {
-        app.panelRoot.layer?.sublayers?.first { $0.name?.hasPrefix(fold) == true }
+    static func lines(in app: AppDelegate) -> [CALayer] {
+        app.panelRoot.layer?.sublayers?.filter { $0.name?.hasPrefix(fold) == true } ?? []
+    }
+
+    static func line(for card: GLMPanelCard, in app: AppDelegate) -> CALayer? {
+        guard let id = card.identifier else { return nil }
+        return app.panelRoot.layer?.sublayers?.first { $0.name == fold + id.rawValue }
     }
 
     static func reveal(_ card: GLMPanelCard, delay: TimeInterval) {
@@ -44,7 +49,7 @@ enum GLMCardMotion {
     /// 只保存视口坐标。即使在同一轮事件内连点，换树后仍能从上一次落笔处接上。
     static func bottom(_ card: GLMPanelCard, in app: AppDelegate) -> Edge {
         let scroll = app.panelScroll.contentView.bounds.minY
-        guard let line = line(in: app), let id = card.identifier, line.name == fold + id.rawValue else {
+        guard let line = line(for: card, in: app) else {
             return Edge(y: card.frame.maxY - scroll, opacity: 0)
         }
         return Edge(y: GLMFlowMotion.displayed(line, "position.y") - scroll,
