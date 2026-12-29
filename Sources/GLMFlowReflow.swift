@@ -8,6 +8,7 @@ struct GLMFlowReflow {
     private var usageRows: Set<String> = []
     private var levels: [GLMQuotaWindowKind: Double] = [:]
     private var lensPositions: [GLMPanelCardID: CGFloat] = [:]
+    private var detailsRotation: CGFloat = 0
     private let rearranging: Bool
 
     init?(_ app: AppDelegate, to next: GLMPanelSnapshot) {
@@ -24,6 +25,13 @@ struct GLMFlowReflow {
             }
         }
         guard rearranging, !previous.isSecondaryPage else { return }
+        if previous.flowSummary != next.flowSummary,
+           let button = app.findPanelView(app.panelFooterSlot, identifier: "GLMRole.footer.details"),
+           let layer = app.findPanelView(button, identifier: "GLMActionSymbol")?.layer,
+           let turn = layer.animation(forKey: GLMFlowMotion.prefix + "transform") as? CABasicAnimation,
+           let transform = layer.presentation()?.transform ?? (turn.fromValue as? NSValue)?.caTransform3DValue {
+            detailsRotation = atan2(transform.m12, transform.m11)
+        }
         for id in old.displayedCards {
             guard let card = app.panelCardView(id) else { continue }
             tops[id] = card.frame.minY - app.panelScroll.contentView.bounds.minY
@@ -96,8 +104,10 @@ struct GLMFlowReflow {
         guard rearranging else { return }
         if old.flowSummary != next.flowSummary, let details = footer("details") {
             motion.pulse(details, color: GLMFlowPalette.accent)
+            // 新箭头与旧箭头的静止朝向相反。把上一帧换算到新符号，再沿最短路径回正。
+            let angle = detailsRotation + (next.flowSummary ? -.pi : .pi)
             motion.turn(app.findPanelView(details, identifier: "GLMActionSymbol"),
-                        radians: next.flowSummary ? -.pi : .pi)
+                        radians: atan2(sin(angle), cos(angle)))
         }
         var entering = 0
         for id in next.displayedCards {

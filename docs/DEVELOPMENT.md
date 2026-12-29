@@ -88,6 +88,8 @@ app=./GlmUsage.app/Contents/MacOS/GlmUsage
 "$app" --preview-flow-test --preview-email --preview-quota-pace --preview-quota-history --preview-quota-history-state=normal
 "$app" --preview-flow-continuity-test --preview-email --preview-quota-history --preview-quota-history-state=normal
 "$app" --preview-flow-motion-test --preview-email --preview-quota-history --preview-quota-history-state=normal --preview-flow-value=66
+"$app" --preview-flow-open-test --preview-dark --preview-narrow
+"$app" --preview-flow-open-test --preview-classic
 "$app" --preview-flow-test --preview-dark --preview-narrow --preview-email --preview-email-long --preview-background=liquidGlass
 "$app" --preview-flow-value=66 --preview-email --preview-email-zcode --preview-screenshot .tmp/flow.png
 "$app" --preview-flow-value=45 --preview-flow-gap --preview-screenshot .tmp/flow-gap.png  # 截图时模拟悬停 5 小时额度条
@@ -97,7 +99,9 @@ app=./GlmUsage.app/Contents/MacOS/GlmUsage
 
 `--preview-flow-continuity-test` 在独立 AppKit 假数据窗口直接驱动控件，覆盖更新确认期间的账号、时效和日期切换，同一截止时间的非枚举等级变化、真实历史协调器的 65 秒和 214 秒延迟回补、回执失效及恢复、混合输入、多处固定与滚出可见页、模型占比、排序命中、连接变化时保留设置撤销及旧编辑器回调隔离。系统键盘路由由取得 key window 的 `--preview-flow-test` 单独验证。
 
-`--preview-flow-motion-test` 用独立假数据窗口依次验证流光与经典。检查按钮像素边界、连续操作命中、图表中间帧、额度中断和换连接、刷新、排序、减少动态效果与清理。可追加 `--preview-dark --preview-narrow --preview-background=liquidGlass` 做暗色窄屏验证，或追加 `--preview-motion-frames` 在 `$TMPDIR` 中保留带进程号的 AppKit 位图。位图反映绘制内容，Core Animation 的转动和描边另查实际图层动画。
+`--preview-flow-motion-test` 用独立假数据窗口依次验证流光与经典。检查按钮像素边界、中文辅助标签和展开状态、连续操作命中与反转角度、日图同列移动和跨列选择、额度填充与高光各自的结束时机、换连接、刷新受理与忙碌、排序、减少动态效果与清理。可追加 `--preview-dark --preview-narrow --preview-background=liquidGlass` 做暗色窄屏验证，或追加 `--preview-motion-frames` 在 `$TMPDIR` 中保留带进程号的 AppKit 位图。位图反映绘制内容，Core Animation 的转动和描边另查实际图层动画。
+
+`--preview-flow-open-test` 用真实状态项检查 Popover 首次打开时的外观、额度入场和异步回调后的视图身份。加 `--preview-dark` 验证深色预览，省略时仅在测试弹层上指定与挂窗前相反的外观。两种情况均可加 `--preview-classic` 验证经典。
 
 `--preview-flow-value=0…100` 仅改变预览夹具。可追加 `--preview-flow-week-low`、`--preview-flow-peak`、`--preview-flow-expanded`（搭配明细）或既有故障、过期和缺口参数。交互回归必须取得实际键盘焦点。流光测试额外核对两行菜单栏位图、固定与解锁、连续刷新中断、换连接、重置边界、减少动态效果、单项失败重试入口、高光中止、快速开合、调序还原、日图切换和周回顾百分点比较。检查日图原位展开、基准日期保留、刷新按分区替换、重置卡预览禁用、布局隔离、滚动、材质及系统回退。回归还检查明细折叠和隐藏后概览仍可用 Tab 进入每日图、空态和恢复时高度一致，以及明细全部隐藏后能返回概览。
 

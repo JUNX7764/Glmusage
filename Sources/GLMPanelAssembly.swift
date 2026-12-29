@@ -203,14 +203,15 @@ extension AppDelegate {
 
     /// L2 逐卡增量：无结构变化时只替换内容子快照变化的卡（保留卡片容器与未变卡）、
     /// 头/底按需原位重建；随后统一重算高度并恢复滚动位置与焦点。结构变化仍整棵重算。
-    func applyPanelSnapshot(_ new: GLMPanelSnapshot) {
+    func applyPanelSnapshot(_ new: GLMPanelSnapshot, opening: Bool = false) {
         GLMPanelUI.$material.withValue(new.material) {
         guard let old = lastPanelSnapshot, !old.containsStructuralChange(to: new) else {
             buildPanel(with: new)
             return
         }
-        let reflow = GLMFlowReflow(self, to: new)
-        let savedPosition = positionForLayout(next: new)
+        // 首次挂窗由 openPanel 统一恢复阅读位置并播放入场，不能再排一次旧位置恢复或材质过渡。
+        let reflow = opening ? nil : GLMFlowReflow(self, to: new)
+        let savedPosition = opening ? nil : positionForLayout(next: new)
         let savedFocus = capturePanelFocus()
         var changed = false
         if old.material != new.material { updateFlowSurface(new) }
@@ -1352,7 +1353,6 @@ extension AppDelegate {
         refresh.attributedTitle = NSAttributedString(string: refreshTitle, attributes: [
             .foregroundColor: GLMPeakTint.accent,
             .font: NSFont.systemFont(ofSize: 12, weight: .medium)])
-        refresh.isEnabled = !s.refreshInFlight
         refresh.setAccessibilityLabel(s.refreshBusy ? "刷新中…" : "数据刷新")
         refresh.keyEquivalent = "r"; refresh.keyEquivalentModifierMask = .command
         refresh.identifier = NSUserInterfaceItemIdentifier("GLMRole.footer.refresh")
@@ -1360,6 +1360,7 @@ extension AppDelegate {
         refresh.widthAnchor.constraint(equalToConstant: s.isFlow ? 28 : 80).isActive = true
         meta.addSubview(refresh)
         if s.isFlow { styleFlowRefresh(refresh, s) }
+        refresh.configureRefresh(inFlight: s.refreshInFlight, busy: s.refreshBusy)
         if s.refreshBusy && !s.staticBusyIndicator {
             let spinner = NSProgressIndicator()
             spinner.style = .spinning

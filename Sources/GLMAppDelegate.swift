@@ -342,7 +342,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             if enabled { hover.setEnabled(true) }
         }
         if preview {
-            if CommandLine.arguments.contains("--preview-dark") { NSApp.appearance = NSAppearance(named: .darkAqua) }
+            if CommandLine.arguments.contains("--preview-dark") {
+                NSApp.appearance = NSAppearance(named: .darkAqua)
+                // 挂到状态项时，Popover 可能继承锚点所在窗口的浅色外观。
+                popover.appearance = NSApp.appearance
+            }
             // 几何测试需保留展开模型所需的高度余量；每日图交互由独立测试覆盖。
             installPreviewData()
             // 卡片设置回归的基线必须是默认布局：忽略生产 UserDefaults 里可能存在的自定义顺序
@@ -389,6 +393,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             if GLMPreviewMode.current.autoOpen {
                 whenPreviewAnchorReady { [weak self] in
                     guard let self = self else { return }
+                    if CommandLine.arguments.contains("--preview-flow-open-test") {
+                        self.testPanelOpening()
+                        return
+                    }
                     self.togglePanel()
                     if CommandLine.arguments.contains("--preview-popover-test") {
                         // 等初始 Popover 布局稳定后再量高，避免把打开时的尺寸校正算成展开明细。
@@ -965,9 +973,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             rebuildPanel()
         }
         if let button = statusItem.button {
-            applyBackgroundStyle()
             popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
             if popover.isShown {
+                // 挂窗后才知道实际外观。先落定材质，避免异步外观回调替换刚开始入场的卡片。
+                applyBackgroundStyle(opening: true)
                 syncShownPanelHeight()
                 // 打开时避免 AppKit 默认聚焦标题按钮，按 Tab 后再进入控件。
                 panelController.view.window?.makeFirstResponder(nil)
@@ -1487,11 +1496,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     static var supportsLiquidGlass: Bool {
         if #available(macOS 26.0, *) { return true }; return false
     }
-    func applyBackgroundStyle() {
+    func applyBackgroundStyle(opening: Bool = false) {
         let material = currentPanelMaterial()
         panelBackground.isHidden = material.style == .classicMaterial
         panelEffect.isHidden = material.style != .classicMaterial
         let changed = panelMaterialVeil.apply(material)
+        if opening, var snapshot = lastPanelSnapshot {
+            // 打开前刚同步过数据，只修正实际挂窗后的材质。
+            guard snapshot.material != material else { return }
+            snapshot.material = material
+            applyPanelSnapshot(snapshot, opening: true)
+            return
+        }
         // 增量更新保留编辑器实例、撤销状态和更新说明的阅读位置。
         if changed, panelConfigured { rebuildPanel() }
     }

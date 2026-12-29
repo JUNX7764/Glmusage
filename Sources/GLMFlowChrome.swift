@@ -155,6 +155,7 @@ extension AppDelegate {
             .withSymbolConfiguration(.init(pointSize: 10, weight: .medium))
         button.imagePosition = .imageTrailing
         button.centerIcon(trailing: true)
+        button.setAccessibilityLabel(label)
         button.setAccessibilityExpanded(!s.flowSummary)
         button.isHidden = !s.offersFlowDetails
         button.isEnabled = s.offersFlowDetails

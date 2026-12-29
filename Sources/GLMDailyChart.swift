@@ -73,9 +73,9 @@ final class GLMDailyChartCanvas: NSView, GLMFlowMotionStopping {
     }
 
     private func select(_ index: Int) {
-        reveal.finish()
         let next = clamped(index)
         guard next != selectedIndex else { return }
+        reveal.finish()
         selectedIndex = next
         moveGuide(animated: true)
         needsDisplay = true
@@ -171,6 +171,7 @@ final class GLMDailyChartCanvas: NSView, GLMFlowMotionStopping {
     }
 
     override func mouseDown(with event: NSEvent) {
+        reveal.finish()   // 即使按下的是当前列，也要立即显示可比较的最终高度。
         showsKeyboardFocus = false   // 已经通过 Tab 聚焦时，点击不会重新触发 becomeFirstResponder
         let point = convert(event.locationInWindow, from: nil)
         clickOrigin = point

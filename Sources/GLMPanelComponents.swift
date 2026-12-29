@@ -320,7 +320,11 @@ final class GLMQuotaBar: NSView, GLMFlowMotionStopping {
                 if self.gapAmount == gap.to { self.gapTween = nil }
             }
             self.needsDisplay = true
-            if self.fillTween == nil && self.gapTween == nil { self.stopMotion() }
+            // 余额和差值共用这个时钟。它们自然结束时，独立的额度高光可能还在播放。
+            if self.fillTween == nil && self.gapTween == nil {
+                timer.invalidate()
+                self.frameTimer = nil
+            }
         }
         frameTimer = timer
         RunLoop.main.add(timer, forMode: .common)

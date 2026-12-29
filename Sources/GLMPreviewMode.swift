@@ -36,8 +36,10 @@ struct GLMPreviewMode {
         testsKeyboard = !keyboard.isDisjoint(with: arguments)
         testingPopover = testsKeyboard || !Set(["--preview-popover-test", "--preview-hover-test", "--preview-refresh-test"])
             .isDisjoint(with: arguments)
-        popover = testingPopover || bundledPopover || arguments.contains("--preview-popover")
-        autoOpen = testingPopover || bundledPopover || arguments.contains("--preview-auto-open")
+        // 入场回归走普通自动打开的 transient Popover，复现状态项挂窗时的外观交接。
+        let opensPopover = testingPopover || bundledPopover || arguments.contains("--preview-flow-open-test")
+        popover = opensPopover || arguments.contains("--preview-popover")
+        autoOpen = opensPopover || arguments.contains("--preview-auto-open")
         enabled = previewBundle || bundledPopover || arguments.contains { $0 == "--preview" || $0.hasPrefix("--preview-") }
     }
 }
