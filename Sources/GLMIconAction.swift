@@ -1,7 +1,7 @@
 import AppKit
 
 /// 固定热区里的符号与文字按可见轮廓成组居中。保留 NSButton 的标题、按键、辅助功能和跟踪。
-final class GLMIconAction: GLMPanelAction, GLMFlowMotionStopping {
+final class GLMIconAction: GLMPanelAction {
     private let symbol = NSImageView()
     private var symbolInk = NSRect.zero
     private var indicator: NSProgressIndicator?
@@ -84,7 +84,10 @@ final class GLMIconAction: GLMPanelAction, GLMFlowMotionStopping {
         else { indicator.stopAnimation(nil) }
     }
 
-    func stopMotion() { indicator?.stopAnimation(nil) }
+    override func stopMotion() {
+        super.stopMotion()
+        indicator?.stopAnimation(nil)
+    }
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
         syncBusyIndicator()

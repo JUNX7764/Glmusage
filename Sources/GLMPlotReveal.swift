@@ -5,14 +5,18 @@ final class GLMPlotReveal {
     private weak var canvas: NSView?
     private var timer: Timer?
     private(set) var progress: CGFloat = 1
+    private(set) var startedAt: TimeInterval?
 
-    func start(in view: NSView, delay: TimeInterval = 0) {
+    func start(in view: NSView, delay: TimeInterval = 0, continuing epoch: TimeInterval? = nil) {
         finish()
         guard GLMFlowMotion.allowed(view), !view.visibleRect.isEmpty else { return }
+        let now = ProcessInfo.processInfo.systemUptime
+        let start = epoch ?? now + delay
+        guard now - start < GLMFlowMotion.glint else { return }
         canvas = view
-        progress = 0
+        startedAt = start
+        progress = max(0, (now - start) / GLMFlowMotion.glint)
         view.needsDisplay = true
-        let start = ProcessInfo.processInfo.systemUptime + delay
         let frames = Timer(timeInterval: 1 / 60, repeats: true) { [weak self] timer in
             guard let self else { timer.invalidate(); return }
             guard let canvas = self.canvas, GLMFlowMotion.allowed(canvas), !canvas.visibleRect.isEmpty else {
@@ -23,7 +27,7 @@ final class GLMPlotReveal {
             if t >= 1 { self.finish() }
             else if t > 0 { self.progress = t; canvas.needsDisplay = true }
         }
-        frames.fireDate = Date().addingTimeInterval(delay)
+        frames.fireDate = Date().addingTimeInterval(max(0, start - now))
         timer = frames
         RunLoop.main.add(frames, forMode: .common)
     }
@@ -37,6 +41,7 @@ final class GLMPlotReveal {
     func finish() {
         timer?.invalidate()
         timer = nil
+        startedAt = nil
         progress = 1
         canvas?.needsDisplay = true
         canvas = nil

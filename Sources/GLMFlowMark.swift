@@ -2,7 +2,7 @@ import AppKit
 
 /// 按用户提供的 GLMUsage-Quota 参考图绘制玻璃质感的智谱标志。
 /// 轮廓、距离场、高光都只算一次。面板关闭时无定时器；仅对当前 5 小时余量着色。
-final class GLMFlowMark: NSView {
+final class GLMFlowMark: NSView, GLMFlowMotionStopping {
     private let level: Int?
     private let power: CGFloat
     private let highContrast: Bool
@@ -21,32 +21,17 @@ final class GLMFlowMark: NSView {
     required init?(coder: NSCoder) { nil }
     override func hitTest(_ point: NSPoint) -> NSView? { nil }
 
-    /// 把短暂的折射光限制在液滴的 alpha 轮廓里。无需逐帧重画距离场或常驻动画。
-    private let beam = CAGradientLayer()
-    var isIlluminated: Bool { beam.animation(forKey: GLMFlowMotion.prefix + "locations") != nil }
-    func illuminate() {
-        guard GLMFlowMotion.allowed(self), !highContrast, let level, level > 0,
-              let parent = layer, let shape = Self.renderer.image(level: level)?
-              .cgImage(forProposedRect: nil, context: nil, hints: nil) else { return }
-        let side = min(bounds.width, bounds.height)
-        guard side > 0 else { return }
-        CATransaction.begin()
-        CATransaction.setDisableActions(true)
-        // 两侧各留半个图标宽度，所有色标始终在 0...1 内，首尾的光束都落在遮罩外。
-        beam.frame = CGRect(x: bounds.midX - side, y: bounds.midY - side / 2, width: 2 * side, height: side)
-        let mask = CALayer()
-        mask.frame = CGRect(x: side / 2, y: 0, width: side, height: side)
-        mask.contents = shape
-        beam.mask = mask
-        beam.startPoint = CGPoint(x: 0, y: 0.36)
-        beam.endPoint = CGPoint(x: 1, y: 0.64)
-        beam.colors = [NSColor.clear.cgColor, NSColor.white.withAlphaComponent(0.78 * power).cgColor, NSColor.clear.cgColor]
-        let end: [NSNumber] = [0.86, 0.93, 1]
-        beam.locations = end
-        if beam.superlayer == nil { parent.addSublayer(beam) }
-        CATransaction.commit()
-        GLMFlowMotion.animate(beam, "locations", from: [0, 0.07, 0.14], to: end, duration: GLMFlowMotion.glint,
-                              timing: CAMediaTimingFunction(name: .easeInEaseOut))
+    // 复用图表的一次性时钟，只重绘这块小画布，用量着色和距离场仍然只计算一次。
+    let reveal = GLMPlotReveal()
+    var isIlluminated: Bool { reveal.progress < 1 }
+    func illuminate(continuing epoch: TimeInterval? = nil) {
+        guard !highContrast, let level, level > 0 else { return }
+        reveal.start(in: self, continuing: epoch)
+    }
+    func stopMotion() { reveal.finish() }
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        if window == nil { stopMotion() }
     }
 
     override func draw(_ dirtyRect: NSRect) {
@@ -94,9 +79,20 @@ final class GLMFlowMark: NSView {
         shadow.shadowOffset = NSSize(width: 0, height: -2)
         shadow.shadowBlurRadius = 4
         shadow.set()
-        image.draw(in: box, from: .zero, operation: .sourceOver, fraction: 1,
-                   respectFlipped: true, hints: [.interpolation: NSImageInterpolation.high.rawValue])
+        if reveal.progress < 0.65, let context = NSGraphicsContext.current?.cgContext {
+            // 合成后只投一次阴影，避免核心图的阴影被珠点原位的剪切孔切成方块。
+            context.beginTransparencyLayer(auxiliaryInfo: nil)
+            MarkRenderer.gather(image, in: box, progress: reveal.progress)
+            context.endTransparencyLayer()
+        } else {
+            image.draw(in: box, from: .zero, operation: .sourceOver, fraction: 1,
+                       respectFlipped: true, hints: [.interpolation: NSImageInterpolation.high.rawValue])
+        }
         NSGraphicsContext.restoreGraphicsState()
+        if isIlluminated, !GLMFlowMotion.solid, reveal.progress > 0.20,
+           let glass = image.cgImage(forProposedRect: nil, context: nil, hints: nil) {
+            MarkRenderer.refract(glass, in: box, progress: reveal.progress, power: power)
+        }
     }
 }
 
@@ -245,5 +241,82 @@ private final class MarkRenderer {
         let image = NSImage(cgImage: cg, size: NSSize(width: n, height: n))
         cached = (level, image)
         return image
+    }
+}
+
+private extension MarkRenderer {
+    /// 中心的七珠和连接处保持完整。其余三圈直接取原图透明边缘内的独立珠点，
+    /// 沿切向偏移后向心聚合；分圈、分方位错峰，末段越过平衡点再落回原处。
+    static func gather(_ image: NSImage, in box: CGRect, progress: CGFloat) {
+        let unit = box.width / 432
+        let core = NSBezierPath(rect: box.insetBy(dx: -6, dy: -6))
+        core.windingRule = .evenOdd
+        for (i, bead) in beads.dropFirst(7).enumerated() {
+            let (x, y, r) = bead
+            let crop = CGRect(x: x - r - 3, y: 432 - y - r - 3, width: r * 2 + 6, height: r * 2 + 6)
+            let dest = crop.applying(CGAffineTransform(scaleX: unit, y: unit))
+                .offsetBy(dx: box.minX, dy: box.minY)
+            core.appendRect(dest)
+            let ring = CGFloat(i / 6)
+            let phase = ring * 0.069 + (x + y - 180) / 3800
+            let t = min(1, max(0, (progress - phase) / 0.39))
+            let wave = (1 - t) * (1 - t) * cos(t * .pi * 1.36)
+            let radial = (0.24 - 0.095 * ring) * wave
+            let swirl = (0.14 + 0.02 * ring) * wave
+            let offset = dest.offsetBy(dx: ((x - 216) * radial + (y - 216) * swirl) * unit,
+                                       dy: ((216 - y) * radial + (x - 216) * swirl) * unit)
+            image.draw(in: offset, from: crop.applying(CGAffineTransform(scaleX: scale, y: scale)),
+                       operation: .sourceOver, fraction: min(1, 0.14 + 2 * t))
+        }
+        NSGraphicsContext.saveGraphicsState()
+        core.addClip()
+        image.draw(in: box)
+        NSGraphicsContext.restoreGraphicsState()
+    }
+
+    /// 冲击波从中心扩到外环，反光沿玻璃连接处走到右下珠点，亮点和尾迹依次消失。
+    static func refract(_ glass: CGImage, in box: CGRect, progress: CGFloat, power: CGFloat) {
+        guard let context = NSGraphicsContext.current?.cgContext else { return }
+        context.saveGState()
+        defer { context.restoreGState() }
+        let grid = CGAffineTransform(translationX: box.minX, y: box.maxY).scaledBy(x: box.width / 432, y: -box.height / 432)
+        let wave = (progress - 0.29) / 0.58
+        if (0...1).contains(wave) {
+            context.saveGState()
+            context.concatenate(grid)
+            let radius = 18 + 178 * wave
+            let ring = CGRect(x: 216 - radius, y: 216 - radius, width: 2 * radius, height: 2 * radius)
+            context.setStrokeColor(NSColor.white.withAlphaComponent(0.48 * power * sin(.pi * wave)).cgColor)
+            context.setLineWidth(3.6 - 2 * wave)
+            context.strokeEllipse(in: ring)
+            context.setLineWidth(1.2)
+            context.strokeEllipse(in: ring.insetBy(dx: 13, dy: 13))
+            context.restoreGState()
+        }
+
+        context.clip(to: box, mask: glass)
+        context.concatenate(grid)
+        let t = (progress - 0.20) / 0.80
+        func path(_ u: CGFloat) -> CGPoint {
+            let part = min(2, Int(3 * u))
+            let v = 3 * u - CGFloat(part)
+            switch part {
+            case 0: return CGPoint(x: 167 + 46 * v * v, y: 127 + 83 * v)
+            case 1: return CGPoint(x: 213 - 41 * v * v, y: 210 + 82 * v)
+            default: return CGPoint(x: 172 + 91 * v, y: 292 + 18 * v * (1 - v))
+            }
+        }
+        let intensity = min(1, min(t, 1 - t) * 5) * power
+        for step in (0...12).reversed() {
+            let fraction = CGFloat(step) / 12
+            let u = t - fraction * 0.14
+            guard u >= 0 else { continue }
+            let point = path(u)
+            let energy = intensity * (1 - fraction)
+            let radius = 2 + 7 * energy
+            let dot = CGRect(x: point.x - radius, y: point.y - radius, width: 2 * radius, height: 2 * radius)
+            context.setFillColor(NSColor.white.withAlphaComponent(energy * 0.54).cgColor)
+            context.fillEllipse(in: dot)
+        }
     }
 }

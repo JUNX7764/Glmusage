@@ -587,6 +587,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     // 退出前清理定时器、观察者与唤醒延迟任务，并等 status.json 待写快照排空：
     // 同步写盘时代「最后一次状态落盘」的行为保持不变（有界等待，写盘卡住最多 2s，不拖死退出）
     func applicationWillTerminate(_ notification: Notification) {
+        if panelConfigured { GLMFlowMotion.cancel(in: panelController.view) }
         timer?.invalidate(); timer = nil
         updateTimer?.invalidate(); updateTimer = nil
         statusItemAppearanceObs = nil

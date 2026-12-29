@@ -89,22 +89,22 @@ extension AppDelegate {
             guard let data = bitmap(root).representation(using: .png, properties: [:]) else { fail("encode") }
             do { try data.write(to: URL(fileURLWithPath: file)) } catch { fail("write \(error)") }
         }
+        func rgba(_ image: NSBitmapImageRep, _ x: Int, _ y: Int) -> SIMD4<Double> {
+            guard let c = image.colorAt(x: x, y: y)?.usingColorSpace(.sRGB) else { fail("color") }
+            let a = c.alphaComponent
+            return SIMD4(c.redComponent * a, c.greenComponent * a, c.blueComponent * a, a)
+        }
         func verifyInk(_ control: NSButton) {
             checkHit(control)
             let image = bitmap(control)
             let scale = CGFloat(image.pixelsWide) / control.bounds.width
             let pad = Int(5 * scale) // 避开 28pt 高玻璃按钮的圆角描边，保留图标和字形。
-            func rgb(_ x: Int, _ y: Int) -> SIMD4<Double> {
-                guard let c = image.colorAt(x: x, y: y)?.usingColorSpace(.sRGB) else { fail("color") }
-                let a = c.alphaComponent
-                return SIMD4(c.redComponent * a, c.greenComponent * a, c.blueComponent * a, a)
-            }
-            let background = rgb(pad, image.pixelsHigh / 2)
+            let background = rgba(image, pad, image.pixelsHigh / 2)
             var ink = CGRect.null
             var columns = Set<Int>()
             for y in pad..<(image.pixelsHigh - pad) {
                 for x in pad..<(image.pixelsWide - pad) {
-                    let delta = rgb(x, y) - background
+                    let delta = rgba(image, x, y) - background
                     if (delta * delta).sum() > 0.07 {
                         ink = ink.union(CGRect(x: x, y: y, width: 1, height: 1))
                         columns.insert(x)
@@ -128,6 +128,29 @@ extension AppDelegate {
         }
         let details = "GLMRole.footer.details"
         let refresh = "GLMRole.footer.refresh"
+        let lighting = moving && !motion.solid && !motion.increasedContrast
+        func depth(_ card: GLMPanelCard) -> CALayer? {
+            card.layer?.sublayers?.first { $0.name == GLMCardMotion.depth }
+        }
+        func fold() -> CALayer? { GLMCardMotion.line(in: self) }
+        func foldFrame(_ id: GLMPanelCardID) -> CGFloat {
+            guard let card = panelCardView(id), let line = fold(), let frame = line.presentation(),
+                  let move = line.animation(forKey: motion.prefix + "position.y") as? CABasicAnimation,
+                  let from = move.fromValue as? CGFloat else { fail("missing shared edge \(id)") }
+            let y = frame.position.y
+            print("GLM \(panelDesign) \(id) edge=\(from) -> \(y) -> \(card.frame.maxY) opacity=\(frame.opacity)")
+            check(card.layer?.frame.maxY == line.position.y && frame.opacity > 0.15
+                  && abs(y - from) > 0.5 && abs(y - card.frame.maxY) > 0.1
+                  && abs(line.position.y - card.frame.maxY) < 0.01, "edge presentation")
+            return y - panelScroll.contentView.bounds.minY
+        }
+        func checkReversal(_ y: CGFloat) {
+            let move = fold()?.animation(forKey: motion.prefix + "position.y") as? CABasicAnimation
+            let fade = fold()?.animation(forKey: motion.prefix + "opacity") as? CAKeyframeAnimation
+            guard let start = move?.fromValue as? CGFloat, (fade?.values?.first as? CGFloat ?? 0) > 0.1
+            else { fail("missing returning edge") }
+            check(abs(start - panelScroll.contentView.bounds.minY - y) < 1.5, "edge jumped \(y) -> \(start)")
+        }
         for design in [GLMPanelDesign.flow, .classic] {
             if design != panelDesign {
                 let item = NSMenuItem()
@@ -142,7 +165,7 @@ extension AppDelegate {
                 check(active(card.content, "opacity") == moving && active(panelFooterSlot, "opacity") == moving,
                       "opening layer sequence")
             }
-            let daily = chart()
+            var daily = chart()
             check((daily.reveal.progress < 1) == moving && (bar().reveal.progress < 1) == moving, "plot entrance")
             wait(0.27)
             let intermediate = daily.reveal.progress
@@ -152,6 +175,72 @@ extension AppDelegate {
             wait(motion.glint)
             check(daily.reveal.progress == 1 && bar().reveal.progress == 1, "reveal did not finish")
             frame("settled")
+            let mark: GLMFlowMark? = findPanelView(root, identifier: "GLMRole.flow.mark") as? GLMFlowMark
+            if lighting, let lower = panelCardView(.daily) {
+                let still = mark.map(bitmap)
+                presentPanelContent()
+                wait(0.055)
+                guard let front = depth(card)?.presentation(), let back = depth(lower)?.presentation() else {
+                    fail("missing depth presentation")
+                }
+                print("GLM \(design) depth alpha=\(front.opacity),\(back.opacity) scale=\(front.transform.m11),\(back.transform.m11)")
+                check(front.opacity > back.opacity && front.transform.m11 > 0.84 && back.transform.m11 < 0.99,
+                      "depth order")
+                let early = mark.map(bitmap)
+                frame("gather")
+                wait(0.23)
+                let ripple = mark.map(bitmap)
+                frame("ripple")
+                if let mark, let still, let early, let ripple, mark.isIlluminated {
+                    guard let start = mark.reveal.startedAt else { fail("mark clock") }
+                    let chartStart = daily.reveal.startedAt
+                    let quotaStart = bar().reveal.startedAt
+                    let reading = daily.reveal.progress
+                    check(chartStart != nil && quotaStart != nil, "missing opening clocks")
+                    toggleFlowDetails()
+                    let live: GLMFlowMark = view("GLMRole.flow.mark")
+                    check(live !== mark && !mark.isIlluminated && live.reveal.startedAt == start
+                          && chart().reveal.startedAt == chartStart && chart().reveal.progress >= reading
+                          && bar().reveal.startedAt == quotaStart,
+                          "shared opening time")
+                    wait(0.065)
+                    let edge = foldFrame(.daily)
+                    toggleFlowDetails()
+                    checkReversal(edge)
+                    print("GLM shared daily progress=\(reading) -> \(chart().reveal.progress)")
+                    frame("trail")
+                    if CommandLine.arguments.contains("--preview-motion-frames") {
+                        wait(max(0, start + motion.glint * 0.9 - ProcessInfo.processInfo.systemUptime))
+                        frame("glint")
+                    }
+                    wait(motion.glint)
+                    let current: GLMFlowMark = view("GLMRole.flow.mark")
+                    let settled = bitmap(current)
+                    // 直接对比原生画布像素，外圈珠点和中心折光分别取样，排除只有时钟在跑。
+                    func ink(_ other: NSBitmapImageRep, central: Bool) -> Int {
+                        var count = 0
+                        let cx = still.pixelsWide / 2, cy = still.pixelsHigh / 2
+                        for y in stride(from: 0, to: still.pixelsHigh, by: 2) {
+                            for x in stride(from: 0, to: still.pixelsWide, by: 2) {
+                                let distance = hypot(Double(x - cx), Double(y - cy)) / Double(cy)
+                                guard central ? distance < 0.51 : distance > 0.56 else { continue }
+                                let delta = rgba(other, x, y) - rgba(still, x, y)
+                                if (delta * delta).sum() > 0.02 { count += 1 }
+                            }
+                        }
+                        return count
+                    }
+                    let beads = ink(early, central: false), wave = ink(ripple, central: true)
+                    print("GLM mark changed samples beads=\(beads) wave=\(wave) end=\(current.reveal.progress)")
+                    check(beads > 16 && wave > 12 && !current.isIlluminated
+                          && ink(settled, central: true) == 0 && ink(settled, central: false) == 0, "mark pixels")
+                } else {
+                    check(mark == nil || (lastPanelSnapshot?.quota.fiveHour.barFill ?? 0) == 0, "unlit mark")
+                    wait(motion.glint)
+                }
+                check(fold() == nil && depth(card) == nil && depth(lower) == nil, "decorations not removed")
+                daily = chart()
+            }
             func pointer(_ type: NSEvent.EventType, _ index: Int) -> NSEvent {
                 let x = (CGFloat(index) + 0.5) * daily.bounds.width / CGFloat(daily.dayBuckets.count)
                 let visible = daily.bounds.intersection(daily.visibleRect)
@@ -189,8 +278,10 @@ extension AppDelegate {
                           abs(frame.m12) > 0.01 else { fail("missing disclosure frame") }
                     prior = frame
                 }
+                let edge = lighting && step == 1 ? foldFrame(design == .flow ? .peak : .usage) : nil
                 check(action.sendAction(action.action, to: action.target)
                       && button(section).isAccessibilityExpanded() != expanded, "disclosure action")
+                if let edge { checkReversal(edge) }
                 let start = turnStart(disclosure())
                 check((start != nil) == moving, "disclosure motion")
                 if let start {
@@ -234,10 +325,25 @@ extension AppDelegate {
             } else {
                 verifyInk(button(refresh))
             }
-            let action = button(refresh)
+            let action: GLMIconAction = view(refresh)
             action.highlight(true)
             check(active(action, "borderWidth") == moving, "press")
             checkHit(action)
+            if moving {
+                wait(0.09)
+                guard let plate = action.press, let down = plate.presentation(), down.transform.m11 < 0.98,
+                      down.opacity > 0.9 else { fail("missing press frame") }
+                let compressed = down.transform.m11
+                action.highlight(false)
+                wait(0.125)
+                guard let rebound = plate.presentation(), rebound.transform.m11 > 1.001,
+                      rebound.opacity > 0.1 else { fail("missing spring overshoot \(String(describing: plate.presentation()?.transform.m11))") }
+                let scale = rebound.transform.m11
+                action.highlight(true)
+                let press = plate.animation(forKey: motion.prefix + "transform.scale") as? CABasicAnimation
+                check(abs((press?.fromValue as? CGFloat ?? 0) - scale) < 0.003, "press interrupted")
+                print("GLM \(design) spring scale=\(compressed) -> \(scale)")
+            }
             frame("pressed")
             action.highlight(false)
             guard let token = beginManualRefresh() else { fail("refresh start") }
@@ -285,15 +391,27 @@ extension AppDelegate {
             check(!bar().animatingFill && bar().displayedRemaining == 0.66, "changed connection")
             toggleSpeed()
             root.layoutSubtreeIfNeeded()
+            var measured = false
             for i in [2, 0, 1, 2] where i != speedStatsPeriod.rawValue {
                 let choice = button("SpeedPeriod.\(i)")
                 choice.scrollToVisible(choice.bounds)
                 checkHit(choice)
+                let priorX = view("GLMFlowPeriodLens", as: GLMPeriodLens.self).displayedX
                 onSpeedPeriod(choice)
                 let current = button("SpeedPeriod.\(i)")
                 checkHit(current)
                 let lens: GLMPeriodLens = view("GLMFlowPeriodLens")
                 check(speedStatsPeriod.rawValue == i && active(lens, "borderWidth") == moving, "period feedback")
+                if moving {
+                    check(abs(lens.displayedX - priorX) < 1, "period jumped \(priorX) -> \(lens.displayedX)")
+                    if !measured {
+                        wait(0.06)
+                        let x = lens.displayedX
+                        print("GLM \(design) period x=\(priorX) -> \(x) -> \(lens.frame.midX)")
+                        check(abs(x - priorX) > 1 && abs(x - lens.frame.midX) > 1, "period presentation")
+                        measured = true
+                    }
+                }
             }
             frame("period")
             showCardSettings()
@@ -306,17 +424,32 @@ extension AppDelegate {
             }
             frame("settings")
             finishCardSettings()
+            if let quota = panelCardView(.quota) { quota.scrollToVisible(quota.bounds) }
             motion.cancel(in: root)
             GLMFlowMotion.$suppressMotion.withValue(true) {
                 presentPanelContent()
+                if design == .flow {
+                    toggleFlowDetails()
+                    toggleFlowDetails()
+                }
+                let logo = findPanelView(root, identifier: "GLMRole.flow.mark") as? GLMFlowMark
+                check(logo?.isIlluminated != true && fold() == nil && panelCardView(.quota).flatMap(depth) == nil,
+                      "reduced decorations")
                 change(0.32)
                 button(refresh).highlight(true)
+                check(view(refresh, as: GLMIconAction.self).press == nil, "reduced press")
                 button(refresh).highlight(false)
                 check(!bar().animatingFill && bar().displayedRemaining == 0.32 && chart().reveal.progress == 1
                       && !active(panelHeaderSlot, "opacity") && !active(button(refresh), "borderWidth"), "reduced motion")
                 change(0.66)
             }
             presentPanelContent()
+            popoverWillClose(Notification(name: NSPopover.willCloseNotification))
+            let stopped = findPanelView(root, identifier: "GLMRole.flow.mark") as? GLMFlowMark
+            check(stopped?.isIlluminated != true && fold() == nil && panelCardView(.quota).flatMap(depth) == nil
+                  && bar().reveal.progress == 1, "close cleanup")
+            presentPanelContent()
+            check((bar().reveal.progress < 1) == moving && (!lighting || stopped?.isIlluminated != false), "reopen")
             motion.cancel(in: root)
             check(chart().reveal.progress == 1 && bar().reveal.progress == 1 && !active(panelHeaderSlot, "opacity"),
                   "motion cleanup")

@@ -14,6 +14,7 @@ enum GLMFlowMotion {
     static var increasedContrast: Bool { NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast }
     static var solid: Bool { NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency }
     static let prefix = "glm.flow."
+    static let temporary = prefix + "temporary."
     @TaskLocal static var suppressMotion = false
     static var reduced: Bool { suppressMotion || NSWorkspace.shared.accessibilityDisplayShouldReduceMotion }
 
@@ -23,9 +24,21 @@ enum GLMFlowMotion {
 
     static func animate(_ layer: CALayer?, _ path: String, from: Any, to: Any,
                         duration: TimeInterval, additive: Bool = false, delay: TimeInterval = 0,
-                        timing: CAMediaTimingFunction? = nil) {
+                        timing: CAMediaTimingFunction? = nil, spring: Bool = false) {
         guard let layer, !reduced else { return }
-        let move = CABasicAnimation(keyPath: path)
+        let move: CABasicAnimation
+        if spring {
+            // 用已经按 0.75 倍换算的时长确定固有频率。峰值回弹约 8%，次峰小于 1%。
+            let bounce = CASpringAnimation(keyPath: path)
+            let frequency = 11 / duration
+            bounce.mass = 1
+            bounce.stiffness = frequency * frequency
+            bounce.damping = 1.26 * frequency
+            move = bounce
+        } else {
+            move = CABasicAnimation(keyPath: path)
+            move.timingFunction = timing ?? CAMediaTimingFunction(controlPoints: 0.22, 0.78, 0.26, 1)
+        }
         move.fromValue = from
         move.toValue = to
         move.duration = duration
@@ -34,8 +47,15 @@ enum GLMFlowMotion {
             move.beginTime = layer.convertTime(CACurrentMediaTime(), from: nil) + delay
             move.fillMode = .backwards
         }
-        move.timingFunction = timing ?? CAMediaTimingFunction(controlPoints: 0.22, 0.78, 0.26, 1)
         layer.add(move, forKey: prefix + path)
+    }
+
+    /// 新树尚未提交时没有呈现帧，连续两次操作从最近一次的动画起点接续。
+    static func displayed(_ layer: CALayer, _ path: String) -> CGFloat {
+        let animation = layer.animation(forKey: prefix + path)
+        let start = (animation as? CABasicAnimation)?.fromValue ?? (animation as? CAKeyframeAnimation)?.values?.first
+        let value = layer.presentation()?.value(forKeyPath: path) ?? start ?? layer.value(forKeyPath: path)
+        return (value as? NSNumber)?.doubleValue ?? 0
     }
 
     static func offset(_ view: NSView, x: CGFloat = 0, y: CGFloat = 0, duration: TimeInterval = geometry) {
@@ -75,6 +95,7 @@ enum GLMFlowMotion {
                 layer.removeAnimation(forKey: key)
             }
             for child in layer.sublayers ?? [] where !(child.delegate is NSView) { cancelLayer(child) }
+            if layer.name?.hasPrefix(temporary) == true { layer.removeFromSuperlayer() }
         }
         if let layer = view.layer { cancelLayer(layer) }
         for child in view.subviews { cancel(in: child) }
@@ -134,6 +155,6 @@ extension GLMFlowMotion {
         start = CATransform3DScale(start, scale, scale, 1)
         start = CATransform3DTranslate(start, -dx, -dy, 0)
         animate(layer, "transform", from: NSValue(caTransform3D: start),
-                to: NSValue(caTransform3D: CATransform3DIdentity), duration: duration, additive: true)
+                to: NSValue(caTransform3D: CATransform3DIdentity), duration: duration, additive: true, spring: true)
     }
 }

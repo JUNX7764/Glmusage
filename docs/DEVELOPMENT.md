@@ -99,7 +99,9 @@ app=./GlmUsage.app/Contents/MacOS/GlmUsage
 
 `--preview-flow-continuity-test` 在独立 AppKit 假数据窗口直接驱动控件，覆盖更新确认期间的账号、时效和日期切换，同一截止时间的非枚举等级变化、真实历史协调器的 65 秒和 214 秒延迟回补、回执失效及恢复、混合输入、多处固定与滚出可见页、模型占比、排序命中、连接变化时保留设置撤销及旧编辑器回调隔离。系统键盘路由由取得 key window 的 `--preview-flow-test` 单独验证。
 
-`--preview-flow-motion-test` 用独立假数据窗口依次验证流光与经典。检查按钮像素边界、中文辅助标签和展开状态、连续操作命中与反转角度、日图同列移动和跨列选择、额度填充与高光各自的结束时机、换连接、刷新受理与忙碌、排序、减少动态效果与清理。可追加 `--preview-dark --preview-narrow --preview-background=liquidGlass` 做暗色窄屏验证，或追加 `--preview-motion-frames` 在 `$TMPDIR` 中保留带进程号的 AppKit 位图。位图反映绘制内容，Core Animation 的转动和描边另查实际图层动画。
+`--preview-flow-motion-test` 用独立假数据窗口依次验证流光与经典。检查按钮像素边界、中文辅助标签和展开状态、连续操作命中与反转角度、日图同列移动和跨列选择、额度填充与高光各自的结束时机、换连接、刷新受理与忙碌、排序、减少动态效果与清理。可追加 `--preview-dark --preview-narrow --preview-background=liquidGlass` 做暗色窄屏验证。
+
+回归从 Core Animation 呈现层读取卡片错峰、按压回弹、周期指示线和卡片下沿的中间位置，检查反向操作能否接上当前帧。流光在概览与明细间只传递同源图表和标志的起始时刻，实测每日图进度及玻璃珠点的像素变化。加 `--preview-motion-frames` 会在 `$TMPDIR` 中保存带进程号的 AppKit 位图，依次查看 `gather`、`ripple`、`trail`、`glint` 和 `settled`。位图只覆盖原生画布，按钮、卡片光影等合成层请对照测试日志。关闭清理由测试窗口调用实际的 `popoverWillClose` 回调验证，真实弹层和键盘另跑 `--preview-flow-test`。
 
 `--preview-flow-open-test` 用真实状态项检查 Popover 首次打开时的外观、额度入场和异步回调后的视图身份。加 `--preview-dark` 验证深色预览，省略时仅在测试弹层上指定与挂窗前相反的外观。两种情况均可加 `--preview-classic` 验证经典。
 

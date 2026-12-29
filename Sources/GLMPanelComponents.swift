@@ -156,7 +156,7 @@ final class GLMPanelCard: NSView {
     }
 }
 
-class GLMPanelAction: NSButton {
+class GLMPanelAction: NSButton, GLMFlowMotionStopping {
     let material = GLMPanelUI.material
     var prominent = false { didSet { needsDisplay = true } }
     var subtleBackground = false { didSet { needsDisplay = true } }
@@ -167,15 +167,57 @@ class GLMPanelAction: NSButton {
     private var hovered = false {
         didSet { if oldValue != hovered { needsDisplay = true } }
     }
+    private(set) var press: CALayer?
+    private var pressing = false
     override func highlight(_ flag: Bool) {
         super.highlight(flag)
         needsDisplay = true
-        if flag && isEnabled { GLMFlowMotion.pulse(self, color: flowTint ?? .labelColor, strength: 0.20) }
+        showPressure(flag && isEnabled)
+    }
+
+    /// 仅压下按钮内侧的软边。NSButtonCell 自身跟踪鼠标和程序化 highlight 共用同一状态。
+    private func showPressure(_ down: Bool) {
+        if !isEnabled, press != nil { clearPressure() }
+        guard down != pressing else { return }
+        guard isEnabled, GLMFlowMotion.allowed(self), let layer, !bounds.isEmpty else { clearPressure(); return }
+        pressing = down
+        if down { GLMFlowMotion.pulse(self, color: flowTint ?? .labelColor, strength: 0.20) }
+        let plate = press ?? CALayer()
+        let scale = GLMFlowMotion.displayed(plate, "transform.scale")
+        let opacity = press == nil ? 0 : GLMFlowMotion.displayed(plate, "opacity")
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        defer { CATransaction.commit() }
+        if press == nil { press = plate; layer.addSublayer(plate) }
+        plate.bounds = bounds.insetBy(dx: 1, dy: 1)
+        plate.position = CGPoint(x: bounds.midX, y: bounds.midY)
+        plate.cornerRadius = min(layer.cornerRadius, plate.bounds.height / 2)
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            let tint = flowTint ?? NSColor.labelColor
+            plate.borderColor = tint.withAlphaComponent(0.46).cgColor
+            plate.borderWidth = 1
+            plate.backgroundColor = tint.withAlphaComponent(material.increasedContrast ? 0 : 0.07).cgColor
+        }
+        let target = down ? 1 - min(0.15, 18 / bounds.width) : 1
+        let duration = down ? GLMFlowMotion.quick * 0.45 : GLMFlowMotion.geometry
+        plate.transform = CATransform3DMakeScale(target, target, 1)
+        plate.opacity = down ? 1 : 0
+        GLMFlowMotion.animate(plate, "transform.scale", from: scale, to: target, duration: duration, spring: !down)
+        GLMFlowMotion.animate(plate, "opacity", from: opacity, to: plate.opacity, duration: duration,
+                              timing: CAMediaTimingFunction(name: down ? .easeOut : .easeIn))
+    }
+
+    func stopMotion() { clearPressure() }
+    private func clearPressure() {
+        pressing = false
+        press?.removeFromSuperlayer()
+        press = nil
     }
     override var wantsUpdateLayer: Bool { true }
     override func updateLayer() { updateBackground() }
 
     func updateBackground() {
+        showPressure(isHighlighted && isEnabled)
         effectiveAppearance.performAsCurrentDrawingAppearance {
             let active = isEnabled && (hovered || isHighlighted)
             let dark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
@@ -274,9 +316,9 @@ extension GLMPanelSnapshot.QuotaCard.Window {
 final class GLMQuotaBar: NSView, GLMFlowMotionStopping {
     enum Style { case classic, flowHeader, flowBody }
     let reveal = GLMPlotReveal()
-    func illuminate(delay: TimeInterval = 0) {
+    func illuminate(delay: TimeInterval = 0, continuing epoch: TimeInterval? = nil) {
         guard let remaining, remaining > 0, !windowSnapshot.muted, !showsDetail else { return }
-        reveal.start(in: self, delay: delay)
+        reveal.start(in: self, delay: delay, continuing: epoch)
     }
 
     private let style: Style
@@ -625,6 +667,7 @@ final class GLMPeriodLens: NSView {
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
         wantsLayer = true
+        layer?.masksToBounds = false
         setAccessibilityElement(false)
         indicator.cornerRadius = 1
         layer?.addSublayer(indicator)
@@ -643,11 +686,11 @@ final class GLMPeriodLens: NSView {
     }
 
     var displayedX: CGFloat {
-        frame.midX + ((indicator.presentation() ?? indicator).position.x - indicator.position.x)
+        frame.midX + GLMFlowMotion.displayed(indicator, "position.x") - indicator.position.x
     }
     func select(from x: CGFloat) {
         guard GLMFlowMotion.allowed(self) else { return }
-        GLMFlowMotion.animate(indicator, "position.x", from: x - frame.midX, to: 0,
-                              duration: GLMFlowMotion.geometry, additive: true)
+        GLMFlowMotion.animate(indicator, "position.x", from: indicator.position.x + x - frame.midX,
+                              to: indicator.position.x, duration: GLMFlowMotion.geometry, spring: true)
     }
 }

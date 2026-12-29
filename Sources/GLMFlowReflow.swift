@@ -5,9 +5,13 @@ import AppKit
 struct GLMFlowReflow {
     private let old: GLMPanelSnapshot
     private var tops: [GLMPanelCardID: CGFloat] = [:]
+    private var bottoms: [GLMPanelCardID: GLMCardMotion.Edge] = [:]
     private var usageRows: Set<String> = []
     private var levels: [GLMQuotaWindowKind: Double] = [:]
     private var lensPositions: [GLMPanelCardID: CGFloat] = [:]
+    private var chartStart: TimeInterval?
+    private var markStart: TimeInterval?
+    private var barStarts: [GLMQuotaWindowKind: TimeInterval] = [:]
     private var detailsRotation: CGFloat = 0
     private var disclosureTurns: [GLMPanelCardID: (angle: CGFloat, scale: CGFloat)] = [:]
     private let rearranging: Bool
@@ -29,12 +33,36 @@ struct GLMFlowReflow {
         rearranging = previous.containsStructuralChange(to: next)
             || previous.flowPeakExpanded != next.flowPeakExpanded
             || previous.resetCards.expanded != next.resetCards.expanded
+        defer {
+            if rearranging || previous.material != next.material || previous.accountEmail != next.accountEmail {
+                GLMCardMotion.line(in: app)?.removeFromSuperlayer()
+            }
+        }
         if previous.connection == next.connection && previous.design == next.design && previous.quota != next.quota {
             for kind in [GLMQuotaWindowKind.fiveHour, .sevenDay] {
                 levels[kind] = app.flowBar(kind)?.displayedRemaining
             }
         }
         guard rearranging, !previous.isSecondaryPage else { return }
+        // 快速进入明细时，不能让正在长出的同一张图突然跳到满高。只交接起始时刻。
+        if previous.flowSummary != next.flowSummary, previous.design == next.design,
+           previous.connection == next.connection, previous.accountEmail == next.accountEmail,
+           previous.accountEmailIsZCode == next.accountEmailIsZCode, previous.material == next.material {
+            if previous.daily == next.daily, previous.showsExpandedDaily, next.showsExpandedDaily {
+                let canvas = app.findPanelView(app.panelRoot, identifier: "GLMRole.daily.canvas") as? GLMDailyChartCanvas
+                chartStart = canvas?.reveal.startedAt
+            }
+            if previous.hasFlowQuotaHeader == next.hasFlowQuotaHeader {
+                for (a, b) in [(previous.quota.fiveHour, next.quota.fiveHour), (previous.quota.week, next.quota.week)]
+                    where a.cycle == b.cycle && a.barFill == b.barFill && a.muted == b.muted {
+                    barStarts[b.kind] = app.flowBar(b.kind)?.reveal.startedAt
+                    if b.kind == .fiveHour {
+                        let mark = app.findPanelView(app.panelRoot, identifier: "GLMRole.flow.mark") as? GLMFlowMark
+                        markStart = mark?.reveal.startedAt
+                    }
+                }
+            }
+        }
         if previous.flowSummary != next.flowSummary,
            let button = app.findPanelView(app.panelFooterSlot, identifier: "GLMRole.footer.details"),
            let turn = Self.currentTurn(app.findPanelView(button, identifier: "GLMActionSymbol")) {
@@ -43,7 +71,11 @@ struct GLMFlowReflow {
         for id in old.displayedCards {
             guard let card = app.panelCardView(id) else { continue }
             tops[id] = card.frame.minY - app.panelScroll.contentView.bounds.minY
-            if expanded(id, in: old) != expanded(id, in: next) {
+            let toggled = expanded(id, in: old) != expanded(id, in: next)
+            if (id == .daily && previous.flowSummary != next.flowSummary) || toggled {
+                bottoms[id] = GLMCardMotion.bottom(card, in: app)
+            }
+            if toggled {
                 disclosureTurns[id] = Self.currentTurn(app.findPanelView(card, identifier: "GLMFlowDisclosure"))
             }
             if id == .speed || id == .cache,
@@ -114,6 +146,13 @@ struct GLMFlowReflow {
         }
         guard rearranging else { return }
         if old.flowSummary != next.flowSummary, let details = footer("details") {
+            if let chartStart, let chart = app.findPanelView(app.panelRoot, identifier: "GLMRole.daily.canvas") as? GLMDailyChartCanvas {
+                chart.reveal.start(in: chart, continuing: chartStart)
+            }
+            if let markStart, let mark = app.findPanelView(app.panelRoot, identifier: "GLMRole.flow.mark") as? GLMFlowMark {
+                mark.illuminate(continuing: markStart)
+            }
+            for (kind, start) in barStarts { app.flowBar(kind)?.illuminate(continuing: start) }
             motion.pulse(details, color: GLMFlowPalette.accent)
             // 新箭头与旧箭头的静止朝向相反。把上一帧换算到新符号，再沿最短路径回正。
             let angle = detailsRotation + (next.flowSummary ? -.pi : .pi)
@@ -127,12 +166,20 @@ struct GLMFlowReflow {
             guard y < app.panelScroll.contentView.bounds.height, y + card.bounds.height > 0 else { continue }
             guard let prior = tops[id] else {
                 let delay = Double(min(entering, 4)) * motion.stagger
+                GLMCardMotion.reveal(card, delay: delay)
                 motion.enter(card.content, opacity: 0.32, duration: motion.geometry, delay: delay)
                 app.revealPlot(id, delay: delay)
                 entering += 1
                 continue
             }
             if abs(prior - y) > 0.5 { motion.enter(card.content, opacity: 0.72) }
+            if let bottom = bottoms[id] {
+                GLMCardMotion.join(card, from: bottom, in: app)
+                if id == .daily, old.flowSummary, !next.flowSummary, next.showsExpandedDaily,
+                   let strip = card.content.arrangedSubviews.last as? GLMComparisonStrip {
+                    motion.enter(strip, opacity: 0.24, duration: motion.geometry)
+                }
+            }
             if id == .usage, old.structure.modelExpandedWindows != next.structure.modelExpandedWindows {
                 let toggled = old.structure.modelExpandedWindows.symmetricDifference(next.structure.modelExpandedWindows)
                 for index in toggled {
@@ -234,6 +281,7 @@ extension AppDelegate {
         for view in panelRoot.arrangedSubviews where !view.visibleRect.isEmpty {
             let delay = Double(min(index, 5)) * motion.stagger
             if let card = view as? GLMPanelCard {
+                GLMCardMotion.reveal(card, delay: delay)
                 motion.enter(card.content, opacity: panelDesign == .flow ? 0.38 : 0.48,
                              duration: motion.geometry, delay: delay)
                 if let raw = card.identifier?.rawValue.split(separator: ".").last,
@@ -266,7 +314,6 @@ extension AppDelegate {
                                     opacity: 0.50, duration: GLMFlowMotion.geometry)
             }
             if let mark = findPanelView(panelRoot, identifier: "GLMRole.flow.mark") as? GLMFlowMark {
-                GLMFlowMotion.turn(mark, radians: -0.16, scale: 0.76, duration: GLMFlowMotion.glint)
                 mark.illuminate()
             }
         case .daily: revealDailyChart(delay: delay)
