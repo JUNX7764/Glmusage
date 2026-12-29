@@ -124,6 +124,7 @@ final class GLMPanelCard: NSView {
                 face.trailingAnchor.constraint(equalTo: trailingAnchor),
             ])
         }
+        content.wantsLayer = true
         content.orientation = .vertical
         content.alignment = .leading
         content.spacing = 6
@@ -155,7 +156,7 @@ final class GLMPanelCard: NSView {
     }
 }
 
-final class GLMPanelAction: NSButton {
+class GLMPanelAction: NSButton {
     let material = GLMPanelUI.material
     var prominent = false { didSet { needsDisplay = true } }
     var subtleBackground = false { didSet { needsDisplay = true } }
@@ -168,18 +169,19 @@ final class GLMPanelAction: NSButton {
     }
     override func highlight(_ flag: Bool) {
         super.highlight(flag)
-        guard isEnabled, isHighlighted == flag, GLMFlowMotion.allowed(self) else { return }
-        GLMFlowMotion.animate(layer, "opacity", from: flag ? 1 : 0.7, to: flag ? 0.7 : 1,
-                              duration: GLMFlowMotion.quick)
+        needsDisplay = true
+        if flag && isEnabled { GLMFlowMotion.pulse(self, color: flowTint ?? .labelColor, strength: 0.20) }
     }
     override var wantsUpdateLayer: Bool { true }
-    override func updateLayer() {
+    override func updateLayer() { updateBackground() }
+
+    func updateBackground() {
         effectiveAppearance.performAsCurrentDrawingAppearance {
             let active = isEnabled && (hovered || isHighlighted)
             let dark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
             let color: NSColor
             if let flowTint {
-                color = flowTint.withAlphaComponent(active ? 0.19 : (material.increasedContrast ? 0.15 : 0.085))
+                color = flowTint.withAlphaComponent(active ? 0.24 : (material.increasedContrast ? 0.18 : 0.105))
             } else if prominent {
                 color = GLMPeakTint.prominentFill.withAlphaComponent(active ? 0.8 : 1)
             } else if subtleBackground, material.usesGlass {
@@ -189,13 +191,17 @@ final class GLMPanelAction: NSButton {
             } else if pillNeutral {
                 color = NSColor.labelColor.withAlphaComponent(active ? (material.usesGlass ? 0.15 : 0.12) : (material.usesGlass ? 0.09 : 0.06))
             } else {
-                color = NSColor.labelColor.withAlphaComponent(active ? (material.usesGlass ? 0.10 : 0.08) : 0)
+                color = NSColor.labelColor.withAlphaComponent(active ? (material.increasedContrast ? 0.20 : 0.12) : 0)
             }
             let oldColor = layer?.backgroundColor
-            layer?.backgroundColor = color.cgColor
-            if let oldColor, oldColor != color.cgColor, GLMFlowMotion.allowed(self) {
+            let fill = isEnabled && isHighlighted
+                ? (prominent ? NSColor.black.blended(withFraction: 0.7, of: GLMPeakTint.prominentFill) ?? color
+                             : (flowTint ?? .labelColor).withAlphaComponent(0.24))
+                : color
+            layer?.backgroundColor = fill.cgColor
+            if let oldColor, oldColor != fill.cgColor, GLMFlowMotion.allowed(self) {
                 GLMFlowMotion.animate(layer, "backgroundColor",
-                    from: layer?.presentation()?.backgroundColor ?? oldColor, to: color.cgColor, duration: GLMFlowMotion.quick)
+                    from: layer?.presentation()?.backgroundColor ?? oldColor, to: fill.cgColor, duration: GLMFlowMotion.quick)
             }
             layer?.borderWidth = material.usesGlass && (prominent || subtleBackground || pillNeutral) ? 0.5 : 0
             layer?.borderColor = material.usesGlass && (subtleBackground || prominent)
@@ -212,6 +218,7 @@ final class GLMPanelAction: NSButton {
     override func viewDidChangeEffectiveAppearance() { super.viewDidChangeEffectiveAppearance(); needsDisplay = true }
     // 行内文本和图标只负责显示；整个按钮区域统一接收鼠标事件。
     override func hitTest(_ point: NSPoint) -> NSView? {
+        guard !isHidden else { return nil }
         guard let parent = superview else { return super.hitTest(point) }
         return bounds.contains(convert(point, from: parent)) ? self : nil
     }
@@ -221,7 +228,8 @@ final class GLMPanelAction: NSButton {
     private var mouseIsInside: Bool {
         guard let win = window else { return false }
         let point = win.convertFromScreen(NSRect(origin: NSEvent.mouseLocation, size: .zero)).origin
-        return bounds.contains(convert(point, from: nil))
+        let local = convert(point, from: nil)
+        return bounds.contains(local) && visibleRect.contains(local)
     }
     override func updateTrackingAreas() {
         super.updateTrackingAreas()
@@ -265,6 +273,12 @@ extension GLMPanelSnapshot.QuotaCard.Window {
 
 final class GLMQuotaBar: NSView, GLMFlowMotionStopping {
     enum Style { case classic, flowHeader, flowBody }
+    let reveal = GLMPlotReveal()
+    func illuminate(delay: TimeInterval = 0) {
+        guard let remaining, remaining > 0, !windowSnapshot.muted, !showsDetail else { return }
+        reveal.start(in: self, delay: delay)
+    }
+
     private let style: Style
     private var isFlow: Bool { style != .classic }
     private var barHeight: CGFloat {
@@ -284,7 +298,7 @@ final class GLMQuotaBar: NSView, GLMFlowMotionStopping {
     var animatingFill: Bool { fillTween != nil }
 
     func continueFill(from old: Double?) {
-        guard isFlow, GLMFlowMotion.allowed(self), let old, let remaining, old != remaining else { return }
+        guard GLMFlowMotion.allowed(self), let old, let remaining, old != remaining else { return }
         displayedRemaining = old
         fillTween = .init(from: old, to: remaining, start: ProcessInfo.processInfo.systemUptime,
                           duration: GLMFlowMotion.geometry)
@@ -313,6 +327,7 @@ final class GLMQuotaBar: NSView, GLMFlowMotionStopping {
     }
 
     func stopMotion() {
+        reveal.finish()
         frameTimer?.invalidate()
         frameTimer = nil
         fillTween = nil
@@ -446,6 +461,7 @@ final class GLMQuotaBar: NSView, GLMFlowMotionStopping {
         let next = detailText != nil && (hovered || focused || pinned)
         guard next != showsDetail else { return }
         showsDetail = next
+        reveal.finish()
         let target = next ? 1.0 : 0.0
         if isFlow, GLMFlowMotion.allowed(self), gapAmount != target {
             gapTween = .init(from: gapAmount, to: target, start: ProcessInfo.processInfo.systemUptime,
@@ -471,7 +487,8 @@ final class GLMQuotaBar: NSView, GLMFlowMotionStopping {
         if let remaining = displayedRemaining, remaining > 0 {
             fill.size.width = track.width * CGFloat(min(1, remaining))
             let path = NSBezierPath(roundedRect: fill, xRadius: radius, yRadius: radius)
-            let low = windowSnapshot.persistentPaceWarning != nil || (kind == .sevenDay && remaining <= 0.10)
+            // 入场沿真实填充轮廓着色，刻度、参考线和余量色档始终按实际余额表示。
+            let low = windowSnapshot.persistentPaceWarning != nil || (kind == .sevenDay && (self.remaining ?? remaining) <= 0.10)
             if onHeader && !windowSnapshot.muted {
                 let start = GLMFlowPalette.color(low ? 0xFFE3BA : 0xCEFFED)
                 let end = GLMFlowPalette.color(low ? 0xFFA47E : (kind == .fiveHour ? 0x83EFBF : 0x8FDDC7))
@@ -481,8 +498,22 @@ final class GLMQuotaBar: NSView, GLMFlowMotionStopping {
                 path.fill()
             } else {
                 let dim = onHeader ? NSColor.white.withAlphaComponent(0.4) : NSColor.secondaryLabelColor
-                (windowSnapshot.muted ? dim : GLMRemainingColor.color(remaining)).setFill()
+                (windowSnapshot.muted ? dim : GLMRemainingColor.color(self.remaining)).setFill()
                 path.fill()
+            }
+            if reveal.progress < 1 {
+                let t = 1 - pow(1 - reveal.progress, 2)
+                let head = (fill.width + 52) * t - 26
+                NSGraphicsContext.saveGraphicsState()
+                path.addClip()
+                let shade = onHeader ? GLMFlowPalette.base : NSColor.windowBackgroundColor
+                shade.withAlphaComponent(GLMFlowMotion.increasedContrast ? 0.26 : 0.65).setFill()
+                NSRect(x: head, y: fill.minY, width: max(0, fill.maxX - head), height: fill.height).fill()
+                if isFlow && !GLMFlowMotion.increasedContrast && !GLMFlowMotion.solid {
+                    NSGradient(colors: [NSColor.white.withAlphaComponent(0), .white, NSColor.white.withAlphaComponent(0)])?
+                        .draw(in: CGRect(x: head - 26, y: fill.minY, width: 52, height: fill.height), angle: 0)
+                }
+                NSGraphicsContext.restoreGraphicsState()
             }
         }
 
@@ -582,4 +613,37 @@ final class GLMPillBackground: NSView {
         }
     }
     override func viewDidChangeEffectiveAppearance() { super.viewDidChangeEffectiveAppearance(); needsDisplay = true }
+}
+
+/// 选中底色和按钮立即就位。只有底部细线滑动，连续切换时从屏幕上的实际位置接续。
+final class GLMPeriodLens: NSView {
+    private let indicator = CALayer()
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        wantsLayer = true
+        setAccessibilityElement(false)
+        indicator.cornerRadius = 1
+        layer?.addSublayer(indicator)
+    }
+    required init?(coder: NSCoder) { nil }
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+    override func layout() {
+        super.layout()
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        let width = min(20, bounds.width * 0.50)
+        indicator.frame = CGRect(x: bounds.midX - width / 2, y: 0, width: width, height: 2)
+        effectiveAppearance.performAsCurrentDrawingAppearance { indicator.backgroundColor = GLMFlowPalette.accent.cgColor }
+        CATransaction.commit()
+    }
+
+    var displayedX: CGFloat {
+        frame.midX + ((indicator.presentation() ?? indicator).position.x - indicator.position.x)
+    }
+    func select(from x: CGFloat) {
+        guard GLMFlowMotion.allowed(self) else { return }
+        GLMFlowMotion.animate(indicator, "position.x", from: x - frame.midX, to: 0,
+                              duration: GLMFlowMotion.geometry, additive: true)
+    }
 }

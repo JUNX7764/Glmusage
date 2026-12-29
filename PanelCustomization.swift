@@ -157,8 +157,8 @@ final class GLMCardSettingsTableView: NSTableView {
 
 final class GLMCardSettingRowView: NSTableCellView {
     let checkbox = NSButton(checkboxWithTitle: "", target: nil, action: nil)
-    let upButton = NSButton(image: NSImage(systemSymbolName: "chevron.up", accessibilityDescription: "上移") ?? NSImage(), target: nil, action: nil)
-    let downButton = NSButton(image: NSImage(systemSymbolName: "chevron.down", accessibilityDescription: "下移") ?? NSImage(), target: nil, action: nil)
+    let upButton = GLMPanelAction(image: NSImage(systemSymbolName: "chevron.up", accessibilityDescription: "上移") ?? NSImage(), target: nil, action: nil)
+    let downButton = GLMPanelAction(image: NSImage(systemSymbolName: "chevron.down", accessibilityDescription: "下移") ?? NSImage(), target: nil, action: nil)
     var onToggle: ((Bool) -> Void)?
     var onMove: ((GLMPanelMoveDirection) -> Void)?
     var onDragDown: ((NSPoint) -> Void)?
@@ -174,6 +174,9 @@ final class GLMCardSettingRowView: NSTableCellView {
         checkbox.font = .systemFont(ofSize: 12)
         for button in [upButton, downButton] {
             button.isBordered = false
+            button.wantsLayer = true
+            button.layer?.cornerRadius = 6
+            button.alignment = .center
             button.contentTintColor = .secondaryLabelColor
             button.widthAnchor.constraint(equalToConstant: 24).isActive = true
             button.heightAnchor.constraint(equalToConstant: 24).isActive = true
@@ -360,28 +363,36 @@ final class GLMCardSettingsView: NSView, NSTableViewDataSource, NSTableViewDeleg
         commit()
     }
 
+    func revealRows() {
+        for i in layout.order.indices {
+            guard let cell = table.view(atColumn: 0, row: i, makeIfNecessary: false) else { continue }
+            GLMFlowMotion.enter(cell, opacity: 0.40, delay: Double(min(i, 5)) * GLMFlowMotion.stagger)
+        }
+    }
+
     private func commit() {
         cancelDrag()
         resetButton.title = layoutBeforeReset == nil ? "恢复默认卡片布局" : "撤销恢复"
         resetButton.setAccessibilityLabel(resetButton.title)
         resetButton.isEnabled = layoutBeforeReset != nil || layout != defaultLayout
-        let previous = flow ? rowPositions() : [:]
+        let previous = rowPositions()
         let focused = (window?.firstResponder as? NSButton)?.identifier
         table.reloadData()
         wireKeyLoop()
-        if flow {
-            table.layoutSubtreeIfNeeded()
-            for i in layout.order.indices {
-                guard let row = table.rowView(atRow: i, makeIfNecessary: false),
-                      let cell = table.view(atColumn: 0, row: i, makeIfNecessary: false) as? GLMCardSettingRowView,
-                      let key = cell.checkbox.identifier, let prior = previous[key] else { continue }
-                // NSTableView 在 reloadData 后立即按新行命中。原位反馈，不让上下移按钮滑过邻行。
-                if prior.y != row.frame.minY || prior.state != cell.checkbox.state {
-                    GLMFlowMotion.enter(cell.checkbox, opacity: 0.55)
-                }
-                if let focused, let button = [cell.checkbox, cell.upButton, cell.downButton].first(where: { $0.identifier == focused }) {
-                    window?.makeFirstResponder(button.isEnabled ? button : cell.checkbox)
-                }
+        table.layoutSubtreeIfNeeded()
+        for i in layout.order.indices {
+            guard let row = table.rowView(atRow: i, makeIfNecessary: false),
+                  let cell = table.view(atColumn: 0, row: i, makeIfNecessary: false) as? GLMCardSettingRowView,
+                  let key = cell.checkbox.identifier, let prior = previous[key] else { continue }
+            // NSTableView 在 reloadData 后立即按新行命中。原位反馈，不让上下移按钮滑过邻行。
+            if prior.y != row.frame.minY || prior.state != cell.checkbox.state {
+                cell.wantsLayer = true
+                cell.layer?.cornerRadius = 7
+                GLMFlowMotion.pulse(cell, color: flow ? GLMFlowPalette.accent : GLMPeakTint.accent)
+                GLMFlowMotion.enter(cell.checkbox, opacity: 0.55)
+            }
+            if let focused, let button = [cell.checkbox, cell.upButton, cell.downButton].first(where: { $0.identifier == focused }) {
+                window?.makeFirstResponder(button.isEnabled ? button : cell.checkbox)
             }
         }
         onChange(self)

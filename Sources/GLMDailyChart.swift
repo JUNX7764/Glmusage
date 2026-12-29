@@ -3,10 +3,13 @@ import Cocoa
 // MARK: - 每日用量柱状图（近 30 天，含今日部分累计）
 //
 // 数据只来自慢项刷新缓存（GLMDayBucket）：悬停/点击/键盘选择全部读内存，
-// 不联网、不重算历史、无独立定时器。命中区域覆盖整天宽度（缺失/零值日也能读取）；
+// 不联网、不重算历史、入场结束后不再重绘。命中区域覆盖整天宽度（缺失/零值日也能读取）；
 // 鼠标离开保留最后选中值，拖动或左右方向键切换日期，单击或空格固定比较日。
 
-final class GLMDailyChartCanvas: NSView {
+final class GLMDailyChartCanvas: NSView, GLMFlowMotionStopping {
+    let reveal = GLMPlotReveal()
+    func stopMotion() { reveal.finish() }
+
     private var buckets: [GLMDayBucket] = []
     private(set) var selectedIndex = 0
     private var comparisonState = GLMDailyComparisonState()
@@ -70,6 +73,7 @@ final class GLMDailyChartCanvas: NSView {
     }
 
     private func select(_ index: Int) {
+        reveal.finish()
         let next = clamped(index)
         guard next != selectedIndex else { return }
         selectedIndex = next
@@ -82,11 +86,11 @@ final class GLMDailyChartCanvas: NSView {
     var flow = false
     private let guide = GLMFlowGuide()
     private func moveGuide(animated: Bool) {
-        guard flow, !buckets.isEmpty else { return }
-        let width: CGFloat = NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast ? 2 : 1
+        guard !buckets.isEmpty else { return }
+        let width: CGFloat = flow ? (GLMFlowMotion.increasedContrast ? 2 : 1) : columnWidth
         let x = (CGFloat(selectedIndex) + 0.5) * columnWidth
         guide.move(in: self, to: CGRect(x: x - width / 2, y: 0, width: width, height: bounds.height),
-                   color: accent.withAlphaComponent(0.40), animated: animated)
+                   color: accent.withAlphaComponent(flow ? 0.40 : 0.11), animated: animated)
     }
     private var accent: NSColor { flow ? GLMFlowPalette.accent : GLMPeakTint.accent }
 
@@ -103,7 +107,7 @@ final class GLMDailyChartCanvas: NSView {
         let contrast = NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast
         let dark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
         let unselected = flow ? accent.withAlphaComponent(contrast ? 0.67 : (dark ? 0.49 : 0.39))
-                              : NSColor.labelColor.withAlphaComponent(0.25)
+                              : NSColor.labelColor.withAlphaComponent(contrast ? 0.56 : 0.29)
         for (index, bucket) in buckets.enumerated() {
             guard let tokens = bucket.tokens else { continue }   // 缺失日 = 缺口，不画、不当 0
             let x = CGFloat(index) * columnWidth + inset
@@ -119,7 +123,9 @@ final class GLMDailyChartCanvas: NSView {
                 GLMPanelVisuals.dailyPath(in: NSRect(x: x, y: 1, width: width, height: 2), isZero: true).fill()   // 有记录的零日 = 基线短柱
             } else {
                 let height = maxTokens > 0 ? max(3, chartHeight * CGFloat(tokens / maxTokens)) : 3
-                GLMPanelVisuals.dailyPath(in: NSRect(x: x, y: 1, width: width, height: min(chartHeight, height)), isZero: false).fill()
+                let fraction = reveal.fraction(column: index, count: buckets.count)
+                let bar = NSRect(x: x, y: 1, width: width, height: min(chartHeight, height * fraction))
+                GLMPanelVisuals.dailyPath(in: bar, isZero: false).fill()
             }
         }
     }
@@ -133,6 +139,7 @@ final class GLMDailyChartCanvas: NSView {
     // （.inVisibleRect 让命中区跟随可见矩形，滚动后无需重建）
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
+        if window == nil { stopMotion() }
         clickOrigin = nil
         installTrackingArea()
     }
@@ -210,6 +217,7 @@ final class GLMDailyChartCanvas: NSView {
     }
 
     private func toggleBaseline() {
+        reveal.finish()
         guard comparisonState.toggle(index: selectedIndex, buckets: buckets, now: Date()) else { return }
         needsDisplay = true
         onBaselineChange?(comparisonState.baselineDay)
@@ -479,6 +487,7 @@ final class GLMDailyUsageSectionView: NSView {
         spacer.setContentHuggingPriority(.init(1), for: .horizontal)
         spacer.setContentCompressionResistancePriority(.init(1), for: .horizontal)
         let chevron = NSImageView(image: NSImage(systemSymbolName: expanded ? "chevron.down" : "chevron.right", accessibilityDescription: nil) ?? NSImage())
+        chevron.identifier = .init("GLMFlowDisclosure")
         chevron.contentTintColor = GLMPanelUI.material.foreground(.secondaryLabelColor)
         chevron.symbolConfiguration = NSImage.SymbolConfiguration(pointSize: 10, weight: .regular)
         chevron.widthAnchor.constraint(equalToConstant: 14).isActive = true
@@ -622,6 +631,7 @@ final class GLMDailyUsageSectionView: NSView {
         valueLabel.textColor = bucket.tokens == nil ? .secondaryLabelColor : .labelColor
         // 选日时日期、柱色、数值及辅助功能读数必须属于同一天。
         valueLabel.setTokens(bucket.tokens, animated: false)
+        GLMFlowMotion.enter(valueLabel, opacity: 0.66, duration: GLMFlowMotion.quick)
     }
 
     private func comparisonPairs(for buckets: [GLMDayBucket]?) -> [(label: String, outcome: GLMUsageComparison.Outcome)] {

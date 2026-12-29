@@ -66,6 +66,7 @@ extension AppDelegate {
                 .withSymbolConfiguration(.init(pointSize: 8, weight: .medium))
             plan.imagePosition = .imageTrailing
             plan.imageHugsTitle = true
+            plan.alignment = .center
             plan.toolTip = [s.planPillTooltip, s.quota.subscriptionLine].compactMap { $0 }.joined(separator: "\n")
             plan.setAccessibilityLabel("套餐信息，" + (plan.toolTip ?? name))
             plan.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
@@ -118,6 +119,7 @@ extension AppDelegate {
         settings.image = NSImage(systemSymbolName: "gearshape", accessibilityDescription: "面板设置")?
             .withSymbolConfiguration(.init(pointSize: 13, weight: .medium))
         settings.imagePosition = .imageOnly
+        settings.alignment = .center
         settings.toolTip = "面板设置"
         settings.setAccessibilityLabel("面板设置")
         settings.widthAnchor.constraint(equalToConstant: 24).isActive = true
@@ -141,7 +143,7 @@ extension AppDelegate {
 
     func flowDetailsButton(_ s: GLMPanelSnapshot) -> GLMPanelAction {
         let label = s.flowSummary ? "查看明细" : "收起明细"
-        let button = GLMPanelAction(title: label, target: self, action: #selector(toggleFlowDetails))
+        let button = GLMIconAction(title: label, target: self, action: #selector(toggleFlowDetails))
         button.identifier = .init("GLMRole.footer.details")
         button.isBordered = false
         button.wantsLayer = true; button.layer?.cornerRadius = 6
@@ -152,7 +154,7 @@ extension AppDelegate {
         button.image = NSImage(systemSymbolName: s.flowSummary ? "chevron.down" : "chevron.up", accessibilityDescription: nil)?
             .withSymbolConfiguration(.init(pointSize: 10, weight: .medium))
         button.imagePosition = .imageTrailing
-        button.imageHugsTitle = true
+        button.centerIcon(trailing: true)
         button.setAccessibilityExpanded(!s.flowSummary)
         button.isHidden = !s.offersFlowDetails
         button.isEnabled = s.offersFlowDetails
@@ -165,7 +167,6 @@ extension AppDelegate {
 extension GLMPanelSnapshot {
     enum FlowRefresh: Equatable { case idle, busy, updated, unchanged, failure }
     var flowRefresh: FlowRefresh {
-        guard isFlow else { return .idle }
         if refreshBusy { return .busy }
         if failureSummary != nil || flowFailure != nil || quotaFailure != nil { return .failure }
         guard !refreshInFlight, let receipt = refreshReceipt else { return .idle }

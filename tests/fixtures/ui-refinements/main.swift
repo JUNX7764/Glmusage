@@ -23,17 +23,24 @@ case "dailyCorners":
     }
     print("PASS: dailyCorners")
 case "tokenTransition":
+    check(GLMFlowMotion.speed == 0.75, "panel motion speed")
+    for (scaled, base) in [(GLMFlowMotion.quick, 0.125), (GLMFlowMotion.content, 0.185),
+                           (GLMFlowMotion.geometry, 0.245), (GLMFlowMotion.glint, 0.485),
+                           (GLMTokenTransition.duration, 0.320)] {
+        check(abs(scaled * 0.75 - base) < 0.00001, "0.75x time scale")
+    }
     var s = GLMTokenTransition()
     s.set(100, at: 0, animated: true)
     check(s.display == 100 && !s.isAnimating, "first display snaps")
     s.set(200, at: 10, animated: true)
     check(s.isAnimating, "interaction animates")
     check(s.advance(at: 10) == 100, "starts at current value")
-    let middle = s.advance(at: 10.160)!
-    check(abs(middle - 187.5) < 0.001, "320ms cubic ease-out midpoint")
-    s.set(50, at: 10.160, animated: true)
+    let halfway = 10 + GLMTokenTransition.duration / 2
+    let middle = s.advance(at: halfway)!
+    check(abs(middle - 187.5) < 0.001, "cubic ease-out midpoint")
+    s.set(50, at: halfway, animated: true)
     check(abs(s.display! - middle) < 0.001, "retarget without zero or jump")
-    check(s.advance(at: 10.481) == 50 && !s.isAnimating, "latest target wins")
+    check(s.advance(at: halfway + GLMTokenTransition.duration + 0.001) == 50 && !s.isAnimating, "latest target wins")
     s.set(nil, at: 11, animated: true)
     check(s.display == nil && s.target == nil && !s.isAnimating, "missing cancels")
     s.set(0, at: 12, animated: true)

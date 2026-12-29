@@ -384,6 +384,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
                 previewWindow?.center()
                 previewWindow?.makeKeyAndOrderFront(nil)
                 NSApp.activate(ignoringOtherApps: true)
+                presentPanelContent()
             }
             if GLMPreviewMode.current.autoOpen {
                 whenPreviewAnchorReady { [weak self] in
@@ -441,6 +442,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             }
             if showcase, CommandLine.arguments.contains("--preview-demo-test") {
                 let test = Timer(timeInterval: 0.6, repeats: false) { [weak self] _ in self?.testShowcase() }
+                RunLoop.main.add(test, forMode: .default)
+            }
+            if CommandLine.arguments.contains("--preview-flow-motion-test") {
+                let test = Timer(timeInterval: 1, repeats: false) { [weak self] _ in self?.testPanelMotion() }
                 RunLoop.main.add(test, forMode: .default)
             }
             if CommandLine.arguments.contains("--preview-flow-continuity-test") {
@@ -858,7 +863,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     /// 外部点击、悬停离开和减少动态效果仍走系统即时关闭。
     private func closePanel() {
         guard pendingPanelClose == nil else { return }
-        guard panelDesign == .flow, GLMFlowMotion.allowed(panelController.view),
+        guard panelDesign == .flow, !GLMFlowMotion.solid, !GLMFlowMotion.increasedContrast,
+              GLMFlowMotion.allowed(panelController.view),
               let layer = panelController.view.layer else { popover.performClose(nil); return }
         let session = panelSession
         let close = DispatchWorkItem { [weak self] in
@@ -970,12 +976,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
                 // 窗口已出现且关闭期重建不再恢复旧 Y；同步落定本次打开唯一的滚动决策。
                 // 不依赖 main queue 的下次调度，避免快速重开时锚点尚未恢复就被读取。
                 restorePanelReadingPosition(byHover ? nil : savedPanelReadingPosition)
-                if panelDesign == .flow {
-                    GLMFlowMotion.enter(panelController.view, opacity: 0.30)
-                    let mark = findPanelView(panelRoot, identifier: "GLMRole.flow.mark") as? GLMFlowMark
-                    GLMFlowMotion.enter(mark, y: 4, duration: GLMFlowMotion.geometry)
-                    mark?.illuminate()
-                }
+                presentPanelContent()
             }
         }
         tracePopover(byHover ? "hover-open" : "open")
@@ -1125,8 +1126,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             pinFlowReading(nil)
             for kind in [GLMQuotaWindowKind.fiveHour, .sevenDay] { flowBar(kind)?.setRowHovered(false) }
             historyBrowser.comparisonID = nil
-            GLMFlowMotion.cancel(in: panelController.view)
         }
+        GLMFlowMotion.cancel(in: panelController.view)
         // 只记录卡片 ID 和滚动几何；hover 的临时打开不会丢失此前主动阅读位置。
         if !panelPresentedByHover {
             savedPanelReadingPosition = returnReadingPosition ?? capturePanelReadingPosition()

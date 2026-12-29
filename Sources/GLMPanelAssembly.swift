@@ -526,6 +526,7 @@ extension AppDelegate {
 
     func panelButton(_ title: String, _ action: Selector, prominent: Bool = false) -> GLMPanelAction {
         let b = GLMPanelAction(title: title, target: self, action: action); b.isBordered = false; b.focusRingType = .default; b.wantsLayer = true; b.layer?.cornerRadius = 6; b.prominent = prominent
+        b.alignment = .center
         b.attributedTitle = NSAttributedString(string: title, attributes: [
             // 主按钮两种外观均为深绿色底，文字也应保持同一高对比色。
             .foregroundColor: prominent ? NSColor.white : GLMPanelUI.material.foreground(.labelColor),
@@ -678,6 +679,7 @@ extension AppDelegate {
                 let detailColor = GLMPanelUI.material.foreground(w.detailColor)
                 progress.onInteraction = { [weak balance] active in
                     let text = active ? detail : normal
+                    GLMFlowMotion.enter(balance, y: 2, duration: GLMFlowMotion.quick)
                     balance?.stringValue = text
                     balance?.textColor = active ? detailColor : normalColor
                     balance?.setAccessibilityLabel(text)
@@ -753,6 +755,7 @@ extension AppDelegate {
             let use = GLMPanelAction(title: "使用重置卡", target: self, action: #selector(onResetCardIcon(_:)))
             use.identifier = NSUserInterfaceItemIdentifier("GLMRole.reset.use")
             use.isBordered = false
+            use.alignment = .center
             use.focusRingType = .default
             use.wantsLayer = true
             use.layer?.cornerRadius = 6
@@ -1037,7 +1040,7 @@ extension AppDelegate {
             item.identifier = NSUserInterfaceItemIdentifier("\(prefix).\(period.rawValue)")   // 既有回归依赖；亦为稳定焦点标识
             item.font = .systemFont(ofSize: 11, weight: period == current ? .semibold : .regular)
             item.contentTintColor = period == current ? GLMPeakTint.accent : GLMPanelUI.material.foreground(.secondaryLabelColor)
-            item.subtleBackground = !flow && period == current
+            item.alignment = .center
             item.setAccessibilitySelected(period == current)
             item.wantsLayer = true
             item.layer?.cornerRadius = 7
@@ -1046,16 +1049,15 @@ extension AppDelegate {
             item.toolTip = "切换\(cardName)统计周期"
             stack.addArrangedSubview(item)
         }
-        guard flow, let selected = stack.arrangedSubviews.first(where: { $0.tag == current.rawValue }) else { return stack }
+        guard let selected = stack.arrangedSubviews.first(where: { $0.tag == current.rawValue }) else { return stack }
         let holder = NSView()
-        let lens = NSView()
+        let lens = GLMPeriodLens()
         lens.identifier = .init("GLMFlowPeriodLens")
         lens.wantsLayer = true
         lens.layer?.cornerRadius = 6
-        lens.layer?.backgroundColor = GLMFlowPalette.accent.withAlphaComponent(0.20).cgColor
+        lens.layer?.backgroundColor = GLMFlowPalette.accent.withAlphaComponent(flow ? 0.20 : 0.13).cgColor
         lens.layer?.borderColor = GLMFlowPalette.accent.withAlphaComponent(0.40).cgColor
         lens.layer?.borderWidth = GLMPanelUI.material.increasedContrast ? 1 : 0.5
-        lens.setAccessibilityElement(false)
         for v in [lens, stack] { v.translatesAutoresizingMaskIntoConstraints = false; holder.addSubview(v) }
         NSLayoutConstraint.activate([
             stack.leadingAnchor.constraint(equalTo: holder.leadingAnchor),
@@ -1339,18 +1341,14 @@ extension AppDelegate {
         meta.addSubview(updatedAt)
         // 刷新按钮（右二，subtle accent 18% pill）：仅手动刷新在飞时「刷新中…」并禁点，
         // 自动 10s 轮询不置位；失败信号由同位置的状态或详情按钮承担
-        let refresh = GLMPanelAction(title: "刷新", target: self, action: #selector(onRefresh))
+        let refresh = GLMIconAction(title: "刷新", target: self, action: #selector(onRefresh))
         refresh.isBordered = false; refresh.focusRingType = .default; refresh.wantsLayer = true
         refresh.layer?.cornerRadius = 6; refresh.subtleBackground = !s.isFlow
         refresh.image = s.refreshBusy ? nil : NSImage(systemSymbolName: "arrow.clockwise", accessibilityDescription: "数据刷新")?
             .withSymbolConfiguration(NSImage.SymbolConfiguration(pointSize: 11, weight: .medium))
         refresh.imagePosition = s.isFlow ? .imageOnly : .imageLeft
-        // isBordered=false 的 NSButton 内容默认左对齐：显式居中 + icon 紧贴 title，
-        // 否则内容偏左、icon 与文字之间留出系统默认大间距
-        refresh.alignment = .center
-        refresh.imageHugsTitle = true
         refresh.contentTintColor = GLMPeakTint.accent
-        let refreshTitle = s.isFlow ? "" : (s.refreshBusy ? "     刷新中…" : "刷新")
+        let refreshTitle = s.isFlow ? "" : (s.refreshBusy ? "刷新中…" : "刷新")
         refresh.attributedTitle = NSAttributedString(string: refreshTitle, attributes: [
             .foregroundColor: GLMPeakTint.accent,
             .font: NSFont.systemFont(ofSize: 12, weight: .medium)])
@@ -1366,15 +1364,10 @@ extension AppDelegate {
             let spinner = NSProgressIndicator()
             spinner.style = .spinning
             spinner.controlSize = .small
-            spinner.translatesAutoresizingMaskIntoConstraints = false
             spinner.identifier = NSUserInterfaceItemIdentifier("GLMRole.footer.refreshSpinner")
-            refresh.addSubview(spinner)
-            NSLayoutConstraint.activate([
-                spinner.leadingAnchor.constraint(equalTo: refresh.leadingAnchor, constant: 8),
-                spinner.centerYAnchor.constraint(equalTo: refresh.centerYAnchor),
-                spinner.widthAnchor.constraint(equalToConstant: 12),
-                spinner.heightAnchor.constraint(equalToConstant: 12)])
-            if !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion { spinner.startAnimation(nil) }
+            refresh.centerIcon(indicator: spinner)
+        } else {
+            refresh.centerIcon()
         }
         for v in [leading, updatedAt, refresh] { v.translatesAutoresizingMaskIntoConstraints = false }
         footer.addArrangedSubview(meta)

@@ -7,17 +7,18 @@ struct GLMFlowReflow {
     private var tops: [GLMPanelCardID: CGFloat] = [:]
     private var usageRows: Set<String> = []
     private var levels: [GLMQuotaWindowKind: Double] = [:]
+    private var lensPositions: [GLMPanelCardID: CGFloat] = [:]
     private let rearranging: Bool
 
     init?(_ app: AppDelegate, to next: GLMPanelSnapshot) {
         app.validateFlowReading(next)
-        guard next.isFlow, let previous = app.lastPanelSnapshot, previous.isFlow,
+        guard let previous = app.lastPanelSnapshot,
               app.panelDisplayed, GLMFlowMotion.allowed(app.panelRoot) else { return nil }
         old = previous
         rearranging = previous.containsStructuralChange(to: next)
             || previous.flowPeakExpanded != next.flowPeakExpanded
             || previous.resetCards.expanded != next.resetCards.expanded
-        if previous.quota != next.quota {
+        if previous.connection == next.connection && previous.design == next.design && previous.quota != next.quota {
             for kind in [GLMQuotaWindowKind.fiveHour, .sevenDay] {
                 levels[kind] = app.flowBar(kind)?.displayedRemaining
             }
@@ -26,6 +27,10 @@ struct GLMFlowReflow {
         for id in old.displayedCards {
             guard let card = app.panelCardView(id) else { continue }
             tops[id] = card.frame.minY - app.panelScroll.contentView.bounds.minY
+            if id == .speed || id == .cache,
+               let lens = app.findPanelView(card, identifier: "GLMFlowPeriodLens") as? GLMPeriodLens {
+                lensPositions[id] = lens.displayedX
+            }
             if id == .usage {
                 for row in card.content.arrangedSubviews {
                     if let key = row.identifier?.rawValue { usageRows.insert(key) }
@@ -40,27 +45,37 @@ struct GLMFlowReflow {
         func footer(_ role: String) -> NSView? {
             app.findPanelView(app.panelFooterSlot, identifier: "GLMRole.footer." + role)
         }
-        if old.accountEmail != next.accountEmail {
-            motion.enter(app.findPanelView(app.panelHeaderSlot, identifier: "GLMRole.header.account"), x: -3)
+        if old.design != next.design || old.connection != next.connection
+            || old.isSecondaryPage != next.isSecondaryPage || old.showingCardSettings != next.showingCardSettings {
+            // 只对落定后的新视图做入场。不抓旧树，不从另一个连接或另一种布局的额度开始插值。
+            app.presentPanelContent()
+            return
         }
-        if old.flowRefresh != next.flowRefresh {
-            motion.enter(footer("refresh"), opacity: 0.32)
-            motion.enter(footer("updatedAt") ?? footer("failureDetails") ?? footer("retry"))
+        if old.accountEmail != next.accountEmail || old.planTier != next.planTier {
+            motion.enter(app.panelHeaderSlot, opacity: 0.55)
+            motion.enter(app.findPanelView(app.panelHeaderSlot, identifier: "GLMRole.header.account"), x: -4)
         }
-        if old.material != next.material {
-            if !NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency {
-                motion.enter(app.flowBodyGlass ?? app.panelBackground, opacity: 0.76)
+        if old.flowRefresh != next.flowRefresh || old.refreshReceipt != next.refreshReceipt {
+            let refresh = footer("refresh")
+            let status = footer("updatedAt") ?? footer("failureDetails") ?? footer("retry")
+            motion.enter(status, opacity: 0.45)
+            if next.flowRefresh != .idle {
+                motion.pulse(refresh, color: next.flowRefresh == .failure ? .systemOrange : GLMPeakTint.accent)
+                if let refresh {
+                    let icon = app.findPanelView(refresh, identifier: "GLMActionSymbol")
+                    motion.turn(icon, radians: next.isFlow ? -0.4 : -1.6, scale: 0.66, duration: motion.geometry)
+                }
             }
         }
-        if old.isSecondaryPage != next.isSecondaryPage || old.showingCardSettings != next.showingCardSettings {
-            motion.enter(app.panelRoot)
-            return
+        if old.material != next.material && !motion.solid {
+            motion.enter(app.flowBodyGlass ?? app.panelBackground, opacity: 0.76)
+            motion.enter(app.panelRoot, opacity: 0.66)
         }
         guard !next.isSecondaryPage else { return }
         if old.updateButtonVisible != next.updateButtonVisible || old.updateConfirmation != next.updateConfirmation
             || old.updateProgressActive != next.updateProgressActive {
             motion.enter(app.panelRoot.arrangedSubviews.first)
-            motion.enter(app.findPanelView(app.panelHeaderSlot, identifier: "GLMRole.footer.version"))
+            motion.enter(app.findPanelView(app.panelHeaderSlot, identifier: "GLMRole.footer.version") ?? footer("version"))
         }
         if old.quota != next.quota {
             animateQuota(app, next: next)
@@ -69,49 +84,72 @@ struct GLMFlowReflow {
             motion.enter(app.findPanelView(app.panelRoot, identifier: "GLMRole.peak.next"), y: 2)
         }
         if old.history.browser.pageAnchorID != next.history.browser.pageAnchorID {
-            motion.enter(app.historyCanvasForFocus)
+            if let graph = app.historyCanvasForFocus {
+                graph.reveal.start(in: graph)
+                motion.enter(graph)
+            }
+        }
+        if old.daily.visibleDays != next.daily.visibleDays {
+            app.revealDailyChart()
+            motion.pulse(app.findPanelView(app.panelRoot, identifier: "GLMRole.daily.range"), color: GLMFlowPalette.accent)
         }
         guard rearranging else { return }
-        if old.flowSummary != next.flowSummary {
-            motion.enter(footer("details"))
+        if old.flowSummary != next.flowSummary, let details = footer("details") {
+            motion.pulse(details, color: GLMFlowPalette.accent)
+            motion.turn(app.findPanelView(details, identifier: "GLMActionSymbol"),
+                        radians: next.flowSummary ? -.pi : .pi)
         }
+        var entering = 0
         for id in next.displayedCards {
             guard let card = app.panelCardView(id) else { continue }
             let y = card.frame.minY - app.panelScroll.contentView.bounds.minY
             guard y < app.panelScroll.contentView.bounds.height, y + card.bounds.height > 0 else { continue }
             guard let prior = tops[id] else {
-                motion.enter(card, opacity: 0.45)
+                let delay = Double(min(entering, 4)) * motion.stagger
+                motion.enter(card.content, opacity: 0.32, duration: motion.geometry, delay: delay)
+                app.revealPlot(id, delay: delay)
+                entering += 1
                 continue
             }
-            if abs(prior - y) > 0.5 { motion.enter(card, opacity: 0.72) }
+            if abs(prior - y) > 0.5 { motion.enter(card.content, opacity: 0.72) }
             if id == .usage, old.structure.modelExpandedWindows != next.structure.modelExpandedWindows {
-                for row in card.content.arrangedSubviews {
-                    guard let key = row.identifier?.rawValue, !usageRows.contains(key) else { continue }
-                    motion.enter(row, opacity: 0.35)
+                let toggled = old.structure.modelExpandedWindows.symmetricDifference(next.structure.modelExpandedWindows)
+                for index in toggled {
+                    motion.pulse(app.findPanelView(card, identifier: "GLMRole.usage.window.\(index)"), color: GLMPeakTint.accent)
                 }
+                revealRows(card.content.arrangedSubviews.filter { row in
+                    guard let key = row.identifier?.rawValue else { return false }
+                    return !usageRows.contains(key)
+                })
             }
             if expanded(id, in: old) != expanded(id, in: next) {
                 let expanded = expanded(id, in: next)
-                if let arrow = app.findPanelView(card, identifier: "GLMFlowDisclosure") {
-                    motion.animate(arrow.layer, "transform.rotation.z", from: expanded ? Double.pi / 2 : -Double.pi / 2,
-                                   to: 0, duration: motion.content, additive: true)
-                }
+                let arrow = app.findPanelView(card, identifier: "GLMFlowDisclosure")
+                motion.turn(arrow, radians: expanded ? .pi / 2 : -.pi / 2, scale: 0.8)
                 if expanded {
-                    for row in card.content.arrangedSubviews.dropFirst() { motion.enter(row, opacity: 0.35) }
-                } else { motion.enter(card.content.arrangedSubviews.first, opacity: 0.7) }
+                    revealRows(Array(card.content.arrangedSubviews.dropFirst()))
+                    app.revealPlot(id, delay: motion.stagger)
+                } else {
+                    motion.enter(card.content.arrangedSubviews.first, opacity: 0.58)
+                }
             }
             if id == .speed || id == .cache {
                 let from = (id == .speed ? old.speed : old.cache).period
                 let to = (id == .speed ? next.speed : next.cache).period
                 guard from != to else { continue }
-                if let lens = app.findPanelView(card, identifier: "GLMFlowPeriodLens") {
-                    let distance = CGFloat(from.rawValue - to.rawValue) * (lens.bounds.width + 2)
-                    motion.offset(lens, x: distance)
+                if let lens = app.findPanelView(card, identifier: "GLMFlowPeriodLens") as? GLMPeriodLens,
+                   let x = lensPositions[id] {
+                    lens.select(from: x)
+                    motion.pulse(lens, color: GLMFlowPalette.accent)
                 }
-                for row in card.content.arrangedSubviews.dropFirst() {
-                    motion.enter(row, x: to.rawValue > from.rawValue ? 6 : -6, opacity: 0.21)
-                }
+                revealRows(Array(card.content.arrangedSubviews.dropFirst(next.isFlow ? 1 : 2)))
             }
+        }
+    }
+
+    private func revealRows(_ rows: [NSView]) {
+        for (index, row) in rows.enumerated() where !row.visibleRect.isEmpty {
+            GLMFlowMotion.enter(row, opacity: 0.28, delay: Double(min(index, 4)) * GLMFlowMotion.stagger)
         }
     }
 
@@ -139,9 +177,12 @@ struct GLMFlowReflow {
                 bar.continueFill(from: levels[b.kind])
             }
             let emphasize = !a.emphasized && b.emphasized && b.flowID != nil && b.flowID == a.flowID
+            if (change == .amount && a.percentText != b.percentText) || emphasize || change == .renewed {
+                GLMFlowMotion.enter(percent, y: change == .amount && b.bandPercent < a.bandPercent ? -4 : 4,
+                                    opacity: 0.42, duration: GLMFlowMotion.geometry)
+            }
             if emphasize || change == .renewed {
-                GLMFlowMotion.enter(percent, y: -4, opacity: 0.24)
-                if change == .renewed { GLMFlowMotion.enter(bar, opacity: 0.36) }
+                bar.illuminate()
                 if b.kind == .fiveHour { mark?.illuminate() }
             }
             if b.kind == .fiveHour, let mark {
@@ -151,6 +192,63 @@ struct GLMFlowReflow {
                     GLMFlowMotion.enter(mark, y: 3, opacity: 0.44)
                 }
             }
+        }
+    }
+}
+
+extension AppDelegate {
+    /// 主窗口和假数据预览共用。先落实命中、焦点及滚动位置，再分层展示当前可见内容。
+    func presentPanelContent() {
+        let motion = GLMFlowMotion.self
+        let refresh = findPanelView(panelFooterSlot, identifier: "GLMRole.footer.refresh") as? GLMIconAction
+        refresh?.syncBusyIndicator()
+        (panelRoot.arrangedSubviews.first as? UpdateProgressRowView)?.sync()
+        guard motion.allowed(panelController.view) else { return }
+        motion.enter(panelHeaderSlot, opacity: 0.52)
+        motion.enter(panelFooterSlot, opacity: 0.60, delay: motion.stagger * 2)
+        var index = 0
+        for view in panelRoot.arrangedSubviews where !view.visibleRect.isEmpty {
+            let delay = Double(min(index, 5)) * motion.stagger
+            if let card = view as? GLMPanelCard {
+                motion.enter(card.content, opacity: panelDesign == .flow ? 0.38 : 0.48,
+                             duration: motion.geometry, delay: delay)
+                if let raw = card.identifier?.rawValue.split(separator: ".").last,
+                   let id = GLMPanelCardID(rawValue: String(raw)) {
+                    revealPlot(id, delay: delay)
+                }
+            } else if let editor = view as? GLMCardSettingsView {
+                editor.revealRows()
+            } else {
+                motion.enter(view, opacity: 0.52, delay: delay)
+            }
+            index += 1
+        }
+    }
+
+    fileprivate func revealDailyChart(delay: TimeInterval = 0) {
+        if let canvas = findPanelView(panelRoot, identifier: "GLMRole.daily.canvas") as? GLMDailyChartCanvas {
+            canvas.reveal.start(in: canvas, delay: delay)
+        }
+    }
+
+    fileprivate func revealPlot(_ id: GLMPanelCardID, delay: TimeInterval) {
+        switch id {
+        case .quota:
+            for (index, role) in ["fiveHour", "sevenDay"].enumerated() {
+                let kind: GLMQuotaWindowKind = index == 0 ? .fiveHour : .sevenDay
+                flowBar(kind)?.illuminate(delay: delay + Double(index) * GLMFlowMotion.stagger * 2)
+                let percent = findPanelView(panelRoot, identifier: "GLMRole.quota." + role + ".percent")
+                GLMFlowMotion.enter(percent, y: index == 0 && panelDesign == .flow ? 7 : 3,
+                                    opacity: 0.50, duration: GLMFlowMotion.geometry)
+            }
+            if let mark = findPanelView(panelRoot, identifier: "GLMRole.flow.mark") as? GLMFlowMark {
+                GLMFlowMotion.turn(mark, radians: -0.16, scale: 0.76, duration: GLMFlowMotion.glint)
+                mark.illuminate()
+            }
+        case .daily: revealDailyChart(delay: delay)
+        case .history:
+            if let graph = historyCanvasForFocus { graph.reveal.start(in: graph, delay: delay) }
+        default: break
         }
     }
 }

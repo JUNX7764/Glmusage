@@ -11,7 +11,7 @@ class UIRefinementsTest(unittest.TestCase):
         cls.tmp = tempfile.TemporaryDirectory()
         cls.addClassCleanup(cls.tmp.cleanup)
         cls.binary = Path(cls.tmp.name) / "ui-refinements-tests"
-        names = ("GLMPanelVisuals.swift", "GLMAnimatedTokenValue.swift", "GLMDeltaChip.swift",
+        names = ("GLMPanelVisuals.swift", "GLMFlowMotion.swift", "GLMAnimatedTokenValue.swift", "GLMDeltaChip.swift",
                  "GLMQuotaGeometry.swift", "GLMPanelPresentation.swift", "GLMRefreshFeedback.swift")
         sources = [ROOT / "Sources" / name for name in names
                    if (ROOT / "Sources" / name).exists()]

@@ -40,12 +40,13 @@ final class GLMFlowMark: NSView {
         beam.mask = mask
         beam.startPoint = CGPoint(x: 0, y: 0.36)
         beam.endPoint = CGPoint(x: 1, y: 0.64)
-        beam.colors = [NSColor.clear.cgColor, NSColor.white.withAlphaComponent(0.54 * power).cgColor, NSColor.clear.cgColor]
+        beam.colors = [NSColor.clear.cgColor, NSColor.white.withAlphaComponent(0.78 * power).cgColor, NSColor.clear.cgColor]
         let end: [NSNumber] = [0.86, 0.93, 1]
         beam.locations = end
         if beam.superlayer == nil { parent.addSublayer(beam) }
         CATransaction.commit()
-        GLMFlowMotion.animate(beam, "locations", from: [0, 0.07, 0.14], to: end, duration: GLMFlowMotion.glint)
+        GLMFlowMotion.animate(beam, "locations", from: [0, 0.07, 0.14], to: end, duration: GLMFlowMotion.glint,
+                              timing: CAMediaTimingFunction(name: .easeInEaseOut))
     }
 
     override func draw(_ dirtyRect: NSRect) {

@@ -28,7 +28,9 @@ enum GLMQuotaHistoryGeometry {
     }
 }
 
-final class GLMQuotaHistoryCanvas: NSView {
+final class GLMQuotaHistoryCanvas: NSView, GLMFlowMotionStopping {
+    let reveal = GLMPlotReveal()
+    func stopMotion() { reveal.finish() }
     var records: [GLMQuotaCycleRecord] = []
     var selected: UUID?
     var hover: UUID?
@@ -39,9 +41,13 @@ final class GLMQuotaHistoryCanvas: NSView {
     private let guide = GLMFlowGuide()
 
     private func moveGuide(animated: Bool) {
-        guard flow else { return }
         let frames = GLMQuotaHistoryGeometry.columns(width: bounds.width, height: bounds.height, count: records.count)
-        let frame = records.firstIndex { $0.id == activeID }.map { frames[$0].insetBy(dx: 2, dy: 0) }
+        let frame = records.firstIndex { $0.id == activeID }.map { index -> CGRect in
+            let column = frames[index].insetBy(dx: 2, dy: 0)
+            guard !flow else { return column }
+            let baseline = GLMQuotaHistoryGeometry.plotBaseline
+            return CGRect(x: column.minX, y: baseline - 2, width: column.width, height: max(0, column.height - baseline + 2))
+        }
         let contrast = NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast
         guide.move(in: self, to: frame, color: accent.withAlphaComponent(contrast ? 0.20 : 0.10), animated: animated)
     }
@@ -50,6 +56,7 @@ final class GLMQuotaHistoryCanvas: NSView {
         moveGuide(animated: false)
     }
     func updateHighlight() {
+        reveal.finish()
         moveGuide(animated: true)
         needsDisplay = true
     }
@@ -59,7 +66,11 @@ final class GLMQuotaHistoryCanvas: NSView {
     var onArrow: ((Int) -> Void)?
     private var tracking: NSTrackingArea?
     override var acceptsFirstResponder: Bool { true }
-    override func viewDidMoveToWindow() { super.viewDidMoveToWindow(); window?.acceptsMouseMovedEvents = true }
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        if window == nil { stopMotion() }
+        window?.acceptsMouseMovedEvents = true
+    }
     override var isFlipped: Bool { false }
     override func updateTrackingAreas() {
         super.updateTrackingAreas()
@@ -125,8 +136,8 @@ final class GLMQuotaHistoryCanvas: NSView {
                 NSBezierPath(roundedRect: CGRect(x: rect.midX - 8, y: baseline - 3, width: 16, height: 2),
                              xRadius: 1, yRadius: 1).fill()
             }
-            if !flow && (record.end == nil || record.id == selected || highlighted) {
-                accent.withAlphaComponent(highlighted ? 0.11 : record.id == selected ? 0.08 : 0.05).setFill()
+            if !flow && !highlighted && (record.end == nil || record.id == selected) {
+                accent.withAlphaComponent(record.id == selected ? 0.08 : 0.05).setFill()
                 let background = NSRect(x: rect.minX + 1, y: baseline - 2,
                     width: max(0, rect.width - 2), height: max(0, rect.height - baseline + 2))
                 NSBezierPath(roundedRect: background, xRadius: 4, yRadius: 4).fill()
@@ -138,7 +149,8 @@ final class GLMQuotaHistoryCanvas: NSView {
             let trackPath = NSBezierPath(roundedRect: geometry.track, xRadius: 2, yRadius: 2)
             NSColor.secondaryLabelColor.withAlphaComponent(0.25).setFill()
             trackPath.fill()
-            if let fill = geometry.fill {
+            if var fill = geometry.fill {
+                fill.size.height *= reveal.fraction(column: i, count: frames.count)
                 NSGraphicsContext.saveGraphicsState()
                 trackPath.addClip()
                 let tint = pinned ? NSColor.labelColor : accent.withAlphaComponent(highlighted ? 1 : (flow ? 0.48 : 0.72))
@@ -198,8 +210,10 @@ final class GLMQuotaHistorySectionView: NSStackView {
             b.identifier = .init("GLMRole.history." + NSStringFromSelector(selector))
             b.wantsLayer = true
             b.layer?.cornerRadius = 5
-            if flow { b.widthAnchor.constraint(greaterThanOrEqualToConstant: 20).isActive = true }
-            b.isBordered = flow; b.font = .systemFont(ofSize: 11)
+            b.widthAnchor.constraint(greaterThanOrEqualToConstant: 20).isActive = true
+            b.alignment = .center
+            b.font = .systemFont(ofSize: 11)
+            b.isBordered = flow
             if flow { b.bezelStyle = .inline; b.showsBorderOnlyWhileMouseInside = true }
             switch selector {
             case #selector(older):

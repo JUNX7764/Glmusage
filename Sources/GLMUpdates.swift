@@ -165,7 +165,7 @@ final class UpdateProgressController: NSObject {
 /// 下拉面板内的更新进度行，原位替换安装确认。
 /// 自身订阅进度通知刷新文本与进度条，避免每 0.25s 重建整个面板；
 /// 面板关闭后重开，buildPanel 会新建本行并同步到当前进度。
-final class UpdateProgressRowView: NSView {
+final class UpdateProgressRowView: NSView, GLMFlowMotionStopping {
     private let status = NSTextField(wrappingLabelWithString: "")
     private let detail = NSTextField(wrappingLabelWithString: "")
     private let bar = NSProgressIndicator()
@@ -221,7 +221,9 @@ final class UpdateProgressRowView: NSView {
         if let accessibilityObserver { NSWorkspace.shared.notificationCenter.removeObserver(accessibilityObserver) }
     }
 
-    private func sync() {
+    func stopMotion() { bar.stopAnimation(nil) }
+
+    func sync() {
         let controller = UpdateProgressController.shared
         if phase != nil && phase != controller.phase {
             GLMFlowMotion.enter(status, y: 2)
@@ -238,7 +240,7 @@ final class UpdateProgressRowView: NSView {
             bar.doubleValue = controller.fraction
         } else {
             if !bar.isIndeterminate { bar.isIndeterminate = true }
-            if window != nil, !GLMFlowMotion.reduced, controller.isActive { bar.startAnimation(nil) }
+            if GLMFlowMotion.allowed(self), controller.isActive { bar.startAnimation(nil) }
             else { bar.stopAnimation(nil) }
         }
     }

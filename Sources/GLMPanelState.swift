@@ -2,7 +2,7 @@ import Cocoa
 
 extension AppDelegate {
     /// 面板树内容快照：收敛 buildPanel 实际读取的全部输入（字段口径见 GLMPanelSnapshot 头注）。
-    /// 只在主线程调用；时间文案转分钟粒度，流光单独保留官方重置边界，连续比例量化，保证快照相等 ⇔ 渲染相等。
+    /// 只在主线程调用；时间文案转分钟粒度，两种样式都保留官方重置边界，连续比例量化，保证快照相等 ⇔ 渲染相等。
     func currentPanelSnapshot() -> GLMPanelSnapshot {
         let now = Date()
         let recovery = GLMConnectionRecovery.action(quotaError: usage.quotaError, resetError: usage.resetCardsError)
@@ -44,7 +44,7 @@ extension AppDelegate {
         }
         s.refreshInFlight = manualRefreshInFlight
         s.refreshBusy = manualRefreshState.showsBusy
-        s.staticBusyIndicator = s.isFlow && s.refreshBusy && GLMFlowMotion.reduced
+        s.staticBusyIndicator = s.refreshBusy && GLMFlowMotion.reduced
         s.refreshReceipt = validatedRefreshReceipt(at: now)
         // 额度卡
         let flow = s.isFlow
@@ -53,7 +53,7 @@ extension AppDelegate {
             var window = GLMPanelSnapshot.QuotaCard.Window()
             window.kind = kind
             if let entry {
-                if flow, let reset = entry.reset, reset.timeIntervalSince1970.isFinite,
+                if let reset = entry.reset, reset.timeIntervalSince1970.isFinite,
                    entry.limit.isFinite, entry.limit > 0 {
                     window.cycle = .init(connection: planConnectionGeneration, kind: kind, reset: reset, limit: entry.limit,
                                          evidence: quotaWindowEvidence(kind, at: now))
@@ -64,7 +64,7 @@ extension AppDelegate {
                 window.bandPercent = levels.band
                 window.barFill = levels.fill
                 let balance = "\(Fmt.credits(entry.remaining)) / \(Fmt.credits(entry.limit)) 积分"
-                let fresh = !stale && error == nil && warning == nil && window.cycle?.evidence.awaitingReset != true
+                let fresh = !stale && error == nil && warning == nil && (!flow || window.cycle?.evidence.awaitingReset != true)
                 window.pacePermille = GLMPanelSnapshot.QuotaCard.Window.pace(
                     for: entry, now: now, fresh: fresh, kind: kind)
                 if let reset = GLMQuotaPresentation.resetPresentation(entry.reset, now: now, fresh: fresh) {

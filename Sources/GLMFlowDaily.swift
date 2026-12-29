@@ -86,7 +86,7 @@ extension AppDelegate {
                 period.centerYAnchor.constraint(equalTo: range.centerYAnchor),
                 caret.leadingAnchor.constraint(equalTo: period.trailingAnchor, constant: 4),
                 caret.centerYAnchor.constraint(equalTo: range.centerYAnchor),
-                caret.trailingAnchor.constraint(equalTo: range.trailingAnchor, constant: -2),
+                caret.trailingAnchor.constraint(equalTo: range.trailingAnchor, constant: -4),
                 range.heightAnchor.constraint(equalToConstant: 24),
                 range.centerYAnchor.constraint(equalTo: holder.centerYAnchor),
                 range.trailingAnchor.constraint(equalTo: holder.trailingAnchor)
@@ -243,6 +243,5 @@ extension AppDelegate {
         dailySelectedIndex = nil
         dailyBaselineDay = nil
         rebuildPanel()
-        GLMFlowMotion.enter(findPanelView(panelRoot, identifier: "GLMRole.daily.canvas"))
     }
 }
