@@ -181,7 +181,7 @@ extension AppDelegate {
         s.daily.pendingNote = usage.dailyTokensError != nil || (usage.dailyTokens != nil && dailyStale)
         // 额度周期回顾卡（备注口径与 buildPanel 逐字一致）
         let historyState = historySnapshot?.state ?? GLMQuotaCycleState()
-        s.history.records = historyState.closed + (historyState.current.map { [$0] } ?? [])
+        s.history.records = historyState.records
         s.history.browser = historyBrowser
         s.history.pending = historyState.pending != nil
         var historyNotes: [String] = []

@@ -188,9 +188,7 @@ final class GLMQuotaHistorySectionView: NSStackView {
         }
         let range = browser.visibleRange(records)
         canvas.flow = flow
-        if flow, let id = browser.comparisonID, records[range].contains(where: { $0.id == id }) {
-            canvas.comparisonID = id
-        }
+        canvas.comparisonID = flow ? browser.visibleComparison(records) : nil
         let controls = NSStackView(); controls.orientation = .horizontal; controls.alignment = .centerY; controls.spacing = 5
         let legend = NSTextField(labelWithString: "已用 / 距上限"); legend.font = .systemFont(ofSize: 10); legend.textColor = .secondaryLabelColor
         controls.addArrangedSubview(legend)

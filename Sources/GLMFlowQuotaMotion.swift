@@ -12,49 +12,74 @@ struct GLMFlowQuotaID: Equatable {
 /// 成功用卡先于历史队列回调。只在内存中隔离旧余额，不改用卡、库存或周期归因。
 struct GLMPanelResetBoundary {
     let confirmedAt: Date
-    let baseline: LimitEntry
+    var baseline: LimitEntry?
     let historyID: UUID?
+    var lastRequest: Date?
+}
+
+private extension GLMQuotaCycleState {
+    // 180 秒只约束候选采样之间的间隔，已归属的成功操作在基准轮结束前一直有效。
+    var currentWeekReset: Date? {
+        guard let id = current?.id else { return nil }
+        return operations.values.lazy.filter {
+            $0.isWeek && $0.result == .confirmedUsed && $0.attributionProven && $0.baselineCycleID == id
+        }.compactMap(\.responseAt).max()
+    }
 }
 
 extension AppDelegate {
-    func notePanelReset(_ kind: GLMQuotaWindowKind, at now: Date) {
-        guard let entry = kind == .sevenDay ? usage.week : usage.fiveHour else { return }
-        panelResets[kind] = .init(confirmedAt: now, baseline: entry,
-                                 historyID: kind == .sevenDay ? historySnapshot?.state.current?.id : nil)
+    func notePanelReset(_ kind: GLMQuotaWindowKind, at now: Date, tracksHistory: Bool = true) {
+        let week = kind == .sevenDay
+        panelResets[kind] = .init(confirmedAt: now, baseline: week ? usage.week : usage.fiveHour,
+                                 historyID: week && tracksHistory ? historySnapshot?.state.current?.id : nil)
     }
 
     func quotaWindowEvidence(_ kind: GLMQuotaWindowKind, at now: Date) -> GLMQuotaWindowEvidence {
-        // 只信额度成功响应中的 level。订阅名称、显示等级和余额涨跌都不能证明换套餐。
+        // 官方等级可能比展示枚举更新。只规范空白和大小写，不借用订阅名称或展示标签。
         let fresh = !GLMFreshness.isStale(lastSuccess: planLevelLastOK, hasData: true, now: now, after: quotaStaleAfter)
-        let level = fresh && usage.quotaError == nil ? GLMPlanTier.quota(usage.level).title : nil
+        let level = fresh && usage.quotaError == nil
+            ? usage.level?.trimmingCharacters(in: .whitespacesAndNewlines).uppercased() : nil
         let history = kind == .sevenDay ? historySnapshot?.state : nil
-        let current = history?.current
-        var evidence = GLMQuotaWindowEvidence(level: level, historyID: current?.id)
-        // 历史通常等待两次采样。若接口始终未反映重置，最长沿用历史策略的确认期。
-        let horizon = GLMQuotaCyclePolicy().confirmationMaxDelay
-        if let reset = panelResets[kind], reset.historyID == current?.id,
-           now.timeIntervalSince(reset.confirmedAt) <= horizon {
-            evidence.awaitingReset = true
-        }
-        if let history, let current {
-            if history.pending?.reason == .redeemed || history.operations.values.contains(where: {
-                $0.isWeek && $0.result == .confirmedUsed && $0.attributionProven && $0.baselineCycleID == current.id
-                    && $0.responseAt.map { now.timeIntervalSince($0) <= horizon } == true
-            }) {
-                evidence.awaitingReset = true
-            }
-        }
-        return evidence
+        let awaiting = panelResets[kind] != nil || history?.pending?.reason == .redeemed || history?.currentWeekReset != nil
+        return .init(level: level?.isEmpty == false ? level : nil, historyID: history?.current?.id, awaitingReset: awaiting)
     }
 
-    /// 截止变化或明确回补后，第一帧直接落在新值。迟到的用卡前请求不能解除隔离。
+    /// 额度与历史分开交付。只有周期已切换，且面板也收到了该轮的有效读数，才能重新比较。
+    func reconcilePanelHistory() {
+        guard let reset = panelResets[.sevenDay], let id = reset.historyID,
+              let current = historySnapshot?.state.current, current.id != id,
+              let request = reset.lastRequest, request >= current.lastObservation.requestStartedAt else { return }
+        panelResets[.sevenDay] = nil
+    }
+
     func reconcilePanelReset(_ kind: GLMQuotaWindowKind, entry: LimitEntry?, requestStartedAt: Date) {
-        guard let reset = panelResets[kind], requestStartedAt >= reset.confirmedAt,
-              let entry, entry.reset != nil else { return }
-        if entry.reset != reset.baseline.reset || entry.limit != reset.baseline.limit
-            || entry.remaining > reset.baseline.remaining {
-            panelResets[kind] = nil
+        // 切回已有分区时，内存历史可能是唯一的归属证据，同样要等额度和历史对齐。
+        if kind == .sevenDay, panelResets[kind] == nil, let confirmed = historySnapshot?.state.currentWeekReset {
+            notePanelReset(kind, at: confirmed)
         }
+        guard var reset = panelResets[kind], requestStartedAt >= reset.confirmedAt,
+              let entry, let deadline = entry.reset, deadline > requestStartedAt,
+              entry.isFiveHour == (kind == .fiveHour), entry.limit.isFinite, entry.limit > 0,
+              (0...entry.limit).contains(entry.remaining) else { return }
+        if reset.historyID != nil {
+            panelResets[kind]?.lastRequest = requestStartedAt
+            reconcilePanelHistory()
+            return
+        }
+        // 5H 和没有历史基准的周卡独立核对。先到的普通消耗只更新余额低点，不能当作回补。
+        if let baseline = reset.baseline {
+            let moved = baseline.reset.map {
+                abs(deadline.timeIntervalSince($0)) > GLMQuotaCyclePolicy().resetJitter
+            } ?? false
+            if moved || entry.limit != baseline.limit || entry.remaining > baseline.remaining {
+                panelResets[kind] = nil
+                return
+            }
+        }
+        let originalDeadline = reset.baseline?.reset
+        reset.baseline = entry
+        reset.baseline?.reset = originalDeadline ?? deadline
+        panelResets[kind] = reset
     }
 }
 

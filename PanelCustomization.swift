@@ -248,8 +248,8 @@ final class GLMCardSettingsView: NSView, NSTableViewDataSource, NSTableViewDeleg
     private(set) var layout: GLMPanelLayout
     private let defaultLayout: GLMPanelLayout
     private let flow: Bool
-    private let onChange: (GLMPanelLayout) -> Void
-    private let onDone: () -> Void
+    private let onChange: (GLMCardSettingsView) -> Void
+    private let onDone: (GLMCardSettingsView) -> Void
     let table = GLMCardSettingsTableView()
     private var resetButton: NSButton!
     private var doneButton: NSButton!
@@ -260,7 +260,8 @@ final class GLMCardSettingsView: NSView, NSTableViewDataSource, NSTableViewDeleg
     /// 打开设置页时的初始焦点视图：Space 等按键应作用于设置控件，而不是残留的上一次点击目标。
     var initialKeyView: NSView { table }
 
-    init(layout: GLMPanelLayout, design: GLMPanelDesign, onChange: @escaping (GLMPanelLayout) -> Void, onDone: @escaping () -> Void) {
+    init(layout: GLMPanelLayout, design: GLMPanelDesign, onChange: @escaping (GLMCardSettingsView) -> Void,
+         onDone: @escaping (GLMCardSettingsView) -> Void) {
         self.layout = layout
         self.defaultLayout = design.defaultLayout
         self.flow = design == .flow
@@ -383,7 +384,7 @@ final class GLMCardSettingsView: NSView, NSTableViewDataSource, NSTableViewDeleg
                 }
             }
         }
-        onChange(layout)
+        onChange(self)
     }
 
     private func rowPositions() -> [NSUserInterfaceItemIdentifier: (y: CGFloat, state: NSControl.StateValue)] {
@@ -408,7 +409,7 @@ final class GLMCardSettingsView: NSView, NSTableViewDataSource, NSTableViewDeleg
         }
         commit()
     }
-    @objc private func done() { onDone() }
+    @objc private func done() { onDone(self) }
 
     func numberOfRows(in tableView: NSTableView) -> Int { layout.order.count }
 
@@ -417,11 +418,16 @@ final class GLMCardSettingsView: NSView, NSTableViewDataSource, NSTableViewDeleg
         let view = GLMCardSettingRowView()
         view.configure(id: id, visible: layout.isVisible(id), first: row == 0, last: row == layout.order.count - 1)
         if flow { view.checkbox.contentTintColor = layout.isVisible(id) ? GLMFlowPalette.ink : .secondaryLabelColor }
-        view.onToggle = { [weak self] visible in self?.setVisible(visible, for: id) }
-        view.onMove = { [weak self] direction in self?.move(id, direction: direction) }
-        view.onDragDown = { [weak self] point in self?.beginDrag(id, at: point) }
-        view.onDragMoved = { [weak self] point in self?.updateDrag(at: point) }
-        view.onDragUp = { [weak self] point in self?.finishDrag(at: point) }
+        // reloadData 之后，旧行即使仍被按键事件持有也不能再改动当前排序。
+        let activeEditor = { [weak self, weak view] () -> GLMCardSettingsView? in
+            guard let view, let self, self.table.view(atColumn: 0, row: row, makeIfNecessary: false) === view else { return nil }
+            return self
+        }
+        view.onToggle = { visible in activeEditor()?.setVisible(visible, for: id) }
+        view.onMove = { direction in activeEditor()?.move(id, direction: direction) }
+        view.onDragDown = { point in activeEditor()?.beginDrag(id, at: point) }
+        view.onDragMoved = { point in activeEditor()?.updateDrag(at: point) }
+        view.onDragUp = { point in activeEditor()?.finishDrag(at: point) }
         return view
     }
 

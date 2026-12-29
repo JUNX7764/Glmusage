@@ -93,6 +93,8 @@ struct GLMQuotaCycleState: Codable, Equatable {
     var operations: [String: GLMQuotaOperationEvidence] = [:]
     var lastRequestStartedAt: Date?
     var lastAcceptedObservedAt: Date?
+
+    var records: [GLMQuotaCycleRecord] { closed + (current.map { [$0] } ?? []) }
 }
 
 struct GLMQuotaCycleReducer {
@@ -230,6 +232,10 @@ struct GLMQuotaHistoryBrowser: Equatable {
     func visibleRange(_ records: [GLMQuotaCycleRecord]) -> Range<Int> {
         let upper = pageAnchorID.flatMap { id in records.firstIndex { $0.id == id }.map { $0 + 1 } } ?? records.count
         return max(0, upper - pageSize)..<upper
+    }
+    func visibleComparison(_ records: [GLMQuotaCycleRecord]) -> UUID? {
+        guard let comparisonID, records[visibleRange(records)].contains(where: { $0.id == comparisonID }) else { return nil }
+        return comparisonID
     }
     // 翻页、追加新记录或裁剪旧记录后，详情与方向键必须从可见柱子出发。
     func visibleSelection(_ records: [GLMQuotaCycleRecord]) -> Int? {

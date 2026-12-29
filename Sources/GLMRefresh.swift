@@ -206,26 +206,29 @@ extension AppDelegate {
                 if let historyToken, let observation = GLMHistoryAdapter.observation(data, requestStartedAt: startedAt, observedAt: Date()) {
                     self.historyCoordinator?.observe(observation, token: historyToken)
                 }
-                if data.fiveHourError == nil, data.fiveHourWarning == nil {
-                    self.reconcilePanelReset(.fiveHour, entry: data.fiveHour, requestStartedAt: startedAt)
-                }
-                if data.weekError == nil, data.weekWarning == nil {
-                    self.reconcilePanelReset(.sevenDay, entry: data.week, requestStartedAt: startedAt)
-                }
-                self.finishQuota(data)
+                self.finishQuota(data, requestStartedAt: startedAt)
             }
         }
         // 先发额度请求，再补慢项。手动刷新本身已安排慢项，不能再排第二轮。
         if scopeChanged && !fullRefreshFollows && refreshGate.begin(manual: true) { performSlowRefresh() }
     }
 
-    private func finishQuota(_ fresh: UsageData) {
-        applyQuota(fresh)
+    private func finishQuota(_ fresh: UsageData, requestStartedAt: Date? = nil) {
+        applyQuota(fresh, requestStartedAt: requestStartedAt)
         if quotaGate.finish() { performQuotaRefresh() }
         else { completeManualChannel(.quota) }   // 排队的手动后续请求接手时不结算旧周期
     }
 
-    func applyQuota(_ fresh: UsageData) {
+    func applyQuota(_ fresh: UsageData, requestStartedAt: Date? = nil) {
+        // 在合并旧值、渲染和手动回执结算之前，按本次实际返回的各个窗口核对。
+        if let requestStartedAt {
+            if fresh.fiveHourError == nil, fresh.fiveHourWarning == nil {
+                reconcilePanelReset(.fiveHour, entry: fresh.fiveHour, requestStartedAt: requestStartedAt)
+            }
+            if fresh.weekError == nil, fresh.weekWarning == nil {
+                reconcilePanelReset(.sevenDay, entry: fresh.week, requestStartedAt: requestStartedAt)
+            }
+        }
         let now = Date()
         let five = GLMFreshness.apply(fresh: fresh.fiveHour, failure: fresh.fiveHourError,
             old: usage.fiveHour, oldLastOK: fiveHourLastOK, oldError: usage.fiveHourError, now: now)

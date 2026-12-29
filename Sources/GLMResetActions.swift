@@ -188,7 +188,8 @@ extension AppDelegate {
                     if outcome.used, attempt.attributable, stillAttributable,
                        let active = self.historyCoordinator?.capture(requestStartedAt: createdAt),
                        active.context == attempt.token.context, active.activation == attempt.token.activation {
-                        self.notePanelReset(type == .week ? .sevenDay : .fiveHour, at: Date())
+                        let tracksHistory = attempt.baseline != nil && attempt.baseline == self.historySnapshot?.state.current?.id
+                        self.notePanelReset(type == .week ? .sevenDay : .fiveHour, at: Date(), tracksHistory: tracksHistory)
                     }
                     if outcome.used && type == .week { self.historyCoordinator?.advanceEpoch(ifCurrent: attempt.token) }
                     self.historyCoordinator?.record(.init(operationHash: operationHash, originalRequestedAt: createdAt,

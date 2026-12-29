@@ -111,7 +111,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     var planLevelLastOK: Date?
     var historyCoordinator: GLMQuotaCycleCoordinator?
     private var historyContext: GLMQuotaHistoryContext?
-    var historySnapshot: GLMQuotaCycleSnapshot?
+    var historySnapshot: GLMQuotaCycleSnapshot? {
+        didSet {
+            reconcilePanelHistory()
+            // 新增轮次可能把固定柱挤出最近一页，先清掉 Esc 使用的会话基准。
+            if historyBrowser.comparisonID != nil {
+                historyBrowser.comparisonID = historyBrowser.visibleComparison(historySnapshot?.state.records ?? [])
+            }
+        }
+    }
     var historyBrowser = GLMQuotaHistoryBrowser()
     var historyExpanded: Bool { panelLayout.expandedSections.contains(.history) }
     weak var historyCanvasForFocus: GLMQuotaHistoryCanvas?
@@ -1024,12 +1032,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     }
 
     func handlePanelEscape() -> Bool {
-        if updateConfirmation != nil {
-            cancelUpdateConfirmation()
-            return true
-        }
         if showingCardSettings {
             if cardSettingsEditor?.cancelDrag() != true { finishCardSettings() }
+            return true
+        }
+        if updateConfirmation != nil {
+            cancelUpdateConfirmation()
             return true
         }
         if showingFailureDetails {
@@ -1129,6 +1137,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     func popoverDidClose(_ notification: Notification) {
         updateConfirmation = nil
         showingCardSettings = false
+        cardSettingsEditor = nil
         showingFailureDetails = false
         returnReadingPosition = nil
         panelPresentedByHover = false

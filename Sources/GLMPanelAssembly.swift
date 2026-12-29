@@ -34,7 +34,10 @@ extension AppDelegate {
         let banner = keepConfirmation ? root.arrangedSubviews.first {
             $0.identifier?.rawValue == "GLMUpdateConfirmation"
         } : nil
-        for view in root.arrangedSubviews where view !== banner {
+        // 设置编辑器只依赖布局和样式。连接、错误和更新状态变化时保留表格、焦点及撤销记录。
+        let keptEditor = s.showingCardSettings && s.design == lastPanelSnapshot?.design
+            && cardSettingsEditor?.layout == s.layout ? cardSettingsEditor : nil
+        for view in root.arrangedSubviews where view !== banner && view !== keptEditor {
             root.removeArrangedSubview(view)
             view.removeFromSuperview()
         }
@@ -56,21 +59,11 @@ extension AppDelegate {
                 addToRoot(card, in: root)
             }
         } else if s.showingCardSettings {
-            // 设置页原位替换内容区：不新增窗口，header/footer 与凭据恢复入口保持公共路径
-            // 修改即时更新内存布局并（非 preview）保存，开关/排序只刷新表格行，不重建整个 editor
-            let editor = GLMCardSettingsView(layout: s.layout, design: s.design,
-                onChange: { [weak self] updated in
-                    guard let self else { return }
-                    self.panelLayout = updated
-                    self.lastPanelSnapshot?.layout = updated
-                    self.lastPanelSnapshot?.structure.tokenExpanded = updated.expandedSections.contains(.usage)
-                    self.lastPanelSnapshot?.structure.dailyExpanded = updated.expandedSections.contains(.daily)
-                    self.lastPanelSnapshot?.structure.historyExpanded = updated.expandedSections.contains(.history)
-                    self.persistPanelLayout()
-                },
-                onDone: { [weak self] in self?.finishCardSettings() })
-            cardSettingsEditor = editor
-            addToRoot(editor, in: root)
+            if keptEditor == nil {
+                let editor = makeCardSettingsEditor(s)
+                cardSettingsEditor = editor
+                addToRoot(editor, in: root)
+            }
         } else {
             cardSettingsEditor = nil
             // 发现新版本时显示更新入口。说明和安装进度在原位置替换它。
@@ -190,6 +183,22 @@ extension AppDelegate {
         reflow?.apply(self, s)
         tracePopover("rebuild")
         }
+    }
+
+    private func makeCardSettingsEditor(_ s: GLMPanelSnapshot) -> GLMCardSettingsView {
+        GLMCardSettingsView(layout: s.layout, design: s.design, onChange: { [weak self] editor in
+            guard let self, self.showingCardSettings, self.cardSettingsEditor === editor else { return }
+            let updated = editor.layout
+            self.panelLayout = updated
+            self.lastPanelSnapshot?.layout = updated
+            self.lastPanelSnapshot?.structure.tokenExpanded = updated.expandedSections.contains(.usage)
+            self.lastPanelSnapshot?.structure.dailyExpanded = updated.expandedSections.contains(.daily)
+            self.lastPanelSnapshot?.structure.historyExpanded = updated.expandedSections.contains(.history)
+            self.persistPanelLayout()
+        }, onDone: { [weak self] editor in
+            guard let self, self.showingCardSettings, self.cardSettingsEditor === editor else { return }
+            self.finishCardSettings()
+        })
     }
 
     /// L2 逐卡增量：无结构变化时只替换内容子快照变化的卡（保留卡片容器与未变卡）、
