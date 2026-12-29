@@ -22,8 +22,13 @@ extension AppDelegate {
               settled(daily.reveal) else { fail("layer or daily chart") }
         checkLayer(layer)
         let valueID = GLMDailyUsageSectionView.valueLabelIdentifier.rawValue
-        if let value = findPanelView(panelRoot, identifier: valueID) as? GLMAnimatedTokenLabel,
-           value.isAnimating || value.stringValue != value.accessibilityValue() { fail("daily reading") }
+        // 流光使用静态富文本，经典读数另有插值时钟。两条路径都必须实际找到图表的读数。
+        guard let value = findPanelView(panelRoot, identifier: valueID) as? NSTextField,
+              !value.stringValue.isEmpty else { fail("missing daily reading") }
+        if !snapshot.isFlow {
+            guard let animated = value as? GLMAnimatedTokenLabel,
+                  !animated.isAnimating, animated.stringValue == animated.accessibilityValue() else { fail("daily reading") }
+        }
         for (role, reading) in [("fiveHour", snapshot.quota.fiveHour), ("sevenDay", snapshot.quota.week)] {
             let label = findPanelView(panelRoot, identifier: "GLMRole.quota.\(role).percent") as? NSTextField
             guard label?.stringValue == reading.percentText, let bar = flowBar(reading.kind),
@@ -34,7 +39,10 @@ extension AppDelegate {
             guard let mark = findPanelView(panelRoot, identifier: "GLMRole.flow.mark") as? GLMFlowMark,
                   settled(mark.reveal) else { fail("brand mark") }
         }
-        if let graph = historyCanvasForFocus, !settled(graph.reveal) { fail("history chart") }
+        if snapshot.displayedCards.contains(.history), snapshot.structure.historyExpanded, !snapshot.history.records.isEmpty {
+            guard let graph = findPanelView(panelRoot, identifier: "GLMRole.history.canvas") as? GLMQuotaHistoryCanvas,
+                  graph === historyCanvasForFocus, settled(graph.reveal) else { fail("history chart") }
+        }
     }
 
     /// 通过真实状态项挂窗。深色用原始预览路径，另一组强制产生挂窗前后的明暗差异。
