@@ -101,7 +101,7 @@ struct GLMFlowReflow {
         if old.design != next.design || old.connection != next.connection
             || old.isSecondaryPage != next.isSecondaryPage || old.showingCardSettings != next.showingCardSettings {
             // 只对落定后的新视图做入场。不抓旧树，不从另一个连接或另一种布局的额度开始插值。
-            app.presentPanelContent()
+            app.animatePanelSwitch()
             return
         }
         if old.accountEmail != next.accountEmail || old.planTier != next.planTier {
@@ -270,12 +270,17 @@ struct GLMFlowReflow {
 }
 
 extension AppDelegate {
-    /// 主窗口和假数据预览共用。先落实命中、焦点及滚动位置，再分层展示当前可见内容。
-    func presentPanelContent() {
-        let motion = GLMFlowMotion.self
+    /// 开窗只恢复正在进行的刷新和更新指示，卡片、读数、图表和标志直接显示最终状态。
+    func syncPanelIndicators() {
         let refresh = findPanelView(panelFooterSlot, identifier: "GLMRole.footer.refresh") as? GLMIconAction
         refresh?.syncBusyIndicator()
         (panelRoot.arrangedSubviews.first as? UpdateProgressRowView)?.sync()
+    }
+
+    /// 仅在已打开的面板内切换样式、连接或页面时分层展示新内容。
+    fileprivate func animatePanelSwitch() {
+        syncPanelIndicators()
+        let motion = GLMFlowMotion.self
         guard motion.allowed(panelController.view) else { return }
         motion.enter(panelHeaderSlot, opacity: 0.52)
         motion.enter(panelFooterSlot, opacity: 0.60, delay: motion.stagger * 2)

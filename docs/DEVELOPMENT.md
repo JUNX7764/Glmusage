@@ -46,9 +46,10 @@
 - **换日**　首个跨日刷新会重新拉取自然日窗口。旧日发起的在途模型与工具响应不能更新新日成功时间。统计未更新前保留旧读数并标注过期。重建图表时，手选日期按日期保留，未选择或已滚出范围时跟随最新一天。缓存读数缺失、为负、超过总输入时不计入缓存命中率，独立有效的速度样本保留。
 - **面板几何**　流光和经典共用 330pt 内容宽度，窄预览为 280pt。高度上限取弹层实际所在屏幕可用高度的 85%，超出后纵向滚动。重新打开时按当前屏幕校正上限。周期说明优先压缩，完整信息保留在悬停提示和辅助功能中。`--preview-flow-test --preview-quota-history --preview-quota-history-state=normal` 验证长说明、柱间移动、选中后重新展开和切换样式时宽度稳定。
 - **流光额度条**　`ExplorerQuotaBarMetrics` 统一概览和明细的尺寸。左右各留 21pt，5 小时与 7 天轨道分别高 7pt 和 6pt，端头为半圆。刻度点直径 3.2pt，与参考线保持 1pt 间距。参考线在 22pt 透明画布内居中，外框为 4×16pt，深色描边 1pt，白色内芯为 2×14pt。悬停或聚焦时，底部 2pt 高的圆头差值线与参考线相隔 1pt。`--self-test` 覆盖端点、描边与经典版隔离，`--preview-flow-test` 核对实际布局。
-- **面板动效**　经典与流光使用同一个 `GLMFlowMotion.speed = 0.75`。原时长除以速度，交互、内容、位移、反光分别约 167、247、327、647 ms。仅调整视觉时间，保持悬停意图、刷新忙碌阈值和业务回执时间不变。新布局、键盘焦点和命中先就位，再分层淡入。排序行、按钮和图表画布固定，统计周期只有下划线移动。切换连接直接展示新数据，只有同一连接、同一额度窗口的有效余额才从当前屏幕值过渡。
-- **图表与可访问性**　`GLMPlotReveal` 仅在可见图表入场时驱动局部重绘。选择柱子立即结束入场，缺失值始终留空。关闭面板、控件离窗或启用减少动态效果后停止。高对比度下关闭流光光晕，降低透明度使用纯色，二者都保留不透明文字。明细与刷新按钮按字形边界和图标对齐矩形成组居中，忙碌时按进度指示器实际宽度预留。
-- **额度与交互隔离**　`GLMFlowQuotaID` 核对套餐连接代次、窗口种类、积分上限、官方重置时刻、官方原始等级（去首尾空白并统一大小写）以及周历史的当前周期 ID。等级展示映射、邮箱和订阅文案只供展示。已归属的周卡持续隔离原窗口，直到历史确认换轮且面板收到对应的新额度。180 秒只限制两次候选采样之间的间隔。5 小时卡独立核对，不影响周额度。仅两端都新鲜、可验证的同一窗口允许衔接进度，过期、缺失和换连接立即替换。固定差值只在本次打开有效。流光手动收起时内容淡出约 167 ms，再次点击、外部关闭或离开当前面板会取消这次延迟操作。同轮自动刷新仅更新读数和进度。打开面板、手动刷新确认 5 小时额度变化或确认换轮时，液滴可短暂反光。周回顾的比较基准仅在浏览状态中保存，滚出可见页时立即清除，不写入历史。日图的 7 天模式截取原有 30 天日桶的末 7 天，选中位置仍映射回完整序列。换日后超出可见范围的选中日和基准日会清除。
+- **打开面板**　经典和流光在点击、悬停和重开时，首帧直接显示当前读数、完整柱图和静态标志。挂窗后同步校正材质和阅读位置，后续相同的外观通知不再触发淡入。独立预览与弹层都调用 `syncPanelIndicators()` 恢复正在进行的刷新和更新指示。
+- **交互动效**　经典与流光使用同一个 `GLMFlowMotion.speed = 0.75`。原时长除以速度，交互、内容、位移、反光分别约 167、247、327、647 ms。仅调整视觉时间，保持悬停意图、刷新忙碌阈值和业务回执时间不变。面板内切换样式、连接或页面时，先落实布局、键盘焦点和命中，再由 `animatePanelSwitch()` 分层显示新内容。排序行、按钮和图表画布固定，统计周期只有下划线移动。切换连接直接展示新数据，只有同一连接、同一额度窗口的有效余额才从当前屏幕值过渡。
+- **图表与可访问性**　切换页面、展开图表或更改显示范围时，`GLMPlotReveal` 仅驱动可见画布的局部重绘。选择柱子立即显示最终高度，缺失值始终留空。关闭面板、控件离窗或启用减少动态效果后停止。高对比度下关闭流光光晕，降低透明度使用纯色，二者都保留不透明文字。明细与刷新按钮按字形边界和图标对齐矩形成组居中，忙碌时按进度指示器实际宽度预留。
+- **额度与交互隔离**　`GLMFlowQuotaID` 核对套餐连接代次、窗口种类、积分上限、官方重置时刻、官方原始等级（去首尾空白并统一大小写）以及周历史的当前周期 ID。等级展示映射、邮箱和订阅文案只供展示。已归属的周卡持续隔离原窗口，直到历史确认换轮且面板收到对应的新额度。180 秒只限制两次候选采样之间的间隔。5 小时卡独立核对，不影响周额度。仅两端都新鲜、可验证的同一窗口允许衔接进度，过期、缺失和换连接立即替换。固定差值只在本次打开有效。流光手动收起时内容淡出约 167 ms，再次点击、外部关闭或离开当前面板会取消这次延迟操作。同轮自动刷新仅更新读数和进度。切回流光、从卡片设置返回、手动刷新确认 5 小时额度变化或确认换轮时，流光标志可短暂反光。周回顾的比较基准仅在浏览状态中保存，滚出可见页时立即清除，不写入历史。日图的 7 天模式截取原有 30 天日桶的末 7 天，选中位置仍映射回完整序列。换日后超出可见范围的选中日和基准日会清除。
 - **订阅**：通过 `/api/biz/subscription/list` 获取有效套餐与到期时间；明确无有效订阅时清除旧套餐数据，普通失败保留旧值并提示。
 - **重置卡**：通过 ZCode `/api/v1/coding-plan/reset/status` 查询 5 小时卡和周卡。手动使用走 `/reset/use`，必须由用户点击并二次确认；只有 code 为 0 且 data.used 为 JSON 布尔值 true 才确认成功。卡片列表绑定 ZCode 登录态，确认前后检查账号。发送前加锁并原子保存未决请求，失败即停止。非 HTTP 200、缺失状态或成功数据不完整时保留原请求。同一卡型未决记录满七天、创建时间在未来、原请求标识无效或跨类型重复、缺少归属或账号不符时阻止发送。直接登录和关联账号分别按同源标识做域隔离散列，身份未知时仅允许原进程同会话重试。历史归因单独校验。
 - **临期提醒**  两种卡按到期时间合排。只对有效且读取成功的数据提醒。72 小时内到期的卡达到两张时自动展开，手动收起仍显示最早到期的一张。刷新保留本次选择，重开面板重新判断。≤24 小时显示红色倒计时和菜单栏票券，≤1 小时显示整分钟，少于 60 秒明确提示。过期时剔除。确认用卡后暂停这一卡种的提醒和再次使用，等待同会话、用卡后发起的库存读取成功。3 秒后补查额度，通道占用时合并为一次后续查询。旧响应不能恢复提醒。无系统通知或额外网络轮询。
@@ -88,8 +89,10 @@ app=./GlmUsage.app/Contents/MacOS/GlmUsage
 "$app" --preview-flow-test --preview-email --preview-quota-pace --preview-quota-history --preview-quota-history-state=normal
 "$app" --preview-flow-continuity-test --preview-email --preview-quota-history --preview-quota-history-state=normal
 "$app" --preview-flow-motion-test --preview-email --preview-quota-history --preview-quota-history-state=normal --preview-flow-value=66
-"$app" --preview-flow-open-test --preview-dark --preview-narrow
-"$app" --preview-flow-open-test --preview-classic
+"$app" --preview-flow-open-test --preview-email
+"$app" --preview-flow-open-test --preview-classic --preview-quota-history --preview-quota-history-state=normal
+"$app" --preview-flow-open-test --preview-dark --preview-narrow --preview-background=liquidGlass
+"$app" --preview-flow-open-test --preview-classic --preview-dark --preview-narrow --preview-background=liquidGlass
 "$app" --preview-flow-test --preview-dark --preview-narrow --preview-email --preview-email-long --preview-background=liquidGlass
 "$app" --preview-flow-value=66 --preview-email --preview-email-zcode --preview-screenshot .tmp/flow.png
 "$app" --preview-flow-value=45 --preview-flow-gap --preview-screenshot .tmp/flow-gap.png  # 截图时模拟悬停 5 小时额度条
@@ -101,9 +104,9 @@ app=./GlmUsage.app/Contents/MacOS/GlmUsage
 
 `--preview-flow-motion-test` 用独立假数据窗口依次验证流光与经典。检查按钮像素边界、中文辅助标签和展开状态、连续操作命中与反转角度、日图同列移动和跨列选择、额度填充与高光各自的结束时机、换连接、刷新受理与忙碌、排序、减少动态效果与清理。可追加 `--preview-dark --preview-narrow --preview-background=liquidGlass` 做暗色窄屏验证。
 
-回归从 Core Animation 呈现层读取卡片错峰、按压回弹、周期指示线和卡片下沿的中间位置，检查反向操作能否接上当前帧。流光在概览与明细间只传递同源图表和标志的起始时刻，实测每日图进度及玻璃珠点的像素变化。加 `--preview-motion-frames` 会在 `$TMPDIR` 中保存带进程号的 AppKit 位图，依次查看 `gather`、`ripple`、`trail`、`glint` 和 `settled`。位图只覆盖原生画布，按钮、卡片光影等合成层请对照测试日志。关闭清理由测试窗口调用实际的 `popoverWillClose` 回调验证，真实弹层和键盘另跑 `--preview-flow-test`。
+回归通过退出卡片设置和切换样式触发过渡，从 Core Animation 呈现层读取卡片错峰、按压回弹、周期指示线和卡片下沿的中间位置，检查反向操作能否接上当前帧。峰谷卡和每日图同时折叠时，检查第二条光线独立反转，切换账号、来源或材质后两条旧光线均清除。流光在概览与明细间只传递同源图表和标志的起始时刻，实测每日图进度及玻璃珠点的像素变化。加 `--preview-motion-frames` 会在 `$TMPDIR` 中保存带进程号的 AppKit 位图，依次查看 `gather`、`ripple`、`trail`、`glint` 和 `settled`。位图只覆盖原生画布，按钮、卡片光影等合成层请对照测试日志。关闭清理由测试窗口调用实际的 `popoverWillClose` 回调验证，真实弹层和键盘另跑 `--preview-flow-test`。
 
-`--preview-flow-open-test` 用真实状态项检查 Popover 首次打开时的外观、额度入场和异步回调后的视图身份。加 `--preview-dark` 验证深色预览，省略时仅在测试弹层上指定与挂窗前相反的外观。两种情况均可加 `--preview-classic` 验证经典。
+`--preview-flow-open-test` 用真实状态项依次走点击、悬停控制器的打开回调和点击重开，每次均关闭实际 Popover。在首帧和 120 ms 后检查两条额度与百分比、每日图、可用的周回顾图和流光标志均已到位，整棵面板没有自定义动画或临时装饰层，异步外观通知也未替换额度卡。加 `--preview-dark` 验证深色预览，省略时仅在测试弹层上指定与挂窗前相反的外观。两种情况均可加 `--preview-classic` 验证经典。悬停驻留、移出收起和点击固定的时序另跑 `--preview-hover-test`。
 
 `--preview-flow-value=0…100` 仅改变预览夹具。可追加 `--preview-flow-week-low`、`--preview-flow-peak`、`--preview-flow-expanded`（搭配明细）或既有故障、过期和缺口参数。交互回归必须取得实际键盘焦点。流光测试额外核对两行菜单栏位图、固定与解锁、连续刷新中断、换连接、重置边界、减少动态效果、单项失败重试入口、高光中止、快速开合、调序还原、日图切换和周回顾百分点比较。检查日图原位展开、基准日期保留、刷新按分区替换、重置卡预览禁用、布局隔离、滚动、材质及系统回退。回归还检查明细折叠和隐藏后概览仍可用 Tab 进入每日图、空态和恢复时高度一致，以及明细全部隐藏后能返回概览。
 

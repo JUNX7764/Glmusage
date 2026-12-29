@@ -209,7 +209,7 @@ extension AppDelegate {
             buildPanel(with: new)
             return
         }
-        // 首次挂窗由 openPanel 统一恢复阅读位置并播放入场，不能再排一次旧位置恢复或材质过渡。
+        // 挂窗时由 openPanel 统一恢复阅读位置，材质校正不触发过渡或二次滚动。
         let reflow = opening ? nil : GLMFlowReflow(self, to: new)
         let savedPosition = opening ? nil : positionForLayout(next: new)
         let savedFocus = capturePanelFocus()

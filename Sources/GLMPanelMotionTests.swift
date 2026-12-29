@@ -1,38 +1,82 @@
 import AppKit
 
 extension AppDelegate {
-    /// 通过真实状态项首次挂窗。深色用原始预览路径，另一组强制产生挂窗前后的明暗差异。
+    /// 图层动画和画布时钟分别检查。即使还没到错峰启动时间，也不能留下延迟播放的任务。
+    private func checkStaticPanel(_ phase: String) {
+        func fail(_ reason: String) -> Never {
+            fputs("GLM open: FAIL \(panelDesign) \(phase) \(reason)\n", stderr)
+            exit(1)
+        }
+        func checkLayer(_ layer: CALayer) {
+            if let key = layer.animationKeys()?.first(where: { $0.hasPrefix(GLMFlowMotion.prefix) }) {
+                fail("active \(key) on \(String(describing: layer.delegate))")
+            }
+            if let name = layer.name, name.hasPrefix(GLMFlowMotion.temporary) { fail("decoration \(name)") }
+            for child in layer.sublayers ?? [] { checkLayer(child) }
+        }
+        func settled(_ reveal: GLMPlotReveal) -> Bool {
+            reveal.startedAt == nil && reveal.progress == 1
+        }
+        guard let layer = panelController.view.layer, let snapshot = lastPanelSnapshot,
+              let daily = findPanelView(panelRoot, identifier: "GLMRole.daily.canvas") as? GLMDailyChartCanvas,
+              settled(daily.reveal) else { fail("layer or daily chart") }
+        checkLayer(layer)
+        let valueID = GLMDailyUsageSectionView.valueLabelIdentifier.rawValue
+        if let value = findPanelView(panelRoot, identifier: valueID) as? GLMAnimatedTokenLabel,
+           value.isAnimating || value.stringValue != value.accessibilityValue() { fail("daily reading") }
+        for (role, reading) in [("fiveHour", snapshot.quota.fiveHour), ("sevenDay", snapshot.quota.week)] {
+            let label = findPanelView(panelRoot, identifier: "GLMRole.quota.\(role).percent") as? NSTextField
+            guard label?.stringValue == reading.percentText, let bar = flowBar(reading.kind),
+                  !bar.animatingFill, settled(bar.reveal),
+                  bar.displayedRemaining == reading.barFill.map({ Double($0) / 200 }) else { fail(role) }
+        }
+        if snapshot.hasFlowQuotaHeader {
+            guard let mark = findPanelView(panelRoot, identifier: "GLMRole.flow.mark") as? GLMFlowMark,
+                  settled(mark.reveal) else { fail("brand mark") }
+        }
+        if let graph = historyCanvasForFocus, !settled(graph.reveal) { fail("history chart") }
+    }
+
+    /// 通过真实状态项挂窗。深色用原始预览路径，另一组强制产生挂窗前后的明暗差异。
     func testPanelOpening() {
         func fail(_ reason: String) -> Never { fputs("GLM open: FAIL \(reason)\n", stderr); exit(1) }
-        guard preview, previewPopover, !popover.isShown, historyCoordinator == nil else { fail("fixture") }
+        guard preview, previewPopover, !popover.isShown, !popover.animates,
+              historyCoordinator == nil, let hover = panelHoverController else { fail("fixture") }
         let detachedDark = currentPanelMaterial().dark
         let previewDark = CommandLine.arguments.contains("--preview-dark")
         if !previewDark {
             popover.appearance = NSAppearance(named: detachedDark ? .aqua : .darkAqua)
             guard currentPanelMaterial().dark == detachedDark else { fail("appearance changed before show") }
         }
-        togglePanel()
-        let material = currentPanelMaterial()
-        guard popover.isShown, panelController.view.window?.isVisible == true, material.dark == (previewDark || !detachedDark),
-              lastPanelSnapshot?.material == material, panelMaterialVeil.material == material,
-              let bar = flowBar(.fiveHour), !bar.visibleRect.isEmpty,
-              let percent = findPanelView(panelRoot, identifier: "GLMRole.quota.fiveHour.percent") else {
-            fail("initial appearance or quota")
-        }
-        let moving = !GLMFlowMotion.reduced
-        guard (bar.reveal.progress < 1) == moving,
-              (percent.layer?.animation(forKey: GLMFlowMotion.prefix + "position") != nil) == moving,
-              panelRoot.layer?.animation(forKey: GLMFlowMotion.prefix + "opacity") == nil else {
-            fail("missing entrance or overlapping material transition")
-        }
-        // 让挂窗触发的异步外观通知执行，验证同一张额度卡仍在播放。
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) {
-            guard self.popover.isShown, self.currentPanelMaterial() == material,
-                  self.flowBar(.fiveHour) === bar, (bar.reveal.progress < 1) == moving else {
-                fail("interrupted entrance")
+        func verify(_ phase: String, byHover: Bool = false, next: @escaping () -> Void) {
+            guard !popover.isShown else { fail("\(phase) previous popover still visible") }
+            if byHover { hover.performShow() } else { togglePanel() }
+            let material = currentPanelMaterial()
+            guard popover.isShown, panelPresentedByHover == byHover, panelController.view.window?.isVisible == true,
+                  material.dark == (previewDark || !detachedDark), lastPanelSnapshot?.material == material,
+                  panelMaterialVeil.material == material, let bar = flowBar(.fiveHour), !bar.visibleRect.isEmpty else {
+                fail("\(phase) initial appearance or quota")
             }
-            print("GLM open: PASS \(self.panelDesign) \(self.panelContentWidth)pt dark=\(detachedDark)->\(material.dark) quota=\(bar.reveal.progress)")
-            exit(0)
+            checkStaticPanel("\(phase) first frame")
+            // 挂窗后的主队列外观通知执行完毕，额度卡仍须是同一实例，且没有启动任何入场时钟。
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) {
+                guard self.popover.isShown else { fail("\(phase) popover closed before deferred sample") }
+                guard self.currentPanelMaterial() == material else { fail("\(phase) appearance changed") }
+                guard self.flowBar(.fiveHour) === bar else { fail("\(phase) quota card replaced") }
+                self.checkStaticPanel("\(phase) deferred")
+                print("GLM \(phase) static: first + 120ms dark=\(detachedDark)->\(material.dark) quota=\(bar.reveal.progress)")
+                self.popover.performClose(nil)
+                DispatchQueue.main.async(execute: next)
+            }
+        }
+        verify("click") {
+            verify("hover", byHover: true) {
+                verify("reopen") {
+                    guard !self.popover.isShown else { fail("close") }
+                    print("GLM open: PASS \(self.panelDesign) \(self.panelContentWidth)pt click, hover, reopen")
+                    exit(0)
+                }
+            }
         }
     }
 
@@ -195,19 +239,27 @@ extension AppDelegate {
             GLMFlowMotion.$suppressMotion.withValue(true) { applyPanelSnapshot(overview) }
             print("GLM parallel folds: PASS (second edge reversed, account, source, material, unrelated layer)")
         }
+        func returnFromSettings() {
+            showCardSettings()
+            check(cardSettingsEditor != nil, "settings entry")
+            finishCardSettings()
+            check(!showingCardSettings, "settings exit")
+        }
+        checkStaticPanel("preview window")
+        check(motion.speed == 0.75, "interaction speed")
         for design in [GLMPanelDesign.flow, .classic] {
             if design != panelDesign {
                 let item = NSMenuItem()
                 item.representedObject = design.rawValue
                 selectDesign(item)
             } else {
-                presentPanelContent()
+                returnFromSettings()
             }
             check(panelDesign == design, "design switch")
             guard let card = panelCardView(.quota) else { fail("missing quota") }
             if !motion.solid && !motion.increasedContrast {
                 check(active(card.content, "opacity") == moving && active(panelFooterSlot, "opacity") == moving,
-                      "opening layer sequence")
+                      "page transition layers")
             }
             var daily = chart()
             check((daily.reveal.progress < 1) == moving && (bar().reveal.progress < 1) == moving, "plot entrance")
@@ -219,10 +271,13 @@ extension AppDelegate {
             wait(motion.glint)
             check(daily.reveal.progress == 1 && bar().reveal.progress == 1, "reveal did not finish")
             frame("settled")
-            let mark: GLMFlowMark? = findPanelView(root, identifier: "GLMRole.flow.mark") as? GLMFlowMark
-            if lighting, let lower = panelCardView(.daily) {
-                let still = mark.map(bitmap)
-                presentPanelContent()
+            if lighting {
+                let still = (findPanelView(root, identifier: "GLMRole.flow.mark") as? GLMFlowMark).map(bitmap)
+                returnFromSettings()
+                // 返回主页会换树，取新卡片验证按序过渡、标志像素和概览/明细间的时钟交接。
+                guard let card = panelCardView(.quota), let lower = panelCardView(.daily) else { fail("missing cards") }
+                daily = chart()
+                let mark = findPanelView(root, identifier: "GLMRole.flow.mark") as? GLMFlowMark
                 wait(0.055)
                 guard let front = depth(card)?.presentation(), let back = depth(lower)?.presentation() else {
                     fail("missing depth presentation")
@@ -240,13 +295,13 @@ extension AppDelegate {
                     let chartStart = daily.reveal.startedAt
                     let quotaStart = bar().reveal.startedAt
                     let reading = daily.reveal.progress
-                    check(chartStart != nil && quotaStart != nil, "missing opening clocks")
+                    check(chartStart != nil && quotaStart != nil, "missing page transition clocks")
                     toggleFlowDetails()
                     let live: GLMFlowMark = view("GLMRole.flow.mark")
                     check(live !== mark && !mark.isIlluminated && live.reveal.startedAt == start
                           && chart().reveal.startedAt == chartStart && chart().reveal.progress >= reading
                           && bar().reveal.startedAt == quotaStart,
-                          "shared opening time")
+                          "shared page transition time")
                     wait(0.065)
                     let edge = foldFrame(.daily)
                     toggleFlowDetails()
@@ -419,6 +474,10 @@ extension AppDelegate {
             check(button(refresh).isEnabled && active(button(refresh), "borderColor") == moving, "receipt")
             check(lastPanelSnapshot?.quota.fiveHour.emphasized == true && bar().animatingFill == moving
                   && (bar().reveal.progress < 1) == moving, "receipt should start fill and glint together")
+            if design == .flow {
+                let mark: GLMFlowMark = view("GLMRole.flow.mark")
+                check(mark.isIlluminated == (moving && !motion.increasedContrast), "refresh mark")
+            }
             wait(motion.geometry + 0.07)
             print("GLM receipt fill=\(bar().displayedRemaining ?? -1) glint=\(bar().reveal.progress)")
             check(!bar().animatingFill && bar().displayedRemaining == 0.59
@@ -472,7 +531,7 @@ extension AppDelegate {
             if let quota = panelCardView(.quota) { quota.scrollToVisible(quota.bounds) }
             motion.cancel(in: root)
             GLMFlowMotion.$suppressMotion.withValue(true) {
-                presentPanelContent()
+                returnFromSettings()
                 if design == .flow {
                     toggleFlowDetails()
                     toggleFlowDetails()
@@ -488,14 +547,13 @@ extension AppDelegate {
                       && !active(panelHeaderSlot, "opacity") && !active(button(refresh), "borderWidth"), "reduced motion")
                 change(0.66)
             }
-            presentPanelContent()
+            returnFromSettings()
+            check((bar().reveal.progress < 1) == moving, "missing transition before close")
             popoverWillClose(Notification(name: NSPopover.willCloseNotification))
             let stopped = findPanelView(root, identifier: "GLMRole.flow.mark") as? GLMFlowMark
             check(stopped?.isIlluminated != true && folds().isEmpty && panelCardView(.quota).flatMap(depth) == nil
                   && bar().reveal.progress == 1, "close cleanup")
-            presentPanelContent()
-            check((bar().reveal.progress < 1) == moving && (!lighting || stopped?.isIlluminated != false), "reopen")
-            motion.cancel(in: root)
+            wait(0.12)
             check(chart().reveal.progress == 1 && bar().reveal.progress == 1 && !active(panelHeaderSlot, "opacity"),
                   "motion cleanup")
             print("GLM motion: PASS \(design) \(panelContentWidth)pt \(backgroundStyle) active=\(moving)")

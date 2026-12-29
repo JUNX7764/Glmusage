@@ -388,7 +388,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
                 previewWindow?.center()
                 previewWindow?.makeKeyAndOrderFront(nil)
                 NSApp.activate(ignoringOtherApps: true)
-                presentPanelContent()
+                applyBackgroundStyle(opening: true)
+                syncPanelIndicators()
             }
             if GLMPreviewMode.current.autoOpen {
                 whenPreviewAnchorReady { [weak self] in
@@ -976,7 +977,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         if let button = statusItem.button {
             popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
             if popover.isShown {
-                // 挂窗后才知道实际外观。先落定材质，避免异步外观回调替换刚开始入场的卡片。
+                // 挂窗后同步落定实际材质，后续相同的外观通知无需重排或淡入。
                 applyBackgroundStyle(opening: true)
                 syncShownPanelHeight()
                 // 打开时避免 AppKit 默认聚焦标题按钮，按 Tab 后再进入控件。
@@ -986,7 +987,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
                 // 窗口已出现且关闭期重建不再恢复旧 Y；同步落定本次打开唯一的滚动决策。
                 // 不依赖 main queue 的下次调度，避免快速重开时锚点尚未恢复就被读取。
                 restorePanelReadingPosition(byHover ? nil : savedPanelReadingPosition)
-                presentPanelContent()
+                syncPanelIndicators()
             }
         }
         tracePopover(byHover ? "hover-open" : "open")
