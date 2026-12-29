@@ -28,7 +28,16 @@ extension AppDelegate {
         let savedPosition = positionForLayout(next: s)
         if !s.showingFailureDetails { showingFailureDetails = false }
         let root = panelRoot
-        for view in root.arrangedSubviews { root.removeArrangedSubview(view); view.removeFromSuperview() }
+        // 确认内容未变时让 NSTextView 留在原窗口中，保留滚动、文本选择和焦点。
+        let keepConfirmation = s.updateConfirmation != nil && s.updateConfirmation == lastPanelSnapshot?.updateConfirmation
+            && !s.isSecondaryPage && !s.updateProgressActive
+        let banner = keepConfirmation ? root.arrangedSubviews.first {
+            $0.identifier?.rawValue == "GLMUpdateConfirmation"
+        } : nil
+        for view in root.arrangedSubviews where view !== banner {
+            root.removeArrangedSubview(view)
+            view.removeFromSuperview()
+        }
         root.orientation = .vertical; root.alignment = .centerX
         root.spacing = s.continuousBody ? 0 : 8
         root.edgeInsets = s.continuousBody ? NSEdgeInsets() : NSEdgeInsets(top: 8, left: 16, bottom: 8, right: 16)
@@ -66,8 +75,11 @@ extension AppDelegate {
             cardSettingsEditor = nil
             // 发现新版本时显示更新入口。说明和安装进度在原位置替换它。
             if s.updateProgressActive { addToRoot(UpdateProgressRowView(), in: root) }
-            else if let confirmation = s.updateConfirmation { addToRoot(makeUpdateConfirmation(tag: confirmation.tag, notes: confirmation.notes, width: panelContentWidth - 32), in: root) }
-            else if s.updateButtonVisible {
+            else if let confirmation = s.updateConfirmation {
+                if banner == nil {
+                    addToRoot(makeUpdateConfirmation(tag: confirmation.tag, notes: confirmation.notes, width: panelContentWidth - 32), in: root)
+                }
+            } else if s.updateButtonVisible {
                 let update = panelButton("⬆ 新版本可用，点击更新", #selector(onUpdateApp), prominent: true)
                 update.identifier = .init("GLMRole.update.available")
                 update.setAccessibilityLabel("新版本可用，点击查看更新说明")
@@ -372,6 +384,11 @@ extension AppDelegate {
         if readingOtherPage && !enteringOtherPage {
             defer { returnReadingPosition = nil }
             return returnReadingPosition
+        }
+        if previous.updateConfirmation != nil, next.updateConfirmation != nil,
+           let banner = panelRoot.arrangedSubviews.first,
+           panelScroll.contentView.bounds.minY < GLMPanelReadingPosition.top(of: banner, in: panelRoot) + banner.frame.height {
+            return GLMPanelReadingPosition(cardID: nil, distance: 0, scrollY: panelScroll.contentView.bounds.minY)
         }
         if !previous.isSecondaryPage, !next.isSecondaryPage, previous.flowSummary != next.flowSummary {
             return GLMPanelReadingPosition(cardID: nil, distance: 0, scrollY: 0)
@@ -943,9 +960,11 @@ extension AppDelegate {
                                          graphic: s.isFlow ? .history(s.history) : nil)
         addCardContent(historyHeader, to: card)
         if s.structure.historyExpanded {
+            let connection = s.connection
             let historyView = GLMQuotaHistorySectionView(records: s.history.records, browser: s.history.browser,
-                accent: s.isFlow ? GLMFlowPalette.accent : GLMPeakTint.accent, pending: s.history.pending, status: s.history.status, flow: s.isFlow) { [weak self] browser, needsRebuild in
-                guard let self = self else { return }
+                accent: s.isFlow ? GLMFlowPalette.accent : GLMPeakTint.accent, pending: s.history.pending, status: s.history.status, flow: s.isFlow) { [weak self, weak card] browser, needsRebuild in
+                guard let self, let card, self.panelCardView(.history) === card,
+                      self.planConnectionGeneration == connection else { return }
                 self.historyBrowser = browser
                 if needsRebuild {
                     self.rebuildPanel()
@@ -1264,6 +1283,12 @@ extension AppDelegate {
         let updatedAt: NSTextField
         if s.isFlow && s.refreshBusy {
             updatedAt = panelLabel("正在刷新…", size: 11, color: .secondaryLabelColor)
+        } else if s.updateConfirmation != nil, let summary = s.failureSummary {
+            updatedAt = panelLabel("\(summary.items.count) 项未更新", size: 11, color: .systemRed)
+            updatedAt.toolTip = summary.details
+        } else if s.updateConfirmation != nil, let failure = s.flowFailure {
+            updatedAt = panelLabel(failure.category + "未更新", size: 11, color: .systemRed)
+            updatedAt.toolTip = failure.error + " · 最后成功 " + (failure.lastSuccess ?? "从未")
         } else if let errorLine = s.quotaFailure {
             updatedAt = panelLabel("刷新失败", size: 11, color: .systemRed)
             updatedAt.toolTip = errorLine

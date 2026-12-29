@@ -185,6 +185,11 @@ extension AppDelegate {
                     let current = CredStore.loadPlanCredentialTyped()
                     self.bindPlanCredential(current)
                     let stillAttributable = current.key.map { attempt.token.context.mayAttributeReset(planCredential: $0, resetCredential: maas) } ?? false
+                    if outcome.used, attempt.attributable, stillAttributable,
+                       let active = self.historyCoordinator?.capture(requestStartedAt: createdAt),
+                       active.context == attempt.token.context, active.activation == attempt.token.activation {
+                        self.notePanelReset(type == .week ? .sevenDay : .fiveHour, at: Date())
+                    }
                     if outcome.used && type == .week { self.historyCoordinator?.advanceEpoch(ifCurrent: attempt.token) }
                     self.historyCoordinator?.record(.init(operationHash: operationHash, originalRequestedAt: createdAt,
                         responseAt: Date(), isWeek: type == .week, result: GLMHistoryAdapter.operationResult(outcome),

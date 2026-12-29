@@ -32,6 +32,7 @@ final class GLMQuotaHistoryCanvas: NSView {
     var records: [GLMQuotaCycleRecord] = []
     var selected: UUID?
     var hover: UUID?
+    var activeID: UUID? { hover ?? selected }
     var flow = false
     var comparisonID: UUID?
     var onCancelComparison: (() -> Void)?
@@ -40,7 +41,7 @@ final class GLMQuotaHistoryCanvas: NSView {
     private func moveGuide(animated: Bool) {
         guard flow else { return }
         let frames = GLMQuotaHistoryGeometry.columns(width: bounds.width, height: bounds.height, count: records.count)
-        let frame = records.firstIndex { $0.id == (hover ?? selected) }.map { frames[$0].insetBy(dx: 2, dy: 0) }
+        let frame = records.firstIndex { $0.id == activeID }.map { frames[$0].insetBy(dx: 2, dy: 0) }
         let contrast = NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast
         guide.move(in: self, to: frame, color: accent.withAlphaComponent(contrast ? 0.20 : 0.10), animated: animated)
     }
@@ -104,8 +105,8 @@ final class GLMQuotaHistoryCanvas: NSView {
         } else { super.keyDown(with: event) }
     }
     override func accessibilityPerformPress() -> Bool {
-        guard flow, let selected else { return false }
-        onClick?(selected)
+        guard flow, window != nil, let activeID, let onClick else { return false }
+        onClick(activeID)
         return true
     }
     override func draw(_ dirtyRect: NSRect) {
@@ -116,7 +117,7 @@ final class GLMQuotaHistoryCanvas: NSView {
             .foregroundColor: NSColor.labelColor]
         ("100%" as NSString).draw(at: NSPoint(x: 0, y: bounds.height - 13), withAttributes: labelAttributes)
         for (i, rect) in frames.enumerated() {
-            let record = records[i], highlighted = (hover ?? selected) == record.id
+            let record = records[i], highlighted = activeID == record.id
             let baseline = GLMQuotaHistoryGeometry.plotBaseline
             let pinned = flow && record.id == comparisonID
             if pinned {
@@ -246,9 +247,9 @@ final class GLMQuotaHistorySectionView: NSStackView {
         firstLine.widthAnchor.constraint(equalTo: widthAnchor).isActive = true
         firstLine.heightAnchor.constraint(equalToConstant: 14).isActive = true
         show(canvas.selected, pending: pending, status: status)
-        canvas.onHover = { [weak self] id in
+        canvas.onHover = { [weak self] _ in
             guard let self else { return }
-            self.show(id ?? self.canvas.selected, pending: pending, status: status)
+            self.show(self.canvas.activeID, pending: pending, status: status)
         }
         canvas.onClick = { [weak self] id in
             guard let self else { return }
@@ -268,12 +269,13 @@ final class GLMQuotaHistorySectionView: NSStackView {
             self.browser.comparisonID = nil
             self.canvas.comparisonID = nil
             self.canvas.updateHighlight()
-            self.show(self.canvas.hover ?? self.canvas.selected, pending: pending, status: status)
+            self.show(self.canvas.activeID, pending: pending, status: status)
             self.changed(self.browser, false)
         }
         canvas.onArrow = { [weak self] direction in
             guard let self else { return }
             let oldRange = self.browser.visibleRange(self.records)
+            if flow, let active = self.canvas.activeID { self.browser.select(active) }
             self.browser.move(direction, records: self.records)
             let changedPage = oldRange != self.browser.visibleRange(self.records)
             self.canvas.hover = nil

@@ -133,6 +133,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
 
     private func clearPlanDisplay() {
         planConnectionGeneration &+= 1
+        panelResets.removeAll()
         invalidateManualRefreshSession()
         planDisplayOwner = nil
         usageScope = nil
@@ -148,6 +149,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         subscriptionLastOK = nil; planLevelLastOK = nil
     }
     func bindPlanCredential(_ credential: CredStore.TypedPlanCredential) {
+        let generation = planConnectionGeneration
         let context = credential.context
         if let key = credential.key {
             // 有账号分区时 OAuth 续期仍是同一连接。无法证明账号时，保守地按本次凭据隔离。
@@ -161,6 +163,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             usage.accountEmail = nil; usage.accountEmailIsZCode = false
         }
         bindHistoryContext(context)
+        // 慢项回调也可能先发现连接切换，不等其余网络请求结束才清除旧账号视图。
+        if panelConfigured, generation != planConnectionGeneration { rebuildPanel() }
     }
     var dailyLastOK: Date?
     // 每日图选中日与固定基准日（仅本次面板会话；重建按自然日恢复，不写历史/偏好）
@@ -190,6 +194,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     var flowDetails = false
     var flowPeakExpanded = false
     var pinnedFlowReading: GLMFlowQuotaID?
+    var panelResets: [GLMQuotaWindowKind: GLMPanelResetBoundary] = [:]
     var classicReadingPosition: GLMPanelReadingPosition?
     let flowHeaderBackdrop = GLMFlowHeaderBackdrop()
     weak var headerRule: NSBox?
@@ -428,6 +433,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             }
             if showcase, CommandLine.arguments.contains("--preview-demo-test") {
                 let test = Timer(timeInterval: 0.6, repeats: false) { [weak self] _ in self?.testShowcase() }
+                RunLoop.main.add(test, forMode: .default)
+            }
+            if CommandLine.arguments.contains("--preview-flow-continuity-test") {
+                let test = Timer(timeInterval: 0.5, repeats: false) { [weak self] _ in self?.testFlowContinuity() }
                 RunLoop.main.add(test, forMode: .default)
             }
             if CommandLine.arguments.contains("--preview-update-test") {
@@ -813,13 +822,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     /// 无条件整棵重建，不走快照短路。
     /// force=false（数据路径）：
     /// - 面板未显示 → 只标脏，不拆建（打开路径 togglePanel 保证打开即最新）；
-    /// - 确认横幅展示中 → 保持视图稳定（现状语义：数据刷新不打断横幅阅读）；
-    /// - 面板显示中 → 快照与上次相同则跳过；不同则整棵重建（Stage 1 语义，Stage 2 改逐卡）。
+    /// - 面板显示中 → 增量刷新，确认横幅由装配层保留，不能冻结账号、有效期或图表。
     func rebuildPanel(force: Bool = false) {
         if force { buildPanel(); return }
-        if panelConfigured, updateConfirmation != nil { return }
         if !panelConfigured { buildPanel(); return }
         guard panelDisplayed else {
+            _ = validatedRefreshReceipt(at: Date())
             panelDirty = true
             return
         }
@@ -935,8 +943,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         if !preview && refreshData { refresh(tokens: false); checkForUpdate() }
         // 打开即最新：dailySelectedIndex 重置与关闭期间的数据变化都在此刻落树。
         // 快照一致（含未选中日的干净状态）时沿用现树，秒开；脏（关闭期有变化）则先重建再显示。
-        // 横幅语义与首次配置仍走 rebuildPanel 的既有守卫。
-        if panelConfigured && updateConfirmation == nil {
+        if panelConfigured {
             let snapshot = currentPanelSnapshot()
             if snapshot != lastPanelSnapshot { buildPanel(with: snapshot) }
             panelDirty = false
@@ -956,7 +963,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
                 // 不依赖 main queue 的下次调度，避免快速重开时锚点尚未恢复就被读取。
                 restorePanelReadingPosition(byHover ? nil : savedPanelReadingPosition)
                 if panelDesign == .flow {
-                    GLMFlowMotion.enter(panelController.view, y: -5, opacity: 0.30)
+                    GLMFlowMotion.enter(panelController.view, opacity: 0.30)
                     let mark = findPanelView(panelRoot, identifier: "GLMRole.flow.mark") as? GLMFlowMark
                     GLMFlowMotion.enter(mark, y: 4, duration: GLMFlowMotion.geometry)
                     mark?.illuminate()
@@ -1005,7 +1012,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         return frame.width > 0 && frame.height > 0 ? frame : nil
     }
 
-    /// Esc 优先取消每日图的激活比较；没有比较时才由 Popover 执行既有关闭语义。
+    /// 没有活跃比较时，Esc 才交给 Popover 关闭。
     func cancelDailyComparisonForEscape() -> Bool {
         guard dailyBaselineDay != nil else { return false }
         if let canvas = findPanelView(panelController.view, identifier: "GLMRole.daily.canvas") as? GLMDailyChartCanvas,
@@ -1029,13 +1036,30 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             toggleFailureDetails()
             return true
         }
-        if cancelDailyComparisonForEscape() { return true }
-        if panelDesign == .flow, historyCanvasForFocus?.comparisonID != nil {
-            historyCanvasForFocus?.onCancelComparison?()
+        func cancel(_ id: GLMPanelCardID) -> Bool {
+            switch id {
+            case .daily: return cancelDailyComparisonForEscape()
+            case .history:
+                guard panelDesign == .flow, historyBrowser.comparisonID != nil else { return false }
+                if let canvas = historyCanvasForFocus, canvas.window != nil {
+                    canvas.onCancelComparison?()
+                } else {
+                    historyBrowser.comparisonID = nil
+                    lastPanelSnapshot?.history.browser.comparisonID = nil
+                }
+            case .quota:
+                guard pinnedFlowReading != nil else { return false }
+                pinFlowReading(nil)
+            default: return false
+            }
             return true
         }
-        if pinnedFlowReading != nil { pinFlowReading(nil); return true }
-        return false
+        let comparisons: [GLMPanelCardID] = [.daily, .history, .quota]
+        if let focus = panelController.view.window?.firstResponder as? NSView,
+           let active = comparisons.first(where: { id in
+               panelCardView(id).map { focus.isDescendant(of: $0) } ?? false
+           }), cancel(active) { return true }
+        return comparisons.contains(where: cancel)
     }
 
     @objc func toggleFailureDetails() {
@@ -1458,10 +1482,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         panelBackground.isHidden = material.style == .classicMaterial
         panelEffect.isHidden = material.style != .classicMaterial
         let changed = panelMaterialVeil.apply(material)
-        // 普通卡片与设置页走 L2，保留编辑器实例、撤销状态、滚动和焦点；更新确认原位重装配。
-        if changed, panelConfigured {
-            rebuildPanel(force: updateConfirmation != nil)
-        }
+        // 增量更新保留编辑器实例、撤销状态和更新说明的阅读位置。
+        if changed, panelConfigured { rebuildPanel() }
     }
     func makePanelSettingsMenu() -> NSMenu {
         let menu = NSMenu()
@@ -1586,6 +1608,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         func textLabel(_ value: String, size: CGFloat, bold: Bool = false) -> NSTextField {
             let label = NSTextField(wrappingLabelWithString: value); label.font = .systemFont(ofSize: size, weight: bold ? .semibold : .regular); return label
         }
+        content.identifier = .init("GLMUpdateConfirmation")
         add(textLabel("发现新版本 \(tag)", size: 13, bold: true))
         let current = textLabel("当前版本 \(BuildInfo.version)", size: 11); current.textColor = .secondaryLabelColor; add(current)
         add(textLabel("本次更新", size: 12, bold: true))

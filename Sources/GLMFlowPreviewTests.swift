@@ -207,6 +207,29 @@ extension AppDelegate {
             key(123, "\u{F702}")
             key(49, " ")
             guard graph.comparisonID == graph.records[3].id else { fail("keyboard history pin") }
+            // 真实弹层经 NSApp 的按键路由。键盘先选中一柱，鼠标再指向另一柱。
+            let frames = GLMQuotaHistoryGeometry.columns(width: graph.bounds.width, height: graph.bounds.height, count: 6)
+            let hoverPoint = graph.convert(CGPoint(x: frames[1].midX, y: frames[1].midY), to: nil)
+            guard let move = NSEvent.mouseEvent(with: .mouseMoved, location: hoverPoint, modifierFlags: [],
+                timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber, context: nil,
+                eventNumber: 0, clickCount: 0, pressure: 0) else { fail("history hover") }
+            graph.mouseMoved(with: move)
+            key(49, " ")
+            guard graph.comparisonID == graph.records[1].id && graph.accessibilityPerformPress()
+                    && graph.comparisonID == nil else { fail("mixed input selected a different cycle") }
+            graph.onClick?(graph.records[3].id)
+            guard window.makeFirstResponder(canvas()) else { fail("daily focus with history pin") }
+            key(49, " ")
+            guard let current = flowBar(.sevenDay), window.makeFirstResponder(current) else { fail("quota focus") }
+            key(49, " ")
+            guard current.pinned, dailyBaselineDay != nil, graph.comparisonID != nil else { fail("concurrent pins") }
+            key(53, "\u{1b}")
+            guard !current.pinned, dailyBaselineDay != nil, graph.comparisonID != nil,
+                  window.makeFirstResponder(graph) else { fail("Escape ignored quota focus") }
+            key(53, "\u{1b}")
+            guard graph.comparisonID == nil, dailyBaselineDay != nil else { fail("Escape ignored history focus") }
+            key(53, "\u{1b}")
+            guard dailyBaselineDay == nil, popover.isShown else { fail("Escape lost remaining comparison") }
             click("GLMRole.footer.details")
             click("GLMRole.footer.details")
             guard abs(window.frame.width - originalWidth) < 1,

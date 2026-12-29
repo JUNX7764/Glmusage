@@ -279,7 +279,7 @@ final class GLMQuotaBar: NSView, GLMFlowMotionStopping {
     private var frameTimer: Timer?
     private var pressed = false
     private(set) var pinned = false
-    var onPin: ((Bool) -> Void)?
+    var onPin: ((Bool) -> Bool)?
     var onPinChanged: ((Bool) -> Void)?
     var animatingFill: Bool { fillTween != nil }
 
@@ -422,14 +422,13 @@ final class GLMQuotaBar: NSView, GLMFlowMotionStopping {
 
     override func accessibilityPerformPress() -> Bool {
         guard let onPin, window != nil else { return false }
-        onPin(!pinned)
-        return true
+        return onPin(!pinned)
     }
 
     override func keyDown(with event: NSEvent) {
         if [36, 49, 76].contains(event.keyCode), onPin != nil {
             if !event.isARepeat { _ = accessibilityPerformPress() }
-        } else if event.keyCode == 53, pinned { onPin?(false) }
+        } else if event.keyCode == 53, pinned { _ = onPin?(false) }
         else { super.keyDown(with: event) }
     }
 

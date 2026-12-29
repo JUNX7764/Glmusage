@@ -163,13 +163,22 @@ extension AppDelegate {
         canvas.setAccessibilityElement(true)
         canvas.setAccessibilityRole(.group)
         canvas.setAccessibilityLabel(rangeName + "每日用量，左右方向键选择日期，空格固定比较日，Esc 取消比较")
+        // 回调使用该图创建时的偏移量，旧树事件不能写回新范围或新连接。
+        let connection = s.connection
+        let isCurrent = { [weak self, weak card] in
+            guard let self, let card else { return false }
+            return self.planConnectionGeneration == connection && self.flowDailyDays == daily.visibleDays
+                && self.panelCardView(.daily) === card && self.panelDisplayed
+        }
         canvas.onSelect = { [weak self] index in
+            guard isCurrent(), buckets.indices.contains(index) else { return }
             show(index)
             GLMFlowMotion.enter(value, opacity: 0.66, duration: GLMFlowMotion.quick)
             self?.dailySelectedIndex = index + offset
             self?.lastPanelSnapshot?.daily.selectedIndex = index + offset
         }
         canvas.onBaselineChange = { [weak self] day in
+            guard isCurrent() else { return }
             self?.dailyBaselineDay = day
             self?.lastPanelSnapshot?.daily.baselineDay = day
         }
@@ -234,6 +243,6 @@ extension AppDelegate {
         dailySelectedIndex = nil
         dailyBaselineDay = nil
         rebuildPanel()
-        GLMFlowMotion.enter(findPanelView(panelRoot, identifier: "GLMRole.daily.canvas"), y: 3)
+        GLMFlowMotion.enter(findPanelView(panelRoot, identifier: "GLMRole.daily.canvas"))
     }
 }

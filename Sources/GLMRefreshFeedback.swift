@@ -62,44 +62,67 @@ struct GLMManualRefreshState {
     }
 }
 
-/// 回执比较只接受已验证的官方额度展示读数；不从 Token 或赠送量反推。
+/// 同一截止时刻也可能换规格或用卡换轮。额度条和手动回执共用这份官方证据。
+struct GLMQuotaWindowEvidence: Equatable {
+    var level: String?
+    var historyID: UUID?
+    var awaitingReset = false
+}
+
+/// 回执的结算值包含未取整的官方余额。文案比较仍按面板显示精度。
 struct GLMRefreshQuotaWindow: Equatable {
     let percentText: String
     let resetAt: Date
     let limit: Double
+    var evidence = GLMQuotaWindowEvidence()
+    var remaining: Double?
+    var ratio: Double?
+
+    func confirmsChange(from old: Self) -> Bool {
+        if resetAt != old.resetAt || limit != old.limit { return true }
+        if let level = evidence.level, let prior = old.evidence.level, level != prior { return true }
+        if let id = evidence.historyID, let prior = old.evidence.historyID, id != prior { return true }
+        return false
+    }
 }
 
 struct GLMRefreshQuotaBaseline: Equatable {
     let connection: UInt64
     let fiveHour: GLMRefreshQuotaWindow?
     let week: GLMRefreshQuotaWindow?
+    var retryingFailure = false
 }
 
 struct GLMRefreshReceipt: Equatable {
     let text: String
     let changedWindows: [GLMQuotaWindowKind]
+    let settlement: GLMRefreshQuotaBaseline
 
     static func comparing(before: GLMRefreshQuotaBaseline, after: GLMRefreshQuotaBaseline,
                           hasFailures: Bool) -> GLMRefreshReceipt? {
         guard before.connection == after.connection, !hasFailures,
-              let oldFive = before.fiveHour, let newFive = after.fiveHour,
-              let oldWeek = before.week, let newWeek = after.week else { return nil }
-        // 调整重置时间或换轮时两端不再属于同一窗口，不能把跨轮数值当成消耗差。
-        if oldFive.resetAt != newFive.resetAt || oldWeek.resetAt != newWeek.resetAt
-            || oldFive.limit != newFive.limit || oldWeek.limit != newWeek.limit {
-            return .init(text: "额度窗口已更新", changedWindows: [])
+              let newFive = after.fiveHour, let newWeek = after.week,
+              !newFive.evidence.awaitingReset, !newWeek.evidence.awaitingReset else { return nil }
+        func receipt(_ text: String, _ changed: [GLMQuotaWindowKind] = []) -> Self {
+            .init(text: text, changedWindows: changed, settlement: after)
         }
-        var changes: [GLMRefreshReceipt] = []
-        if oldFive.percentText != newFive.percentText {
-            changes.append(.init(text: "5H \(oldFive.percentText) → \(newFive.percentText)",
-                                 changedWindows: [.fiveHour]))
+        // 失败前的缓存不能用来计算本次变化。两个窗口都恢复有效才显示成功。
+        if before.retryingFailure { return receipt("刷新已恢复") }
+        guard let oldFive = before.fiveHour, let oldWeek = before.week,
+              !oldFive.evidence.awaitingReset, !oldWeek.evidence.awaitingReset else { return nil }
+        if newFive.confirmsChange(from: oldFive) || newWeek.confirmsChange(from: oldWeek) {
+            return receipt("额度窗口已更新")
         }
-        if oldWeek.percentText != newWeek.percentText {
-            changes.append(.init(text: "7D \(oldWeek.percentText) → \(newWeek.percentText)",
-                                 changedWindows: [.sevenDay]))
+        // 等级或历史一端缺失时，仅确认刷新完成，不推断换轮或消耗差。
+        if newFive.evidence != oldFive.evidence || newWeek.evidence != oldWeek.evidence {
+            return receipt("刷新完成")
         }
-        if changes.count == 1 { return changes[0] }
-        return GLMRefreshReceipt(text: changes.isEmpty ? "额度无变化" : "额度已更新", changedWindows: changes.flatMap(\.changedWindows))
+        switch (oldFive.percentText != newFive.percentText, oldWeek.percentText != newWeek.percentText) {
+        case (true, false): return receipt("5H \(oldFive.percentText) → \(newFive.percentText)", [.fiveHour])
+        case (false, true): return receipt("7D \(oldWeek.percentText) → \(newWeek.percentText)", [.sevenDay])
+        case (true, true): return receipt("额度已更新", [.fiveHour, .sevenDay])
+        case (false, false): return receipt("额度无变化")
+        }
     }
 }
 

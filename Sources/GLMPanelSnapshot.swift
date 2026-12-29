@@ -29,6 +29,7 @@ struct GLMPanelSnapshot: Equatable {
         var notes: String
     }
 
+    var connection: UInt64 = 0
     var design = GLMPanelDesign.classic
     var flowDetails = false
     var flowPeakExpanded = false
@@ -302,7 +303,7 @@ struct GLMPanelSnapshot: Equatable {
     /// 结构性变化：布局/设置页/更新按钮/更新确认/进度行/恢复入口/展开收起/周期切换。
     /// 任一成立必须整棵重建，不得逐卡短路。
     func containsStructuralChange(to other: GLMPanelSnapshot) -> Bool {
-        design != other.design || flowDetails != other.flowDetails
+        connection != other.connection || design != other.design || flowDetails != other.flowDetails
             || layout != other.layout
             || showingCardSettings != other.showingCardSettings
             || showingFailureDetails != other.showingFailureDetails

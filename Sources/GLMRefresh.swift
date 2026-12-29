@@ -63,6 +63,7 @@ extension AppDelegate {
         invalidateManualRefreshReceipt()
         let token = manualRefreshState.begin()
         manualRefreshBaseline = captureManualRefreshBaseline()
+        manualRefreshBaseline?.retryingFailure = !currentRefreshFailureItems().isEmpty
         updateUI()   // 立即禁点；showsBusy 仍为 false
 
         let busy = DispatchWorkItem { [weak self] in
@@ -101,14 +102,24 @@ extension AppDelegate {
         updateUI()   // 只解除忙碌/防重入，不生成“成功”或“无变化”回执
     }
 
-    private func captureManualRefreshBaseline() -> GLMRefreshQuotaBaseline {
-        let now = Date()
+    /// 自动刷新、修正时间和历史回调都可能早于两秒的消失任务。失效后不允许旧回执复现。
+    func validatedRefreshReceipt(at now: Date) -> GLMRefreshReceipt? {
+        guard let receipt = manualRefreshReceipt else { return nil }
+        guard currentRefreshFailureItems().isEmpty, receipt.settlement == captureManualRefreshBaseline(at: now) else {
+            invalidateManualRefreshReceipt()
+            return nil
+        }
+        return receipt
+    }
+
+    private func captureManualRefreshBaseline(at now: Date = Date()) -> GLMRefreshQuotaBaseline {
         func window(_ entry: LimitEntry?, _ error: String?, _ warning: String?, _ last: Date?,
                     _ kind: GLMQuotaWindowKind) -> GLMRefreshQuotaWindow? {
             guard let entry, error == nil, warning == nil, let last,
                   now.timeIntervalSince(last) <= quotaStaleAfter,
                   entry.usedRatio.isFinite, (0...1).contains(entry.usedRatio),
-                  entry.limit.isFinite, entry.used.isFinite, entry.remaining.isFinite,
+                  entry.limit.isFinite, entry.limit > 0, entry.used.isFinite, entry.used >= 0,
+                  (0...entry.limit).contains(entry.remaining),
                   entry.isFiveHour == (kind == .fiveHour),
                   let reset = entry.reset else { return nil }
             let remaining = reset.timeIntervalSince(now)
@@ -116,7 +127,8 @@ extension AppDelegate {
             let ratio = entry.usedRemainingRatio
             guard ratio.isFinite, (0...1).contains(ratio) else { return nil }
             // 与菜单栏、额度卡共用显示精度，不能把仍有余额的 <1% 四舍五入成 0% / 1%。
-            return .init(percentText: Fmt.pct(ratio), resetAt: reset, limit: entry.limit)
+            return .init(percentText: Fmt.pct(ratio), resetAt: reset, limit: entry.limit,
+                         evidence: quotaWindowEvidence(kind, at: now), remaining: entry.remaining, ratio: ratio)
         }
         return .init(connection: planConnectionGeneration,
             fiveHour: window(usage.fiveHour, usage.fiveHourError, usage.fiveHourWarning, fiveHourLastOK, .fiveHour),
@@ -137,7 +149,7 @@ extension AppDelegate {
             before: before, after: after, hasFailures: !currentRefreshFailureItems().isEmpty) {
             manualRefreshReceipt = receipt
             let dismissal = DispatchWorkItem { [weak self] in
-                guard let self, self.manualRefreshReceipt == receipt else { return }
+                guard let self, self.manualRefreshState.latestToken == token, self.manualRefreshReceipt == receipt else { return }
                 self.invalidateManualRefreshReceipt()
                 self.updateUI()
             }
@@ -193,6 +205,12 @@ extension AppDelegate {
                 }
                 if let historyToken, let observation = GLMHistoryAdapter.observation(data, requestStartedAt: startedAt, observedAt: Date()) {
                     self.historyCoordinator?.observe(observation, token: historyToken)
+                }
+                if data.fiveHourError == nil, data.fiveHourWarning == nil {
+                    self.reconcilePanelReset(.fiveHour, entry: data.fiveHour, requestStartedAt: startedAt)
+                }
+                if data.weekError == nil, data.weekWarning == nil {
+                    self.reconcilePanelReset(.sevenDay, entry: data.week, requestStartedAt: startedAt)
                 }
                 self.finishQuota(data)
             }

@@ -10,6 +10,7 @@ extension AppDelegate {
         let resetLoginUnsupported = usage.resetCardsError == CredStore.newCredentialMessage
         var s = GLMPanelSnapshot()
         // 结构层
+        s.connection = planConnectionGeneration
         s.design = panelDesign
         s.flowDetails = flowDetails
         s.flowPeakExpanded = flowPeakExpanded
@@ -44,7 +45,7 @@ extension AppDelegate {
         s.refreshInFlight = manualRefreshInFlight
         s.refreshBusy = manualRefreshState.showsBusy
         s.staticBusyIndicator = s.isFlow && s.refreshBusy && GLMFlowMotion.reduced
-        s.refreshReceipt = manualRefreshReceipt
+        s.refreshReceipt = validatedRefreshReceipt(at: now)
         // 额度卡
         let flow = s.isFlow
         func quotaWindow(_ entry: LimitEntry?, _ error: String?, _ warning: String?, _ last: Date?, _ stale: Bool,
@@ -54,7 +55,8 @@ extension AppDelegate {
             if let entry {
                 if flow, let reset = entry.reset, reset.timeIntervalSince1970.isFinite,
                    entry.limit.isFinite, entry.limit > 0 {
-                    window.cycle = .init(connection: planConnectionGeneration, kind: kind, reset: reset, limit: entry.limit)
+                    window.cycle = .init(connection: planConnectionGeneration, kind: kind, reset: reset, limit: entry.limit,
+                                         evidence: quotaWindowEvidence(kind, at: now))
                 }
                 let ratio = entry.usedRemainingRatio
                 let levels = GLMPanelSnapshot.quantizedRatio(ratio)
@@ -62,7 +64,7 @@ extension AppDelegate {
                 window.bandPercent = levels.band
                 window.barFill = levels.fill
                 let balance = "\(Fmt.credits(entry.remaining)) / \(Fmt.credits(entry.limit)) 积分"
-                let fresh = !stale && error == nil && warning == nil
+                let fresh = !stale && error == nil && warning == nil && window.cycle?.evidence.awaitingReset != true
                 window.pacePermille = GLMPanelSnapshot.QuotaCard.Window.pace(
                     for: entry, now: now, fresh: fresh, kind: kind)
                 if let reset = GLMQuotaPresentation.resetPresentation(entry.reset, now: now, fresh: fresh) {
@@ -71,7 +73,7 @@ extension AppDelegate {
                     window.resetPhase = reset.phase
                 }
                 window.muted = !fresh || window.resetPhase == .elapsed
-                window.emphasized = !window.muted && manualRefreshReceipt?.changedWindows.contains(kind) == true
+                window.emphasized = !window.muted && s.refreshReceipt?.changedWindows.contains(kind) == true
                 if window.resetPhase == .elapsed {
                     window.remainingLine = "上次剩余 \(window.percentText) · \(balance)"
                     window.resetText = "等待重置确认"
@@ -143,16 +145,18 @@ extension AppDelegate {
                 window.sourceDetail = "套餐 \(Fmt.tokens(stats.totalTokens - stats.startTokens)) · \(Fmt.count(stats.totalCalls - Double(stats.startCalls))) 次\n"
                     + "本机 Start Plan \(Fmt.tokens(stats.startTokens)) · \(stats.startCalls) 次"
             }
-            window.models = (stats.map { TokenModelList.visible($0.byModel) } ?? [])
-                .map { model in
-                    var row = GLMPanelSnapshot.UsageCard.Model(name: model.name, tokensText: Fmt.tokens(model.tokens))
-                    if flow, !stale, error == nil, let total = stats?.totalTokens,
-                       total.isFinite, total > 0, (0...total).contains(model.tokens) {
-                        let perMille = (model.tokens / total * 1_000).rounded()
-                        row.share = model.tokens > 0 ? max(1, perMille) / 1_000 : 0
-                    }
-                    return row
+            let visible = stats.map { TokenModelList.visible($0.byModel) } ?? []
+            let total = stats?.totalTokens ?? 0
+            let showShares = flow && !stale && error == nil && total.isFinite && total > 0
+                && visible.reduce(0) { $0 + $1.tokens } <= total
+            window.models = visible.map { model in
+                var row = GLMPanelSnapshot.UsageCard.Model(name: model.name, tokensText: Fmt.tokens(model.tokens))
+                if showShares {
+                    let perMille = (model.tokens / total * 1_000).rounded()
+                    row.share = max(1, perMille) / 1_000
                 }
+                return row
+            }
             if commonLocalFailure { return window }
             if needsPlanConnection && error == usage.quotaError {
                 if let last { window.lastOKLine = "\(name)上次更新 \(Fmt.lastOK(last))" }

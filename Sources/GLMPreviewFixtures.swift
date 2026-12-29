@@ -31,6 +31,7 @@ extension AppDelegate {
         let newZCode = CommandLine.arguments.contains("--preview-new-zcode")
         let empty = CommandLine.arguments.contains("--preview-empty")
         usage.level = "Pro"
+        planLevelLastOK = now
         usage.subscription = SubscriptionInfo(name: "GLM Coding Pro", expireDate: now.addingTimeInterval(31_536_000))
         usage.fiveHour = LimitEntry(label: "5 小时窗口", isFiveHour: true, limit: 2000, used: 640, remaining: 1360, usedRatio: 0.32, reset: now.addingTimeInterval(7200))
         usage.week = LimitEntry(label: "7 天额度", isFiveHour: false, limit: 10000, used: 2700, remaining: 7300, usedRatio: 0.27, reset: now.addingTimeInterval(259200))

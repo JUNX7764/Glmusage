@@ -1386,7 +1386,7 @@ enum GLMOfflineRegression {
             try expect(baseSnapshot != dataSnapshot && !baseSnapshot.containsStructuralChange(to: dataSnapshot),
                        "footer delayed-busy state captured")
             dataSnapshot = baseSnapshot
-            dataSnapshot.refreshReceipt = GLMRefreshReceipt(text: "额度无变化", changedWindows: [])
+            dataSnapshot.refreshReceipt = GLMRefreshReceipt(text: "额度无变化", changedWindows: [], settlement: receiptBefore)
             try expect(baseSnapshot != dataSnapshot && !baseSnapshot.containsStructuralChange(to: dataSnapshot),
                        "footer refresh receipt captured")
             dataSnapshot = baseSnapshot
@@ -2604,6 +2604,30 @@ extension GLMOfflineRegression {
             after: .init(connection: 4, fiveHour: new, week: current), hasFailures: false)
         try expect(receipt?.changedWindows.isEmpty == true && receipt?.text == "额度窗口已更新",
                    "cross-cycle refresh receipt must not compare values")
-        print("GLM flow transitions: PASS (identity, renewal, missing, zero, interruption, receipts)")
+        var pro = current
+        pro.evidence.level = "Pro"
+        var max = pro
+        max.evidence.level = "Max"
+        let prior = GLMRefreshQuotaBaseline(connection: 4, fiveHour: current, week: pro)
+        func settled(_ week: GLMRefreshQuotaWindow?, retry: Bool = false) -> GLMRefreshReceipt? {
+            var before = prior
+            before.retryingFailure = retry
+            return GLMRefreshReceipt.comparing(before: before,
+                after: .init(connection: 4, fiveHour: current, week: week), hasFailures: false)
+        }
+        try expect(settled(max)?.text == "额度窗口已更新" && settled(current)?.text == "刷新完成",
+                   "only known plan changes can establish a new specification")
+        try expect(settled(nil, retry: true) == nil && settled(max, retry: true)?.text == "刷新已恢复"
+                   && settled(max, retry: true)?.changedWindows.isEmpty == true,
+                   "retry requires two good windows and cannot compare failed readings")
+        pro.evidence.awaitingReset = true
+        try expect(settled(pro) == nil && settled(pro, retry: true) == nil,
+                   "a confirmed reset cannot settle on a pre-reset sample")
+        next = previous
+        next.cycle?.evidence.historyID = UUID()
+        try expect(next.change(from: previous, at: now) == .replace, "changed history must not blend equal deadlines")
+        next.cycle?.evidence.awaitingReset = true
+        try expect(next.flowID == nil, "pending reset cannot be pinned")
+        print("GLM flow transitions: PASS (identity, renewal, missing, zero, interruption, receipts, retry, redemption)")
     }
 }

@@ -1,11 +1,11 @@
 import AppKit
 
-/// 记录旧树中正在阅读的几何位置，布局完成后只对移动过的行施加反向偏移。
+/// 记录旧树的阅读位置。交互区域只在新位置淡入，位移仅用于装饰层。
 /// 不抓屏、不保存视图，旧账号的内容也不会被绘制在新树上。
 struct GLMFlowReflow {
     private let old: GLMPanelSnapshot
     private var tops: [GLMPanelCardID: CGFloat] = [:]
-    private var usageRows: [String: CGFloat] = [:]
+    private var usageRows: Set<String> = []
     private var levels: [GLMQuotaWindowKind: Double] = [:]
     private let rearranging: Bool
 
@@ -28,7 +28,7 @@ struct GLMFlowReflow {
             tops[id] = card.frame.minY - app.panelScroll.contentView.bounds.minY
             if id == .usage {
                 for row in card.content.arrangedSubviews {
-                    if let key = row.identifier?.rawValue { usageRows[key] = row.frame.minY }
+                    if let key = row.identifier?.rawValue { usageRows.insert(key) }
                 }
             }
         }
@@ -44,8 +44,8 @@ struct GLMFlowReflow {
             motion.enter(app.findPanelView(app.panelHeaderSlot, identifier: "GLMRole.header.account"), x: -3)
         }
         if old.flowRefresh != next.flowRefresh {
-            motion.enter(footer("refresh"), y: 2, opacity: 0.32)
-            motion.enter(footer("updatedAt") ?? footer("failureDetails") ?? footer("retry"), y: 2)
+            motion.enter(footer("refresh"), opacity: 0.32)
+            motion.enter(footer("updatedAt") ?? footer("failureDetails") ?? footer("retry"))
         }
         if old.material != next.material {
             if !NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency {
@@ -53,14 +53,14 @@ struct GLMFlowReflow {
             }
         }
         if old.isSecondaryPage != next.isSecondaryPage || old.showingCardSettings != next.showingCardSettings {
-            motion.enter(app.panelRoot, x: next.isSecondaryPage ? 18 : -12)
+            motion.enter(app.panelRoot)
             return
         }
         guard !next.isSecondaryPage else { return }
         if old.updateButtonVisible != next.updateButtonVisible || old.updateConfirmation != next.updateConfirmation
             || old.updateProgressActive != next.updateProgressActive {
-            motion.enter(app.panelRoot.arrangedSubviews.first, y: -4)
-            motion.enter(app.findPanelView(app.panelHeaderSlot, identifier: "GLMRole.footer.version"), y: 2)
+            motion.enter(app.panelRoot.arrangedSubviews.first)
+            motion.enter(app.findPanelView(app.panelHeaderSlot, identifier: "GLMRole.footer.version"))
         }
         if old.quota != next.quota {
             animateQuota(app, next: next)
@@ -69,33 +69,25 @@ struct GLMFlowReflow {
             motion.enter(app.findPanelView(app.panelRoot, identifier: "GLMRole.peak.next"), y: 2)
         }
         if old.history.browser.pageAnchorID != next.history.browser.pageAnchorID {
-            let earlier = next.history.browser.visibleRange(next.history.records).lowerBound
-                < old.history.browser.visibleRange(old.history.records).lowerBound
-            motion.enter(app.historyCanvasForFocus, x: earlier ? -9 : 9)
+            motion.enter(app.historyCanvasForFocus)
         }
         guard rearranging else { return }
         if old.flowSummary != next.flowSummary {
-            motion.enter(footer("details"), y: next.flowSummary ? -2 : 2)
+            motion.enter(footer("details"))
         }
         for id in next.displayedCards {
             guard let card = app.panelCardView(id) else { continue }
             let y = card.frame.minY - app.panelScroll.contentView.bounds.minY
             guard y < app.panelScroll.contentView.bounds.height, y + card.bounds.height > 0 else { continue }
             guard let prior = tops[id] else {
-                motion.enter(card, y: 8, opacity: 0.18)
+                motion.enter(card, opacity: 0.45)
                 continue
             }
-            // 大幅滚动和收起明细跨越多个区块时，不让原来屏外的按钮穿过当前命中区域。
-            let delta = prior - y
-            if abs(delta) < app.panelScroll.contentView.bounds.height {
-                motion.offset(card, y: min(56, max(-56, delta)))
-            }
+            if abs(prior - y) > 0.5 { motion.enter(card, opacity: 0.72) }
             if id == .usage, old.structure.modelExpandedWindows != next.structure.modelExpandedWindows {
                 for row in card.content.arrangedSubviews {
-                    guard let key = row.identifier?.rawValue else { continue }
-                    if let start = usageRows[key] {
-                        motion.offset(row, y: start - row.frame.minY)
-                    } else { motion.enter(row, y: -5, opacity: 0.12) }
+                    guard let key = row.identifier?.rawValue, !usageRows.contains(key) else { continue }
+                    motion.enter(row, opacity: 0.35)
                 }
             }
             if expanded(id, in: old) != expanded(id, in: next) {
@@ -105,7 +97,7 @@ struct GLMFlowReflow {
                                    to: 0, duration: motion.content, additive: true)
                 }
                 if expanded {
-                    for row in card.content.arrangedSubviews.dropFirst() { motion.enter(row, y: -5, opacity: 0.2) }
+                    for row in card.content.arrangedSubviews.dropFirst() { motion.enter(row, opacity: 0.35) }
                 } else { motion.enter(card.content.arrangedSubviews.first, opacity: 0.7) }
             }
             if id == .speed || id == .cache {

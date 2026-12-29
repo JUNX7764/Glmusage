@@ -374,8 +374,10 @@ final class GLMCardSettingsView: NSView, NSTableViewDataSource, NSTableViewDeleg
                 guard let row = table.rowView(atRow: i, makeIfNecessary: false),
                       let cell = table.view(atColumn: 0, row: i, makeIfNecessary: false) as? GLMCardSettingRowView,
                       let key = cell.checkbox.identifier, let prior = previous[key] else { continue }
-                GLMFlowMotion.offset(row, y: prior.y - row.frame.minY)
-                if prior.state != cell.checkbox.state { GLMFlowMotion.enter(cell.checkbox, x: 3) }
+                // NSTableView 在 reloadData 后立即按新行命中。原位反馈，不让上下移按钮滑过邻行。
+                if prior.y != row.frame.minY || prior.state != cell.checkbox.state {
+                    GLMFlowMotion.enter(cell.checkbox, opacity: 0.55)
+                }
                 if let focused, let button = [cell.checkbox, cell.upButton, cell.downButton].first(where: { $0.identifier == focused }) {
                     window?.makeFirstResponder(button.isEnabled ? button : cell.checkbox)
                 }
