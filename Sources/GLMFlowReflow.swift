@@ -9,7 +9,17 @@ struct GLMFlowReflow {
     private var levels: [GLMQuotaWindowKind: Double] = [:]
     private var lensPositions: [GLMPanelCardID: CGFloat] = [:]
     private var detailsRotation: CGFloat = 0
+    private var disclosureTurns: [GLMPanelCardID: (angle: CGFloat, scale: CGFloat)] = [:]
     private let rearranging: Bool
+
+    private static func currentTurn(_ arrow: NSView?) -> (angle: CGFloat, scale: CGFloat)? {
+        // 同一事务内再次切换时，新图层可能还没有呈现帧，用上次起点接续。
+        guard let layer = arrow?.layer,
+              let turn = layer.animation(forKey: GLMFlowMotion.prefix + "transform") as? CABasicAnimation,
+              let t = layer.presentation()?.transform ?? (turn.fromValue as? NSValue)?.caTransform3DValue,
+              !CATransform3DIsIdentity(t) else { return nil }
+        return (atan2(t.m12, t.m11), hypot(t.m11, t.m12))
+    }
 
     init?(_ app: AppDelegate, to next: GLMPanelSnapshot) {
         app.validateFlowReading(next)
@@ -27,14 +37,15 @@ struct GLMFlowReflow {
         guard rearranging, !previous.isSecondaryPage else { return }
         if previous.flowSummary != next.flowSummary,
            let button = app.findPanelView(app.panelFooterSlot, identifier: "GLMRole.footer.details"),
-           let layer = app.findPanelView(button, identifier: "GLMActionSymbol")?.layer,
-           let turn = layer.animation(forKey: GLMFlowMotion.prefix + "transform") as? CABasicAnimation,
-           let transform = layer.presentation()?.transform ?? (turn.fromValue as? NSValue)?.caTransform3DValue {
-            detailsRotation = atan2(transform.m12, transform.m11)
+           let turn = Self.currentTurn(app.findPanelView(button, identifier: "GLMActionSymbol")) {
+            detailsRotation = turn.angle
         }
         for id in old.displayedCards {
             guard let card = app.panelCardView(id) else { continue }
             tops[id] = card.frame.minY - app.panelScroll.contentView.bounds.minY
+            if expanded(id, in: old) != expanded(id, in: next) {
+                disclosureTurns[id] = Self.currentTurn(app.findPanelView(card, identifier: "GLMFlowDisclosure"))
+            }
             if id == .speed || id == .cache,
                let lens = app.findPanelView(card, identifier: "GLMFlowPeriodLens") as? GLMPeriodLens {
                 lensPositions[id] = lens.displayedX
@@ -135,7 +146,10 @@ struct GLMFlowReflow {
             if expanded(id, in: old) != expanded(id, in: next) {
                 let expanded = expanded(id, in: next)
                 let arrow = app.findPanelView(card, identifier: "GLMFlowDisclosure")
-                motion.turn(arrow, radians: expanded ? .pi / 2 : -.pi / 2, scale: 0.8)
+                // 右、下两个静止字形相差 90°。换算到新字形时保留在途缩放。
+                let priorTurn = disclosureTurns[id]
+                let angle = (priorTurn?.angle ?? 0) + (expanded ? .pi / 2 : -.pi / 2)
+                motion.turn(arrow, radians: angle, scale: priorTurn?.scale ?? 0.8)
                 if expanded {
                     revealRows(Array(card.content.arrangedSubviews.dropFirst()))
                     app.revealPlot(id, delay: motion.stagger)

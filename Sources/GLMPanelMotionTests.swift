@@ -61,6 +61,10 @@ extension AppDelegate {
         func active(_ view: NSView, _ key: String) -> Bool {
             view.layer?.animation(forKey: motion.prefix + key) != nil
         }
+        func turnStart(_ layer: CALayer?) -> CATransform3D? {
+            let turn = layer?.animation(forKey: motion.prefix + "transform") as? CABasicAnimation
+            return (turn?.fromValue as? NSValue)?.caTransform3DValue
+        }
         func checkHit(_ control: NSButton) {
             root.layoutSubtreeIfNeeded()
             for x in [CGFloat(2), control.bounds.midX, control.bounds.maxX - 2] {
@@ -170,6 +174,33 @@ extension AppDelegate {
             check(daily.reveal.progress == 1, "press must settle even on the selected day")
             daily.mouseUp(with: pointer(.leftMouseUp, day))
             window.makeFirstResponder(nil)
+            let section = design == .flow ? "GLMRole.peak.toggle" : "GLMRole.usage.section"
+            func disclosure() -> CALayer? {
+                findPanelView(button(section), identifier: "GLMFlowDisclosure")?.layer
+            }
+            var prior = CATransform3DMakeScale(0.8, 0.8, 1)
+            for step in 0..<4 {
+                let action = button(section)
+                let expanded = action.isAccessibilityExpanded()
+                checkHit(action)
+                if moving && step == 1 {
+                    wait(0.06)
+                    guard let frame = disclosure()?.presentation()?.transform,
+                          abs(frame.m12) > 0.01 else { fail("missing disclosure frame") }
+                    prior = frame
+                }
+                check(action.sendAction(action.action, to: action.target)
+                      && button(section).isAccessibilityExpanded() != expanded, "disclosure action")
+                let start = turnStart(disclosure())
+                check((start != nil) == moving, "disclosure motion")
+                if let start {
+                    // 将上一帧的单位横轴旋转 ±90°，同时验证方向和长度。后两次不等待呈现帧。
+                    let sign: CGFloat = expanded ? -1 : 1
+                    check(abs(start.m11 + sign * prior.m12) < 0.03 && abs(start.m12 - sign * prior.m11) < 0.03,
+                          "disclosure jumped at step \(step)")
+                    prior = start
+                }
+            }
             if design == .flow {
                 verifyInk(button(details))
                 func arrow() -> CALayer? {
@@ -183,19 +214,18 @@ extension AppDelegate {
                           && action.isAccessibilityExpanded() == (wasSummary == false), "details accessibility")
                     let reversing = moving && (step == 1 || step == 2)
                     if reversing { wait(step == 1 ? 0.065 : 0.115) }
-                    let before = arrow()?.presentation()?.transform
+                    let before = reversing ? arrow()?.presentation()?.transform : turnStart(arrow())
                     check(action.sendAction(action.action, to: action.target), "details action")
                     let current = button(details)
                     check(lastPanelSnapshot?.flowSummary != wasSummary && active(current, "borderWidth") == moving,
                           "rapid expand or collapse")
                     checkHit(current)
-                    if reversing {
-                        guard let before, let turn = arrow()?.animation(forKey: motion.prefix + "transform") as? CABasicAnimation,
-                              let start = (turn.fromValue as? NSValue)?.caTransform3DValue else { fail("arrow frame") }
+                    if moving && step > 0 {
+                        guard let before, let start = turnStart(arrow()) else { fail("arrow frame") }
                         // 静止字形已翻转 180°，新旧旋转向量相反时，屏幕上的朝向才一致。
                         let dot = before.m11 * start.m11 + before.m12 * start.m12
                         print("GLM reverse step=\(step) prior=\(atan2(before.m12, before.m11)) start=\(atan2(start.m12, start.m11))")
-                        check(dot < -0.98 && abs(before.m12) > 0.01, "arrow jumped at reversal")
+                        check(dot < -0.98 && (!reversing || abs(before.m12) > 0.01), "arrow jumped at reversal")
                     }
                 }
                 wait(motion.geometry + 0.05)
