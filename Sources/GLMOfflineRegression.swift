@@ -2581,6 +2581,11 @@ extension GLMOfflineRegression {
         try expect(next.change(from: previous, at: now) == .replace, "never blend different plan limits")
         next.cycle = .init(connection: 4, kind: .fiveHour, reset: edge.addingTimeInterval(1), limit: 100)
         try expect(next.change(from: previous, at: now) == .replace, "sub-minute reset correction is not renewal")
+        try expect(next.change(from: previous, at: edge) == .replace, "expired edge plus one second is still clock jitter")
+        next.cycle = .init(connection: 4, kind: .fiveHour,
+                           reset: edge.addingTimeInterval(GLMQuotaCyclePolicy().resetJitter), limit: 100)
+        try expect(next.change(from: previous, at: edge) == .replace, "clock tolerance includes the boundary")
+        next.cycle = .init(connection: 4, kind: .fiveHour, reset: edge.addingTimeInterval(18_000), limit: 100)
         try expect(next.change(from: previous, at: edge) == .renewed, "past edge and fresh cycle")
         next = previous
         next.muted = true

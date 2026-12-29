@@ -74,7 +74,8 @@ extension GLMPanelSnapshot.QuotaCard.Window {
         guard flowID != nil else { return old.flowID != nil ? .invalidated : .none }
         guard cycle.reset == prior.reset else {
             // 服务端修正时间不等于已重置。只在旧窗口已到期且新读数有效时提示换轮。
-            return prior.reset <= now && cycle.reset > now ? .renewed : .replace
+            let advanced = cycle.reset.timeIntervalSince(prior.reset) > GLMQuotaCyclePolicy().resetJitter
+            return advanced && prior.reset <= now && cycle.reset > now ? .renewed : .replace
         }
         guard old.flowID != nil else { return .recovered }
         return old.barFill != barFill || old.percentText != percentText ? .amount : .none
