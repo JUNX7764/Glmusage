@@ -66,6 +66,7 @@ struct GLMManualRefreshState {
 struct GLMRefreshQuotaWindow: Equatable {
     let percentText: String
     let resetAt: Date
+    let limit: Double
 }
 
 struct GLMRefreshQuotaBaseline: Equatable {
@@ -83,6 +84,11 @@ struct GLMRefreshReceipt: Equatable {
         guard before.connection == after.connection, !hasFailures,
               let oldFive = before.fiveHour, let newFive = after.fiveHour,
               let oldWeek = before.week, let newWeek = after.week else { return nil }
+        // 调整重置时间或换轮时两端不再属于同一窗口，不能把跨轮数值当成消耗差。
+        if oldFive.resetAt != newFive.resetAt || oldWeek.resetAt != newWeek.resetAt
+            || oldFive.limit != newFive.limit || oldWeek.limit != newWeek.limit {
+            return .init(text: "额度窗口已更新", changedWindows: [])
+        }
         var changes: [GLMRefreshReceipt] = []
         if oldFive.percentText != newFive.percentText {
             changes.append(.init(text: "5H \(oldFive.percentText) → \(newFive.percentText)",

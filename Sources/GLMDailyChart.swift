@@ -73,12 +73,21 @@ final class GLMDailyChartCanvas: NSView {
         let next = clamped(index)
         guard next != selectedIndex else { return }
         selectedIndex = next
+        moveGuide(animated: true)
         needsDisplay = true
         refreshReading()
         onSelect?(next)
     }
 
     var flow = false
+    private let guide = GLMFlowGuide()
+    private func moveGuide(animated: Bool) {
+        guard flow, !buckets.isEmpty else { return }
+        let width: CGFloat = NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast ? 2 : 1
+        let x = (CGFloat(selectedIndex) + 0.5) * columnWidth
+        guide.move(in: self, to: CGRect(x: x - width / 2, y: 0, width: width, height: bounds.height),
+                   color: accent.withAlphaComponent(0.40), animated: animated)
+    }
     private var accent: NSColor { flow ? GLMFlowPalette.accent : GLMPeakTint.accent }
 
     override func draw(_ dirtyRect: NSRect) {
@@ -89,19 +98,22 @@ final class GLMDailyChartCanvas: NSView {
         guard !buckets.isEmpty else { return }
         let maxTokens = buckets.compactMap { $0.tokens }.max() ?? 0
         let chartHeight = bounds.height - 3
-        let width = flow ? min(6.5, columnWidth * 0.68) : min(6, columnWidth)
+        let width = flow ? min(buckets.count <= 7 ? 14 : 6.5, columnWidth * 0.68) : min(6, columnWidth)
         let inset = (columnWidth - width) / 2
+        let contrast = NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast
+        let dark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+        let unselected = flow ? accent.withAlphaComponent(contrast ? 0.67 : (dark ? 0.49 : 0.39))
+                              : NSColor.labelColor.withAlphaComponent(0.25)
         for (index, bucket) in buckets.enumerated() {
             guard let tokens = bucket.tokens else { continue }   // 缺失日 = 缺口，不画、不当 0
             let x = CGFloat(index) * columnWidth + inset
             if bucket.day == comparisonState.baselineDay {
                 NSColor.labelColor.setFill()
+                if flow { NSRect(x: x - 1, y: 0, width: width + 2, height: 2).fill() }
             } else if index == selectedIndex {
                 accent.setFill()
             } else {
-                if flow {
-                    accent.withAlphaComponent(NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast ? 0.55 : 0.35).setFill()
-                } else { NSColor.labelColor.withAlphaComponent(0.25).setFill() }
+                unselected.setFill()
             }
             if tokens == 0 {
                 GLMPanelVisuals.dailyPath(in: NSRect(x: x, y: 1, width: width, height: 2), isZero: true).fill()   // 有记录的零日 = 基线短柱
@@ -127,6 +139,7 @@ final class GLMDailyChartCanvas: NSView {
 
     override func layout() {
         super.layout()
+        moveGuide(animated: false)
         installTrackingArea()
     }
 
@@ -343,9 +356,11 @@ final class GLMComparisonStrip: NSView {
         label.lineBreakMode = .byWordWrapping
         label.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         label.setAccessibilityElement(true)
-        let exit = NSButton(title: "退出比较", target: canvas, action: #selector(GLMDailyChartCanvas.exitComparison))
+        let exit = GLMPanelAction(title: "退出比较", target: canvas, action: #selector(GLMDailyChartCanvas.exitComparison))
         exit.identifier = NSUserInterfaceItemIdentifier("GLMRole.daily.exitComparison")
         exit.isBordered = false
+        exit.wantsLayer = true
+        exit.layer?.cornerRadius = 6
         exit.font = .systemFont(ofSize: 11, weight: .medium)
         exit.contentTintColor = GLMPeakTint.accent
         exit.toolTip = "退出比较（Esc）"
@@ -373,6 +388,9 @@ final class GLMComparisonStrip: NSView {
             self?.metrics.isHidden = text != nil
             label.isHidden = text == nil
             exit.isHidden = text == nil
+            if canvas?.flow == true, text != nil, label.stringValue != text {
+                GLMFlowMotion.enter(label, y: 1, opacity: 0.65, duration: GLMFlowMotion.quick)
+            }
             label.stringValue = text ?? ""
             label.toolTip = text
             label.setAccessibilityLabel(text ?? "")

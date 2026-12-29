@@ -119,14 +119,16 @@ extension AppDelegate {
             ])
             addCardContent(first, to: card)
             let bar = track(five, role: "fiveHour", name: "5 小时")
-            if let comparison = five.comparison {
+            if let comparison = five.comparison, five.persistentPaceWarning == nil {
                 let originalTitle = title.stringValue
                 bar.onInteraction = { [weak title, weak credits] inspecting in
+                    GLMFlowMotion.enter(credits, y: 2, duration: GLMFlowMotion.quick)
                     title?.stringValue = inspecting ? comparison.allowanceText : originalTitle
                     credits?.stringValue = inspecting ? comparison.statusText : normalCredit
                     credits?.textColor = inspecting ? five.flowDeltaTint : secondary
                 }
             }
+            bindFlowReading(bar, window: five, reset: time)
             note(five.persistentPaceWarning, color: GLMFlowPalette.warning, role: "fiveHour")
             status(five)
         }
@@ -176,13 +178,17 @@ extension AppDelegate {
                         .size(withAttributes: [.font: NSFont.systemFont(ofSize: balanceSize)]).width
                     let space = max(credit.intrinsicContentSize.width, allowance) + delta.intrinsicContentSize.width + 9
                     if space > width { secondLine = delta } else { balance.addArrangedSubview(delta) }
-                    bar.onInteraction = { [weak credit] inspecting in
-                        credit?.stringValue = inspecting ? comparison.allowanceText : normal
+                    if !urgent {
+                        bar.onInteraction = { [weak credit] inspecting in
+                            GLMFlowMotion.enter(credit, y: 2, duration: GLMFlowMotion.quick)
+                            credit?.stringValue = inspecting ? comparison.allowanceText : normal
+                        }
                     }
                 }
                 addCardContent(balance, to: card)
                 if let secondLine { addCardContent(secondLine, to: card) }
             }
+            bindFlowReading(bar, window: w, reset: time)
             status(w)
         }
 

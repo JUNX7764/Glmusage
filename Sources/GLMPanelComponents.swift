@@ -39,11 +39,13 @@ enum GLMPanelBackgroundStyle: String, CaseIterable {
 }
 
 final class GLMPanelBackground: NSView {
+    var flow = false { didSet { if oldValue != flow { needsDisplay = true } } }
     var opacity: CGFloat = 1 { didSet { needsDisplay = true } }
     override var wantsUpdateLayer: Bool { true }
     override func updateLayer() {
         effectiveAppearance.performAsCurrentDrawingAppearance {
-            layer?.backgroundColor = GLMPanelMaterial.solid.canvas.withAlphaComponent(opacity).cgColor
+            let fill = flow ? GLMRemainingColor.dynamic(0x202524, 0xFAFCFA) : GLMPanelMaterial.solid.canvas
+            layer?.backgroundColor = fill.withAlphaComponent(opacity).cgColor
         }
     }
     override func viewDidChangeEffectiveAppearance() {
@@ -160,14 +162,25 @@ final class GLMPanelAction: NSButton {
     // pillNeutral：版本胶囊专用新视觉态（常驻 6% / hover 12%），只影响该按钮，
     // 不改动其他按钮的普通 hover 分支（0/8%）
     var pillNeutral = false { didSet { needsDisplay = true } }
-    private var hovered = false { didSet { needsDisplay = true } }
+    var flowTint: NSColor? { didSet { needsDisplay = true } }
+    private var hovered = false {
+        didSet { if oldValue != hovered { needsDisplay = true } }
+    }
+    override func highlight(_ flag: Bool) {
+        super.highlight(flag)
+        guard isEnabled, isHighlighted == flag, GLMFlowMotion.allowed(self) else { return }
+        GLMFlowMotion.animate(layer, "opacity", from: flag ? 1 : 0.7, to: flag ? 0.7 : 1,
+                              duration: GLMFlowMotion.quick)
+    }
     override var wantsUpdateLayer: Bool { true }
     override func updateLayer() {
         effectiveAppearance.performAsCurrentDrawingAppearance {
-            let active = hovered || isHighlighted
+            let active = isEnabled && (hovered || isHighlighted)
             let dark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
             let color: NSColor
-            if prominent {
+            if let flowTint {
+                color = flowTint.withAlphaComponent(active ? 0.19 : (material.increasedContrast ? 0.15 : 0.085))
+            } else if prominent {
                 color = GLMPeakTint.prominentFill.withAlphaComponent(active ? 0.8 : 1)
             } else if subtleBackground, material.usesGlass {
                 color = GLMPeakTint.accent.withAlphaComponent(active ? (dark ? 0.40 : 0.30) : (dark ? 0.28 : 0.20))
@@ -178,7 +191,12 @@ final class GLMPanelAction: NSButton {
             } else {
                 color = NSColor.labelColor.withAlphaComponent(active ? (material.usesGlass ? 0.10 : 0.08) : 0)
             }
+            let oldColor = layer?.backgroundColor
             layer?.backgroundColor = color.cgColor
+            if let oldColor, oldColor != color.cgColor, GLMFlowMotion.allowed(self) {
+                GLMFlowMotion.animate(layer, "backgroundColor",
+                    from: layer?.presentation()?.backgroundColor ?? oldColor, to: color.cgColor, duration: GLMFlowMotion.quick)
+            }
             layer?.borderWidth = material.usesGlass && (prominent || subtleBackground || pillNeutral) ? 0.5 : 0
             layer?.borderColor = material.usesGlass && (subtleBackground || prominent)
                 ? GLMPeakTint.accent.withAlphaComponent(dark ? 0.30 : 0.22).cgColor
@@ -245,7 +263,7 @@ extension GLMPanelSnapshot.QuotaCard.Window {
     }
 }
 
-final class GLMQuotaBar: NSView {
+final class GLMQuotaBar: NSView, GLMFlowMotionStopping {
     enum Style { case classic, flowHeader, flowBody }
     private let style: Style
     private var isFlow: Bool { style != .classic }
@@ -254,6 +272,67 @@ final class GLMQuotaBar: NSView {
         return kind == .fiveHour ? ExplorerQuotaBarMetrics.primaryHeight : ExplorerQuotaBarMetrics.secondaryHeight
     }
     private let remaining: Double?
+    private(set) var displayedRemaining: Double?
+    private var fillTween: GLMFlowTween?
+    private var gapTween: GLMFlowTween?
+    private var gapAmount = 0.0
+    private var frameTimer: Timer?
+    private var pressed = false
+    private(set) var pinned = false
+    var onPin: ((Bool) -> Void)?
+    var onPinChanged: ((Bool) -> Void)?
+    var animatingFill: Bool { fillTween != nil }
+
+    func continueFill(from old: Double?) {
+        guard isFlow, GLMFlowMotion.allowed(self), let old, let remaining, old != remaining else { return }
+        displayedRemaining = old
+        fillTween = .init(from: old, to: remaining, start: ProcessInfo.processInfo.systemUptime,
+                          duration: GLMFlowMotion.geometry)
+        startFrames()
+    }
+
+    private func startFrames() {
+        guard frameTimer == nil else { return }
+        let timer = Timer(timeInterval: 1 / 60, repeats: true) { [weak self] timer in
+            guard let self else { timer.invalidate(); return }
+            guard GLMFlowMotion.allowed(self) else { self.stopMotion(); return }
+            let now = ProcessInfo.processInfo.systemUptime
+            if let fill = self.fillTween {
+                self.displayedRemaining = fill.value(at: now)
+                if self.displayedRemaining == fill.to { self.fillTween = nil }
+            }
+            if let gap = self.gapTween {
+                self.gapAmount = gap.value(at: now)
+                if self.gapAmount == gap.to { self.gapTween = nil }
+            }
+            self.needsDisplay = true
+            if self.fillTween == nil && self.gapTween == nil { self.stopMotion() }
+        }
+        frameTimer = timer
+        RunLoop.main.add(timer, forMode: .common)
+    }
+
+    func stopMotion() {
+        frameTimer?.invalidate()
+        frameTimer = nil
+        fillTween = nil
+        gapTween = nil
+        gapAmount = showsDetail ? 1 : 0
+        displayedRemaining = remaining
+        needsDisplay = true
+    }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        if window == nil {
+            pressed = false
+            hovered = false
+            focused = false
+            stopMotion()
+        }
+    }
+
+    deinit { frameTimer?.invalidate() }
     private let pacePermille: Int?
     private let kind: GLMQuotaWindowKind
     private let windowSnapshot: GLMPanelSnapshot.QuotaCard.Window
@@ -278,8 +357,13 @@ final class GLMQuotaBar: NSView {
         }
     }
     private var comparisonGapFrame: CGRect? {
-        GLMQuotaBarGeometry.comparisonGapFrame(width: bounds.width, remaining: remaining,
-                                               pacePermille: pacePermille, showsDetail: showsDetail, flow: isFlow)
+        guard var gap = GLMQuotaBarGeometry.comparisonGapFrame(width: bounds.width, remaining: displayedRemaining,
+            pacePermille: pacePermille, showsDetail: gapAmount > 0, flow: isFlow) else { return nil }
+        if let pacePermille, let displayedRemaining, displayedRemaining < Double(pacePermille) / 1000 {
+            gap.origin.x += gap.width * (1 - gapAmount)
+        }
+        gap.size.width *= gapAmount
+        return gap
     }
 
     var dotCountForTesting: Int { kind.divisions - 1 }
@@ -290,16 +374,20 @@ final class GLMQuotaBar: NSView {
         self.style = style
         self.windowSnapshot = window
         remaining = window.barFill.map { Double($0) / 200 }
+        displayedRemaining = remaining
         pacePermille = window.pacePermille
         kind = window.kind
-        detailText = window.interactionDetail
+        detailText = style == .classic ? window.interactionDetail : window.comparison?.detailText
         super.init(frame: .zero)
         translatesAutoresizingMaskIntoConstraints = false
         heightAnchor.constraint(equalToConstant: isFlow ? ExplorerQuotaBarMetrics.canvasHeight : 14).isActive = true
         focusRingType = .default
         toolTip = style != .classic ? nil : window.barHint + (detailText == nil ? "" : "；悬停或 Tab 聚焦查看匀速折算详情")
         setAccessibilityElement(true)
-        setAccessibilityRole(.image)
+        if isFlow && detailText != nil {
+            setAccessibilityRole(.button)
+            setAccessibilityHelp("按空格或点按固定匀速差值，再按取消")
+        } else { setAccessibilityRole(.image) }
         setAccessibilityLabel([name, window.barHint, window.comparison?.detailText]
             .compactMap { $0 }.joined(separator: "，"))
         setAccessibilityValue(window.resetText)
@@ -323,10 +411,51 @@ final class GLMQuotaBar: NSView {
     }
     func setRowHovered(_ value: Bool) { hovered = value }
 
+    func setPinned(_ active: Bool) {
+        guard isFlow, detailText != nil, pinned != active else { return }
+        pinned = active
+        onPinChanged?(active)
+        reportInteraction()
+        setAccessibilityValue(pinned ? "已固定，" + (detailText ?? "") : (showsDetail ? detailText : windowSnapshot.resetText))
+        needsDisplay = true
+    }
+
+    override func accessibilityPerformPress() -> Bool {
+        guard let onPin, window != nil else { return false }
+        onPin(!pinned)
+        return true
+    }
+
+    override func keyDown(with event: NSEvent) {
+        if [36, 49, 76].contains(event.keyCode), onPin != nil {
+            if !event.isARepeat { _ = accessibilityPerformPress() }
+        } else if event.keyCode == 53, pinned { onPin?(false) }
+        else { super.keyDown(with: event) }
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        if onPin != nil { pressed = true } else { super.mouseDown(with: event) }
+    }
+    override func mouseUp(with event: NSEvent) {
+        defer { pressed = false }
+        guard pressed, window != nil else { super.mouseUp(with: event); return }
+        let point = convert(event.locationInWindow, from: nil)
+        if bounds.contains(point), visibleRect.contains(point) { _ = accessibilityPerformPress() }
+    }
+
     private func reportInteraction() {
-        let next = detailText != nil && (hovered || focused)
+        let next = detailText != nil && (hovered || focused || pinned)
         guard next != showsDetail else { return }
         showsDetail = next
+        let target = next ? 1.0 : 0.0
+        if isFlow, GLMFlowMotion.allowed(self), gapAmount != target {
+            gapTween = .init(from: gapAmount, to: target, start: ProcessInfo.processInfo.systemUptime,
+                             duration: GLMFlowMotion.quick)
+            startFrames()
+        } else {
+            gapTween = nil
+            gapAmount = target
+        }
         needsDisplay = true
         setAccessibilityValue(next ? detailText : windowSnapshot.resetText)
         onInteraction?(next)
@@ -340,7 +469,7 @@ final class GLMQuotaBar: NSView {
         NSBezierPath(roundedRect: track, xRadius: radius, yRadius: radius).fill()
         var fill = track
         fill.size.width = 0
-        if let remaining, remaining > 0 {
+        if let remaining = displayedRemaining, remaining > 0 {
             fill.size.width = track.width * CGFloat(min(1, remaining))
             let path = NSBezierPath(roundedRect: fill, xRadius: radius, yRadius: radius)
             let low = windowSnapshot.persistentPaceWarning != nil || (kind == .sevenDay && remaining <= 0.10)
@@ -390,6 +519,10 @@ final class GLMQuotaBar: NSView {
 
         // 流光页首和正文均用深色描边，经典继续跟随系统外观。
         guard let marker else { return }
+        if isFlow, showsDetail {
+            (onHeader ? GLMFlowPalette.mint : GLMFlowPalette.accent).withAlphaComponent(pinned ? 0.6 : 0.30).setFill()
+            NSBezierPath(roundedRect: marker.insetBy(dx: -2, dy: -1), xRadius: 3, yRadius: 3).fill()
+        }
         let border = isFlow ? ExplorerQuotaBarMetrics.markerBorder : 1
         (isFlow ? GLMFlowPalette.header : NSColor.windowBackgroundColor).setFill()
         NSBezierPath(roundedRect: marker, xRadius: 1, yRadius: 1).fill()

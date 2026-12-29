@@ -5,6 +5,7 @@ extension AppDelegate {
     func updateFlowSurface(_ s: GLMPanelSnapshot) {
         flowHeaderBackdrop.isHidden = !s.isFlow
         headerRule?.isHidden = s.isFlow
+        panelBackground.flow = s.isFlow
         guard s.continuousBody, s.material.usesGlass else {
             flowBodyGlass?.removeFromSuperview()
             flowBodyGlass = nil
@@ -92,15 +93,23 @@ extension AppDelegate {
         brand.widthAnchor.constraint(lessThanOrEqualToConstant: nameWidth).isActive = true
         identity.widthAnchor.constraint(equalToConstant: nameWidth).isActive = true
         if let email = s.accountEmail {
+            let account = panelRow()
+            account.spacing = 4
+            let avatar = panelSymbol("person.crop.circle", color: GLMFlowPalette.mint)
+            avatar.symbolConfiguration = .init(pointSize: 11, weight: .medium)
+            avatar.setAccessibilityElement(false)
+            account.addArrangedSubview(avatar)
             let label = NSTextField(labelWithString: (s.accountEmailIsZCode ? "ZCode · " : "") + email)
             label.identifier = .init("GLMRole.header.account")
             label.font = .systemFont(ofSize: 11.5, weight: .regular)
             label.textColor = GLMFlowPalette.secondary
             label.lineBreakMode = .byTruncatingMiddle
-            label.widthAnchor.constraint(equalToConstant: nameWidth).isActive = true
+            label.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+            account.widthAnchor.constraint(equalToConstant: nameWidth).isActive = true
             label.toolTip = s.accountEmailIsZCode ? "ZCode 登录邮箱：\(email)（可能与套餐账号不同）" : email
             label.setAccessibilityLabel(label.toolTip)
-            identity.addArrangedSubview(label)
+            account.addArrangedSubview(label)
+            identity.addArrangedSubview(account)
         }
         header.addArrangedSubview(identity)
         header.addArrangedSubview(version)
@@ -136,17 +145,65 @@ extension AppDelegate {
         button.identifier = .init("GLMRole.footer.details")
         button.isBordered = false
         button.wantsLayer = true; button.layer?.cornerRadius = 6
+        button.flowTint = GLMFlowPalette.accent
         button.contentTintColor = GLMFlowPalette.ink
         button.attributedTitle = NSAttributedString(string: label, attributes: [
             .font: NSFont.systemFont(ofSize: 12.5, weight: .semibold), .foregroundColor: GLMFlowPalette.ink])
         button.image = NSImage(systemSymbolName: s.flowSummary ? "chevron.down" : "chevron.up", accessibilityDescription: nil)?
             .withSymbolConfiguration(.init(pointSize: 10, weight: .medium))
         button.imagePosition = .imageTrailing
+        button.imageHugsTitle = true
         button.setAccessibilityExpanded(!s.flowSummary)
         button.isHidden = !s.offersFlowDetails
         button.isEnabled = s.offersFlowDetails
-        button.widthAnchor.constraint(equalToConstant: s.offersFlowDetails ? 75 : 0).isActive = true
+        button.widthAnchor.constraint(equalToConstant: s.offersFlowDetails ? 83 : 0).isActive = true
         button.heightAnchor.constraint(equalToConstant: 28).isActive = true
         return button
+    }
+}
+
+extension GLMPanelSnapshot {
+    enum FlowRefresh: Equatable { case idle, busy, updated, unchanged, failure }
+    var flowRefresh: FlowRefresh {
+        guard isFlow else { return .idle }
+        if refreshBusy { return .busy }
+        if failureSummary != nil || flowFailure != nil || quotaFailure != nil { return .failure }
+        guard !refreshInFlight, let receipt = refreshReceipt else { return .idle }
+        return receipt.text == "额度无变化" ? .unchanged : .updated
+    }
+}
+
+extension AppDelegate {
+    func styleFlowRefresh(_ refresh: GLMPanelAction, _ s: GLMPanelSnapshot) {
+        let symbol: String
+        let label: String
+        let tint: NSColor
+        switch s.flowRefresh {
+        case .busy:
+            symbol = "hourglass"
+            label = "正在刷新"
+            tint = GLMFlowPalette.accent
+        case .failure:
+            symbol = "exclamationmark.circle"
+            label = "部分数据未更新，点击重试"
+            tint = GLMRemainingColor.color(0.10)
+        case .updated, .unchanged:
+            symbol = "checkmark"
+            label = (s.refreshReceipt?.text ?? "") + "，再次刷新"
+            tint = GLMFlowPalette.accent
+        case .idle:
+            symbol = "arrow.clockwise"
+            label = "刷新数据"
+            tint = s.material.foreground(.secondaryLabelColor)
+        }
+        if !s.refreshBusy || s.staticBusyIndicator {
+            refresh.image = NSImage(systemSymbolName: symbol, accessibilityDescription: label)?
+                .withSymbolConfiguration(.init(pointSize: 13, weight: .medium))
+        }
+        refresh.layer?.cornerRadius = 14
+        refresh.contentTintColor = tint
+        refresh.flowTint = s.flowRefresh == .idle || s.refreshBusy ? nil : tint
+        refresh.toolTip = label + "（⌘R）"
+        refresh.setAccessibilityLabel(label)
     }
 }

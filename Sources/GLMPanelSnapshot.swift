@@ -3,7 +3,7 @@ import Foundation
 // MARK: - 面板内容快照（L1 无变化跳过重建 / L2 逐卡增量的比较基准）
 //
 // 口径（2026-11-21 面板性能加固）：
-// - 快照字段 = buildPanel 实际渲染的最终展示值：原始 Date 一律先转成展示字符串
+// - 快照字段 = buildPanel 实际渲染的最终展示值：除流光的官方窗口边界用于防止跨周期插值，其余 Date 先转成展示字符串
 //   （Fmt 系列，分钟粒度），连续比例量化为档位（进度条 0.5%、参考线 0.1%、颜色带取整百分比），
 //   保证「快照相等 ⇔ 渲染内容相等」。分钟粒度意味着 lastOK/重置时间等至多每分钟
 //   产生一次可感知差异，不会让 10s 刷新把快照每轮都打脏。
@@ -58,9 +58,11 @@ struct GLMPanelSnapshot: Equatable {
     // 空串 = 无数据（底栏显示「—」）；refreshInFlight 仅手动刷新在飞为 true，
     // 自动 10s 轮询不置位。修复连接时也要显示失败信号。
     var quotaFailure: String?
+    var flowFailure: GLMRefreshFailureItem?
     var quotaLastOKText = ""
     var refreshInFlight = false       // 逻辑在飞：立即禁用按钮
     var refreshBusy = false           // 视觉忙碌：延迟 200ms，快速完成不闪转圈
+    var staticBusyIndicator = false
     var refreshReceipt: GLMRefreshReceipt?
     var failureSummary: GLMRefreshFailureSummary?
     var showingFailureDetails = false
@@ -70,6 +72,7 @@ struct GLMPanelSnapshot: Equatable {
 
     struct QuotaCard: Equatable {
         struct Window: Equatable {
+            var cycle: GLMFlowQuotaID?
             var kind = GLMQuotaWindowKind.fiveHour
             var percentText = "—"
             var muted = false
@@ -180,6 +183,7 @@ struct GLMPanelSnapshot: Equatable {
         struct Model: Equatable {
             var name: String
             var tokensText: String
+            var share: Double?
         }
         struct Window: Equatable {
             var totalTokensText = "--"
@@ -207,6 +211,7 @@ struct GLMPanelSnapshot: Equatable {
     // MARK: 每日用量卡
 
     struct DailyCard: Equatable {
+        var visibleDays = 30
         var buckets: [GLMDayBucket]?
         var selectedIndex: Int?
         var baselineDay: Date?

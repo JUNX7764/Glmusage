@@ -2,7 +2,7 @@ import Cocoa
 
 extension AppDelegate {
     /// 面板树内容快照：收敛 buildPanel 实际读取的全部输入（字段口径见 GLMPanelSnapshot 头注）。
-    /// 只在主线程调用；原始 Date 一律转分钟粒度展示文案，连续比例量化，保证快照相等 ⇔ 渲染相等。
+    /// 只在主线程调用；时间文案转分钟粒度，流光单独保留官方重置边界，连续比例量化，保证快照相等 ⇔ 渲染相等。
     func currentPanelSnapshot() -> GLMPanelSnapshot {
         let now = Date()
         let recovery = GLMConnectionRecovery.action(quotaError: usage.quotaError, resetError: usage.resetCardsError)
@@ -43,6 +43,7 @@ extension AppDelegate {
         }
         s.refreshInFlight = manualRefreshInFlight
         s.refreshBusy = manualRefreshState.showsBusy
+        s.staticBusyIndicator = s.isFlow && s.refreshBusy && GLMFlowMotion.reduced
         s.refreshReceipt = manualRefreshReceipt
         // 额度卡
         let flow = s.isFlow
@@ -51,6 +52,10 @@ extension AppDelegate {
             var window = GLMPanelSnapshot.QuotaCard.Window()
             window.kind = kind
             if let entry {
+                if flow, let reset = entry.reset, reset.timeIntervalSince1970.isFinite,
+                   entry.limit.isFinite, entry.limit > 0 {
+                    window.cycle = .init(connection: planConnectionGeneration, kind: kind, reset: reset, limit: entry.limit)
+                }
                 let ratio = entry.usedRemainingRatio
                 let levels = GLMPanelSnapshot.quantizedRatio(ratio)
                 window.percentText = Fmt.pct(ratio)
@@ -139,7 +144,15 @@ extension AppDelegate {
                     + "本机 Start Plan \(Fmt.tokens(stats.startTokens)) · \(stats.startCalls) 次"
             }
             window.models = (stats.map { TokenModelList.visible($0.byModel) } ?? [])
-                .map { .init(name: $0.name, tokensText: Fmt.tokens($0.tokens)) }
+                .map { model in
+                    var row = GLMPanelSnapshot.UsageCard.Model(name: model.name, tokensText: Fmt.tokens(model.tokens))
+                    if flow, !stale, error == nil, let total = stats?.totalTokens,
+                       total.isFinite, total > 0, (0...total).contains(model.tokens) {
+                        let perMille = (model.tokens / total * 1_000).rounded()
+                        row.share = model.tokens > 0 ? max(1, perMille) / 1_000 : 0
+                    }
+                    return row
+                }
             if commonLocalFailure { return window }
             if needsPlanConnection && error == usage.quotaError {
                 if let last { window.lastOKLine = "\(name)上次更新 \(Fmt.lastOK(last))" }
@@ -157,6 +170,7 @@ extension AppDelegate {
         s.usage.sevenDays = usageWindow("近 7 天", usage.tokens7d, tokens7dLastOK, tokens7dStale, usage.tokens7dError)
         s.usage.thirtyDays = usageWindow("近 30 天", usage.tokens30d, tokens30dLastOK, tokens30dStale, usage.tokens30dError)
         // 每日用量卡
+        s.daily.visibleDays = flow ? flowDailyDays : 30
         s.daily.buckets = usage.dailyTokens
         s.daily.selectedIndex = dailySelectedIndex
         s.daily.baselineDay = dailyBaselineDay
@@ -251,7 +265,12 @@ extension AppDelegate {
         s.cache = statsCard(.cache, period: cacheStatsPeriod)
 
         // 多通道失败只在 footer 集中展示完整原因；卡片保留旧值和“未更新”状态，不重复刷屏。
-        if let summary = GLMRefreshFailureSummary(items: currentRefreshFailureItems()) {
+        let failures = currentRefreshFailureItems()
+        if flow, failures.count == 1, let item = failures.first {
+            s.flowFailure = .init(category: item.category, error: GLMRefreshFailureSummary.sanitized(item.error),
+                                  lastSuccess: item.lastSuccess)
+        }
+        if let summary = GLMRefreshFailureSummary(items: failures) {
             s.failureSummary = summary
             s.showingFailureDetails = showingFailureDetails && !showingCardSettings
             if usage.fiveHourError != nil {

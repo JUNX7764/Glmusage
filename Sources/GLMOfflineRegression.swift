@@ -22,6 +22,7 @@ enum GLMOfflineRegression {
             let now = Date(timeIntervalSince1970: 1_800_000_000)
             try testResetCardPresentation(now: now)
             try testFlowDesign()
+            try testFlowTransitions(at: now)
             try testUnifiedUsage(root: root)
             try testTransportBoundaries(now: now)
 
@@ -82,8 +83,8 @@ enum GLMOfflineRegression {
             let receiptReset = now.addingTimeInterval(3_600)
             func receiptBaseline(_ connection: UInt64, _ five: Double?, _ week: Double?) -> GLMRefreshQuotaBaseline {
                 GLMRefreshQuotaBaseline(connection: connection,
-                    fiveHour: five.map { GLMRefreshQuotaWindow(percentText: Fmt.pct($0 / 100), resetAt: receiptReset) },
-                    week: week.map { GLMRefreshQuotaWindow(percentText: Fmt.pct($0 / 100), resetAt: receiptReset) })
+                    fiveHour: five.map { GLMRefreshQuotaWindow(percentText: Fmt.pct($0 / 100), resetAt: receiptReset, limit: 100) },
+                    week: week.map { GLMRefreshQuotaWindow(percentText: Fmt.pct($0 / 100), resetAt: receiptReset, limit: 100) })
             }
             let receiptBefore = receiptBaseline(3, 80, 60)
             try expect(GLMRefreshReceipt.comparing(before: receiptBefore,
@@ -1696,6 +1697,13 @@ enum GLMOfflineRegression {
             try expect(dailyState.validate(buckets: [dailyToday, dailyMissing], now: dailyNow,
                                             calendar: shanghaiCal) && dailyState.baselineDay == nil,
                        "refresh invalidates missing or today baseline")
+            let oldDays = [dailyHundred, dailyZero, dailyMissing]
+            let shifted = oldDays + [dailyToday]
+            dailyState = .init(baselineDay: dailyHundred.day)
+            try expect(GLMDailyComparisonState.remappedSelection(0, from: oldDays, to: shifted, visibleDays: 3) == nil
+                       && GLMDailyComparisonState.remappedSelection(1, from: oldDays, to: shifted, visibleDays: 3) == 1
+                       && dailyState.validate(buckets: shifted, now: dailyNow, visibleDays: 3, calendar: shanghaiCal),
+                       "an offscreen date must not remain selected or pinned after midnight")
 
             // 头部邮箱门禁（resolveAccountEmail 全集成路径，不读真实凭据）：
             // env 覆盖 / 单候选 / 多候选 / 无有效 OAuth → 一律隐藏；仅纯 OAuth 回退 + rawProfile.email 展示
@@ -2550,5 +2558,52 @@ extension GLMOfflineRegression {
         try expect(!notice.hasFlowQuotaHeader && !notice.peakFollowsQuota && !notice.canCheckVersion && !notice.updateButtonVisible,
                    "progress row separates quota from header")
         print("GLM flow surfaces: PASS (512 visibility masks, 3 orders, overview and details)")
+    }
+}
+
+extension GLMOfflineRegression {
+    private static func testFlowTransitions(at now: Date) throws {
+        typealias Window = GLMPanelSnapshot.QuotaCard.Window
+        let edge = now.addingTimeInterval(3600)
+        var previous = Window()
+        previous.cycle = .init(connection: 4, kind: .fiveHour, reset: edge, limit: 100)
+        previous.resetPhase = .scheduled
+        previous.pacePermille = 200
+        previous.barFill = 80
+        previous.percentText = "40%"
+        var next = previous
+        try expect(next.change(from: previous, at: now) == .none, "identical flow window must stay quiet")
+        next.barFill = 40
+        try expect(next.change(from: previous, at: now) == .amount, "same-cycle level change")
+        next.cycle = .init(connection: 5, kind: .fiveHour, reset: edge, limit: 100)
+        try expect(next.change(from: previous, at: now) == .replace, "never blend connections")
+        next.cycle = .init(connection: 4, kind: .fiveHour, reset: edge, limit: 200)
+        try expect(next.change(from: previous, at: now) == .replace, "never blend different plan limits")
+        next.cycle = .init(connection: 4, kind: .fiveHour, reset: edge.addingTimeInterval(1), limit: 100)
+        try expect(next.change(from: previous, at: now) == .replace, "sub-minute reset correction is not renewal")
+        try expect(next.change(from: previous, at: edge) == .renewed, "past edge and fresh cycle")
+        next = previous
+        next.muted = true
+        try expect(next.flowID == nil && next.flowPower == 0 && next.change(from: previous, at: now) == .invalidated,
+                   "stale quota cannot animate or retain inspection")
+        next.muted = false
+        next.barFill = nil
+        try expect(next.flowID == nil && next.flowPower == 0, "unknown cannot become zero")
+        next.barFill = 0
+        next.bandPercent = 0
+        try expect(next.flowID != nil && next.flowPower > 0, "known empty is different from missing")
+        let fill = GLMFlowTween(from: 0.8, to: 0.2, start: 1, duration: 0.25)
+        let mid = fill.value(at: 1.125)
+        let interrupted = GLMFlowTween(from: mid, to: 0.6, start: 1.125, duration: 0.25)
+        try expect(fill.value(at: 0.8) == 0.8 && mid > 0.2 && mid < 0.5 && fill.value(at: 1.25) == 0.2
+                   && interrupted.value(at: 1.125) == mid && interrupted.value(at: 1.375) == 0.6,
+                   "interruptible quota easing must start on screen and finish exactly")
+        let current = GLMRefreshQuotaWindow(percentText: "39%", resetAt: edge, limit: 100)
+        let new = GLMRefreshQuotaWindow(percentText: "90%", resetAt: edge.addingTimeInterval(1), limit: 100)
+        let receipt = GLMRefreshReceipt.comparing(before: .init(connection: 4, fiveHour: current, week: current),
+            after: .init(connection: 4, fiveHour: new, week: current), hasFailures: false)
+        try expect(receipt?.changedWindows.isEmpty == true && receipt?.text == "额度窗口已更新",
+                   "cross-cycle refresh receipt must not compare values")
+        print("GLM flow transitions: PASS (identity, renewal, missing, zero, interruption, receipts)")
     }
 }

@@ -5,13 +5,17 @@ extension AppDelegate {
     func makeFlowDaily(_ s: GLMPanelSnapshot) -> GLMPanelCard {
         let card = s.sectionCard(.daily)
         let daily = s.daily
-        let buckets = daily.buckets ?? []
+        let allDays = daily.buckets ?? []
+        let buckets = Array(allDays.suffix(daily.visibleDays))
+        let offset = allDays.count - buckets.count
+        let rangeName = "近 \(daily.visibleDays) 天"
         let expanded = s.showsExpandedDaily
         let compact = s.flowSummary
         let narrow = panelContentWidth < 320
         let chartHeight: CGFloat = narrow ? 39 : 46
         let ticksHeight: CGFloat = 22
         let calls = s.flowTodayCalls
+        let shortCalls = s.usage.today.totalCallsText + " 次"
         let material = s.material
         card.content.spacing = 5
 
@@ -33,18 +37,22 @@ extension AppDelegate {
         head.spacing = expanded ? 5 : 6
         head.addArrangedSubview(title)
         if expanded { head.addArrangedSubview(value) }
+        let canFilter = expanded && allDays.count > 7
+        if canFilter && !compact { head.addArrangedSubview(panelDisclosure(expanded: true)) }
         head.addArrangedSubview(panelSpacer())
-        head.addArrangedSubview(period)
+        if !canFilter { head.addArrangedSubview(period) }
         let toggle = GLMPanelAction(title: "", target: self, action: #selector(toggleDaily))
         toggle.identifier = .init("GLMRole.daily.toggle")
         toggle.isBordered = false; toggle.wantsLayer = true; toggle.layer?.cornerRadius = 5
         toggle.setAccessibilityLabel((expanded ? "收起" : "展开") + "每日用量")
         toggle.setAccessibilityExpanded(expanded)
+        let holder = NSView()
+        let top: NSView
         if compact {
             head.heightAnchor.constraint(equalToConstant: 24).isActive = true
-            addCardContent(head, to: card)
+            top = head
         } else {
-            head.addArrangedSubview(panelDisclosure(expanded: expanded))
+            if !canFilter { head.addArrangedSubview(panelDisclosure(expanded: expanded)) }
             head.translatesAutoresizingMaskIntoConstraints = false
             toggle.addSubview(head)
             NSLayoutConstraint.activate([
@@ -53,8 +61,38 @@ extension AppDelegate {
                 head.trailingAnchor.constraint(equalTo: toggle.trailingAnchor),
                 head.centerYAnchor.constraint(equalTo: toggle.centerYAnchor)
             ])
-            addCardContent(toggle, to: card)
+            top = toggle
         }
+        if canFilter {
+            // 与展开按钮并列命中，筛选范围不触发折叠，调用量和环比仍使用完整数据。
+            let range = GLMPanelAction(title: "", target: self, action: #selector(showDailyRange(_:)))
+            range.identifier = .init("GLMRole.daily.range")
+            range.isBordered = false
+            range.wantsLayer = true
+            range.layer?.cornerRadius = 5
+            range.contentTintColor = GLMFlowPalette.accent
+            let caret = panelSymbol("chevron.up.chevron.down", color: GLMFlowPalette.accent)
+            caret.symbolConfiguration = .init(pointSize: 9, weight: .medium)
+            for v in [period, caret] { v.translatesAutoresizingMaskIntoConstraints = false; range.addSubview(v) }
+            range.toolTip = "切换每日用量范围 · " + rangeName
+            range.setAccessibilityLabel(range.toolTip)
+            for v in [top, range] { v.translatesAutoresizingMaskIntoConstraints = false; holder.addSubview(v) }
+            NSLayoutConstraint.activate([
+                top.leadingAnchor.constraint(equalTo: holder.leadingAnchor),
+                top.topAnchor.constraint(equalTo: holder.topAnchor),
+                top.bottomAnchor.constraint(equalTo: holder.bottomAnchor),
+                top.trailingAnchor.constraint(equalTo: range.leadingAnchor, constant: -1),
+                period.leadingAnchor.constraint(equalTo: range.leadingAnchor, constant: 4),
+                period.centerYAnchor.constraint(equalTo: range.centerYAnchor),
+                caret.leadingAnchor.constraint(equalTo: period.trailingAnchor, constant: 4),
+                caret.centerYAnchor.constraint(equalTo: range.centerYAnchor),
+                caret.trailingAnchor.constraint(equalTo: range.trailingAnchor, constant: -2),
+                range.heightAnchor.constraint(equalToConstant: 24),
+                range.centerYAnchor.constraint(equalTo: holder.centerYAnchor),
+                range.trailingAnchor.constraint(equalTo: holder.trailingAnchor)
+            ])
+            addCardContent(holder, to: card)
+        } else { addCardContent(top, to: card) }
         guard expanded else {
             if daily.pendingNote { period.stringValue = "待更新" }
             else if let last = buckets.last, Calendar.current.isDateInToday(last.day), let tokens = last.tokens {
@@ -68,7 +106,7 @@ extension AppDelegate {
                 // 沿用柱图和日期行的高度，首次加载和恢复时不挤动下方卡片。
                 title.stringValue = "今日用量"
                 value.stringValue = "—"
-                period.stringValue = "近 30 天"
+                period.stringValue = rangeName
                 let empty = NSView()
                 empty.identifier = .init("GLMRole.daily.empty")
                 let note = panelLabel(daily.pendingNote ? "每日用量待更新" : "每日用量暂不可用", color: .secondaryLabelColor)
@@ -102,7 +140,17 @@ extension AppDelegate {
                     .font: NSFont.systemFont(ofSize: 11), .foregroundColor: material.foreground(.secondaryLabelColor)]))
             }
             value.attributedStringValue = reading
-            period.stringValue = daily.pendingNote ? "待更新" : today ? (calls ?? "近 30 天") : "近 30 天"
+            var caption = rangeName
+            if today, let calls {
+                let days = " · \(daily.visibleDays) 天"
+                let available = panelContentWidth - 2 * GLMFlowPalette.inset - (compact ? 33 : 47)
+                    - title.intrinsicContentSize.width - reading.size().width
+                caption = [calls + days, shortCalls + days, calls].first { candidate in
+                    (candidate as NSString).size(withAttributes: [.font: NSFont.systemFont(ofSize: 11.5)]).width <= available
+                } ?? rangeName
+            }
+            period.stringValue = daily.pendingNote ? "待更新" : caption
+            period.toolTip = today ? [rangeName, calls].compactMap { $0 }.joined(separator: " · ") : rangeName
             let detail = GLMDailyUsageSectionView.dayText(for: bucket.day) + " " + reading.string + " " + period.stringValue
             toggle.setAccessibilityValue(detail)
             value.setAccessibilityLabel(detail)
@@ -114,17 +162,18 @@ extension AppDelegate {
         canvas.identifier = .init("GLMRole.daily.canvas")
         canvas.setAccessibilityElement(true)
         canvas.setAccessibilityRole(.group)
-        canvas.setAccessibilityLabel("近 30 天每日用量，左右方向键选择日期，空格固定比较日，Esc 取消比较")
+        canvas.setAccessibilityLabel(rangeName + "每日用量，左右方向键选择日期，空格固定比较日，Esc 取消比较")
         canvas.onSelect = { [weak self] index in
             show(index)
-            self?.dailySelectedIndex = index
-            self?.lastPanelSnapshot?.daily.selectedIndex = index
+            GLMFlowMotion.enter(value, opacity: 0.66, duration: GLMFlowMotion.quick)
+            self?.dailySelectedIndex = index + offset
+            self?.lastPanelSnapshot?.daily.selectedIndex = index + offset
         }
         canvas.onBaselineChange = { [weak self] day in
             self?.dailyBaselineDay = day
             self?.lastPanelSnapshot?.daily.baselineDay = day
         }
-        canvas.configure(buckets: buckets, initialIndex: daily.selectedIndex ?? buckets.count - 1,
+        canvas.configure(buckets: buckets, initialIndex: daily.selectedIndex.map { $0 - offset } ?? buckets.count - 1,
                          baselineDay: daily.baselineDay)
         canvas.heightAnchor.constraint(equalToConstant: chartHeight).isActive = true
         addCardContent(canvas, to: card)
@@ -141,7 +190,7 @@ extension AppDelegate {
             tick.alignment = alignment
             ticks.addArrangedSubview(tick)
         }
-        let pair = GLMUsageComparison.dailyPair(buckets: buckets)
+        let pair = GLMUsageComparison.dailyPair(buckets: allDays)
         let strip = GLMComparisonStrip(pairs: [("日环比", pair.dayOnDay), ("7 日环比", pair.weekOnWeek)], continuous: true)
         if compact {
             let band = NSView()
@@ -166,5 +215,25 @@ extension AppDelegate {
             addCardContent(strip, to: card)
         }
         return card
+    }
+
+    @objc private func showDailyRange(_ sender: NSButton) {
+        let menu = NSMenu()
+        for days in [7, 30] {
+            let item = menu.addItem(withTitle: "近 \(days) 天", action: #selector(selectDailyRange(_:)), keyEquivalent: "")
+            item.target = self
+            item.tag = days
+            item.state = flowDailyDays == days ? .on : .off
+        }
+        presentPanelMenu(menu, from: sender)
+    }
+
+    @objc func selectDailyRange(_ item: NSMenuItem) {
+        guard panelDesign == .flow, [7, 30].contains(item.tag), flowDailyDays != item.tag else { return }
+        flowDailyDays = item.tag
+        dailySelectedIndex = nil
+        dailyBaselineDay = nil
+        rebuildPanel()
+        GLMFlowMotion.enter(findPanelView(panelRoot, identifier: "GLMRole.daily.canvas"), y: 3)
     }
 }

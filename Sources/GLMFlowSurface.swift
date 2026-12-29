@@ -9,8 +9,8 @@ enum GLMFlowPalette {
     static let amber = color(0xFFD39F)
     static let warning = color(0xFFB496)
     static let secondary = color(0xC1DED7)
-    static let header = color(0x082121)
-    static let base = color(0x0C322D)
+    static let header = color(0x0C2023)
+    static let base = color(0x0F2E2B)
     static let divider = NSColor.white.withAlphaComponent(0.16)
 
     static func color(_ hex: UInt32) -> NSColor {
@@ -21,8 +21,13 @@ enum GLMFlowPalette {
 
 final class GLMFlowHeaderBackdrop: NSView {
     override func draw(_ dirtyRect: NSRect) {
-        GLMFlowPalette.header.setFill()
-        bounds.fill()
+        NSGradient(starting: GLMFlowPalette.header, ending: GLMFlowPalette.color(0x101D22))?
+            .draw(in: bounds, angle: 90)
+        NSColor.white.withAlphaComponent(0.16).setStroke()
+        let rim = NSBezierPath(roundedRect: bounds.insetBy(dx: 0.35, dy: 0.35), xRadius: 16, yRadius: 16)
+        NSBezierPath(rect: NSRect(x: 0, y: bounds.midY, width: bounds.width, height: bounds.height / 2)).addClip()
+        rim.lineWidth = 0.7
+        rim.stroke()
     }
     override func hitTest(_ point: NSPoint) -> NSView? { nil }
 }
@@ -35,10 +40,13 @@ struct GLMFlowSurface {
     let rule: Bool
     let increasedContrast: Bool
     let strength: CGFloat
+    let glow: NSColor
 
     init(_ id: GLMPanelCardID, snapshot s: GLMPanelSnapshot) {
         increasedContrast = s.material.increasedContrast
         strength = s.quota.fiveHour.flowPower
+        let warmth = max(0, min(1, (144 - CGFloat(s.quota.fiveHour.barFill ?? 0)) / 100))
+        glow = GLMFlowPalette.color(0x31BB93).blended(withFraction: warmth, of: GLMFlowPalette.color(0xDA8146)) ?? .clear
         switch id {
         case .quota where s.hasFlowQuotaHeader:
             kind = .quota; top = 7; bottom = 12; rule = false
@@ -91,12 +99,12 @@ final class GLMFlowSurfaceView: NSView {
         case .quota:
             NSGradient(starting: Palette.header, ending: Palette.base)?
                 .draw(from: .zero, to: NSPoint(x: 0, y: bounds.height), options: .drawsAfterEndingLocation)
-            let strength = surface.strength * (surface.increasedContrast ? 0.12 : 0.32)
+            let strength = surface.strength * (surface.increasedContrast ? 0 : 0.41)
             let center = NSPoint(x: bounds.width * 0.76, y: 73)
-            let tint = Palette.color(0x2B9D77)
+            let tint = surface.glow
             NSGradient(colors: [tint.withAlphaComponent(strength), tint.withAlphaComponent(0)])?
                 .draw(fromCenter: center, radius: 0, toCenter: center,
-                      radius: max(1, min(bounds.width * 0.47, bounds.height - center.y)), options: [])
+                      radius: max(1, min(bounds.width * 0.55, bounds.height - center.y)), options: [])
             // 让大面积光晕无缝过渡到固定页眉。
             NSGradient(starting: Palette.header, ending: Palette.header.withAlphaComponent(0))?
                 .draw(from: .zero, to: NSPoint(x: 0, y: 45), options: [])

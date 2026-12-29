@@ -19,6 +19,7 @@ extension AppDelegate {
     /// 全量装配：拆掉 root 内容树整体重装（Stage 1 语义），结构变化与首次配置走这里。
     func buildPanel(with s: GLMPanelSnapshot) {
         GLMPanelUI.$material.withValue(s.material) {
+        let reflow = GLMFlowReflow(self, to: s)
         let restoreHistoryFocus = historyCanvasForFocus.map { canvas in
             canvas.window?.firstResponder === canvas
         } ?? false
@@ -174,6 +175,7 @@ extension AppDelegate {
                   let id = GLMPanelCardID(rawValue: String(raw.dropFirst("GLMPanelCard.".count))) else { continue }
             panelCardRefreshCounts[id, default: 0] += 1
         }
+        reflow?.apply(self, s)
         tracePopover("rebuild")
         }
     }
@@ -186,6 +188,7 @@ extension AppDelegate {
             buildPanel(with: new)
             return
         }
+        let reflow = GLMFlowReflow(self, to: new)
         let savedPosition = positionForLayout(next: new)
         let savedFocus = capturePanelFocus()
         var changed = false
@@ -204,6 +207,8 @@ extension AppDelegate {
         if old.material != new.material || old.updateMessage != new.updateMessage
             || old.quotaLastOKText != new.quotaLastOKText || old.refreshInFlight != new.refreshInFlight
             || old.refreshBusy != new.refreshBusy || old.refreshReceipt != new.refreshReceipt
+            || old.staticBusyIndicator != new.staticBusyIndicator
+            || old.flowFailure != new.flowFailure
             || old.failureSummary != new.failureSummary || old.quotaFailure != new.quotaFailure
             || (!new.isFlow && old.updateAvailable != new.updateAvailable) {
             panelInstall(makePanelFooter(new), in: panelFooterSlot)
@@ -215,6 +220,7 @@ extension AppDelegate {
         if !new.isSecondaryPage { wirePanelFocusChain(new) }
         restorePanelFocus(savedFocus)
         finishPanelLayout(position: savedPosition, reason: "update")
+        reflow?.apply(self, new)
         }
     }
 
@@ -308,14 +314,27 @@ extension AppDelegate {
                 }
             case .usage:
                 if let toggle = findPanelView(card, identifier: "GLMRole.usage.section") { chain.append(toggle) }
+                if s.isFlow {
+                    for i in 0..<3 {
+                        if let button = findPanelView(card, identifier: "GLMRole.usage.window.\(i)") as? NSButton,
+                           button.isEnabled { chain.append(button) }
+                    }
+                }
             case .daily:
                 if let toggle = findPanelView(card, identifier: "GLMRole.daily.toggle") { chain.append(toggle) }
                 if let canvas = findPanelView(card, identifier: "GLMRole.daily.canvas") {
                     chain.append(canvas)
+                    if let range = findPanelView(card, identifier: "GLMRole.daily.range") { chain.append(range) }
                     if let exit = findPanelView(card, identifier: "GLMRole.daily.exitComparison") { chain.append(exit) }
                 }
             case .history:
                 if let toggle = findPanelView(card, identifier: "GLMRole.history.section") { chain.append(toggle) }
+                if s.isFlow && s.structure.historyExpanded {
+                    for role in ["older", "latest", "newer", "earlier"] {
+                        if let control = findPanelView(card, identifier: "GLMRole.history." + role) as? NSButton,
+                           control.isEnabled { chain.append(control) }
+                    }
+                }
                 if s.structure.historyExpanded, let canvas = findPanelView(card, identifier: "GLMRole.history.canvas") { chain.append(canvas) }
             case .mcp:
                 if let toggle = findPanelView(card, identifier: "GLMRole.mcp.section") { chain.append(toggle) }
@@ -469,6 +488,7 @@ extension AppDelegate {
 
     func panelDisclosure(expanded: Bool, color: NSColor = .secondaryLabelColor) -> NSImageView {
         let arrow = NSImageView(image: NSImage(systemSymbolName: expanded ? "chevron.down" : "chevron.right", accessibilityDescription: nil) ?? NSImage())
+        arrow.identifier = .init("GLMFlowDisclosure")
         arrow.contentTintColor = GLMPanelUI.material.foreground(color)
         arrow.symbolConfiguration = .init(pointSize: 10, weight: .regular)
         arrow.widthAnchor.constraint(equalToConstant: 14).isActive = true
@@ -828,6 +848,8 @@ extension AppDelegate {
             item.isBordered = false; item.wantsLayer = true; item.layer?.cornerRadius = 5; item.tag = index
             item.identifier = NSUserInterfaceItemIdentifier("GLMRole.usage.window.\(index)")
             item.isEnabled = !models.isEmpty
+            item.setAccessibilityExpanded(expanded)
+            if s.isFlow, expanded { item.flowTint = GLMFlowPalette.accent }
             let summary = "\(name)，Token \(stats.totalTokensText == "--" ? "暂无数据" : stats.totalTokensText)，调用 \(stats.totalCallsText == "--" ? "暂无数据" : stats.totalCallsText) 次"
             item.setAccessibilityLabel((outdated ? "未更新，" : "") + summary + (models.isEmpty ? "，无模型明细" : "，\(expanded ? "收起" : "展开")模型明细"))
             item.toolTip = stats.sourceDetail ?? (models.isEmpty ? "暂无模型明细" : (expanded ? "收起模型明细" : "展开模型明细"))
@@ -842,6 +864,27 @@ extension AppDelegate {
             if expanded {
                 for (modelIndex, model) in models.enumerated() {
                     let detail = tableCells([model.name, model.tokensText, ""], header: false, modelDetail: true)
+                    detail.identifier = .init("GLMRole.usage.model.\(index).\(modelIndex)")
+                    if s.isFlow, !outdated, let share = model.share, let column = detail.arrangedSubviews.last {
+                        let meter = GLMFlowSummaryView(.meter(share))
+                        meter.translatesAutoresizingMaskIntoConstraints = false
+                        let caption = panelLabel("占 " + Fmt.pct(share), size: 10.5, color: GLMFlowPalette.ink)
+                        caption.maximumNumberOfLines = 1
+                        caption.translatesAutoresizingMaskIntoConstraints = false
+                        column.toolTip = "占该周期 Token 的 " + Fmt.pct(share)
+                        column.addSubview(meter)
+                        column.addSubview(caption)
+                        NSLayoutConstraint.activate([
+                            meter.leadingAnchor.constraint(equalTo: column.leadingAnchor, constant: 12),
+                            meter.trailingAnchor.constraint(equalTo: caption.leadingAnchor, constant: -5),
+                            caption.trailingAnchor.constraint(equalTo: column.trailingAnchor),
+                            caption.centerYAnchor.constraint(equalTo: detail.centerYAnchor),
+                            meter.centerYAnchor.constraint(equalTo: detail.centerYAnchor),
+                            meter.heightAnchor.constraint(equalToConstant: 14)
+                        ])
+                        detail.setAccessibilityElement(true)
+                        detail.setAccessibilityLabel(model.name + "，" + model.tokensText + " Token，" + (column.toolTip ?? ""))
+                    }
                     detail.heightAnchor.constraint(equalToConstant: 20).isActive = true
                     addCardContent(detail, to: card)
                     tighten(after: previous, gap: 3)
@@ -901,7 +944,7 @@ extension AppDelegate {
         addCardContent(historyHeader, to: card)
         if s.structure.historyExpanded {
             let historyView = GLMQuotaHistorySectionView(records: s.history.records, browser: s.history.browser,
-                accent: GLMPeakTint.accent, pending: s.history.pending, status: s.history.status) { [weak self] browser, needsRebuild in
+                accent: s.isFlow ? GLMFlowPalette.accent : GLMPeakTint.accent, pending: s.history.pending, status: s.history.status, flow: s.isFlow) { [weak self] browser, needsRebuild in
                 guard let self = self else { return }
                 self.historyBrowser = browser
                 if needsRebuild {
@@ -966,7 +1009,8 @@ extension AppDelegate {
             item.identifier = NSUserInterfaceItemIdentifier("\(prefix).\(period.rawValue)")   // 既有回归依赖；亦为稳定焦点标识
             item.font = .systemFont(ofSize: 11, weight: period == current ? .semibold : .regular)
             item.contentTintColor = period == current ? GLMPeakTint.accent : GLMPanelUI.material.foreground(.secondaryLabelColor)
-            item.subtleBackground = period == current
+            item.subtleBackground = !flow && period == current
+            item.setAccessibilitySelected(period == current)
             item.wantsLayer = true
             item.layer?.cornerRadius = 7
             item.heightAnchor.constraint(equalToConstant: flow ? 20 : 24).isActive = true
@@ -974,7 +1018,28 @@ extension AppDelegate {
             item.toolTip = "切换\(cardName)统计周期"
             stack.addArrangedSubview(item)
         }
-        return stack
+        guard flow, let selected = stack.arrangedSubviews.first(where: { $0.tag == current.rawValue }) else { return stack }
+        let holder = NSView()
+        let lens = NSView()
+        lens.identifier = .init("GLMFlowPeriodLens")
+        lens.wantsLayer = true
+        lens.layer?.cornerRadius = 6
+        lens.layer?.backgroundColor = GLMFlowPalette.accent.withAlphaComponent(0.20).cgColor
+        lens.layer?.borderColor = GLMFlowPalette.accent.withAlphaComponent(0.40).cgColor
+        lens.layer?.borderWidth = GLMPanelUI.material.increasedContrast ? 1 : 0.5
+        lens.setAccessibilityElement(false)
+        for v in [lens, stack] { v.translatesAutoresizingMaskIntoConstraints = false; holder.addSubview(v) }
+        NSLayoutConstraint.activate([
+            stack.leadingAnchor.constraint(equalTo: holder.leadingAnchor),
+            stack.trailingAnchor.constraint(equalTo: holder.trailingAnchor),
+            stack.topAnchor.constraint(equalTo: holder.topAnchor),
+            stack.bottomAnchor.constraint(equalTo: holder.bottomAnchor),
+            lens.leadingAnchor.constraint(equalTo: selected.leadingAnchor),
+            lens.trailingAnchor.constraint(equalTo: selected.trailingAnchor),
+            lens.topAnchor.constraint(equalTo: selected.topAnchor),
+            lens.bottomAnchor.constraint(equalTo: selected.bottomAnchor)
+        ])
+        return holder
     }
 
     // 统计列宽（11pt monospacedDigit 实测自然宽 + 一档量级余量，保证当前数据与合理
@@ -1186,12 +1251,24 @@ extension AppDelegate {
             if !s.showingFailureDetails { details.setAccessibilityHelp(failure.details) }
             return details
         }
+        if let failure = s.flowFailure, !s.refreshInFlight, !s.isSecondaryPage, s.updateConfirmation == nil {
+            let retry = panelButton("未更新 · 重试", #selector(onRefresh))
+            retry.identifier = .init("GLMRole.footer.retry")
+            retry.toolTip = failure.category + " · " + failure.error + " · 最后成功 " + (failure.lastSuccess ?? "从未")
+            retry.setAccessibilityLabel(failure.category + "未更新，点击重试")
+            retry.setAccessibilityHelp(retry.toolTip)
+            retry.flowTint = GLMRemainingColor.color(0.10)
+            retry.widthAnchor.constraint(equalToConstant: 88).isActive = true
+            return retry
+        }
         let updatedAt: NSTextField
-        if let errorLine = s.quotaFailure {
+        if s.isFlow && s.refreshBusy {
+            updatedAt = panelLabel("正在刷新…", size: 11, color: .secondaryLabelColor)
+        } else if let errorLine = s.quotaFailure {
             updatedAt = panelLabel("刷新失败", size: 11, color: .systemRed)
             updatedAt.toolTip = errorLine
         } else if s.failureSummary == nil, let receipt = s.refreshReceipt, !s.refreshInFlight {
-            updatedAt = panelLabel(receipt.text, size: 11, color: .secondaryLabelColor)
+            updatedAt = panelLabel(receipt.text, size: 11, color: s.isFlow ? GLMFlowPalette.ink : .secondaryLabelColor)
             updatedAt.font = .monospacedDigitSystemFont(ofSize: 11, weight: .medium)
             updatedAt.toolTip = "本次手动刷新结果：\(receipt.text)"
         } else if !s.quotaLastOKText.isEmpty {
@@ -1250,7 +1327,8 @@ extension AppDelegate {
         refresh.heightAnchor.constraint(equalToConstant: 28).isActive = true
         refresh.widthAnchor.constraint(equalToConstant: s.isFlow ? 28 : 80).isActive = true
         meta.addSubview(refresh)
-        if s.refreshBusy {
+        if s.isFlow { styleFlowRefresh(refresh, s) }
+        if s.refreshBusy && !s.staticBusyIndicator {
             let spinner = NSProgressIndicator()
             spinner.style = .spinning
             spinner.controlSize = .small

@@ -164,6 +164,7 @@ final class GLMCardSettingRowView: NSTableCellView {
     var onDragDown: ((NSPoint) -> Void)?
     var onDragMoved: ((NSPoint) -> Void)?
     var onDragUp: ((NSPoint) -> Void)?
+    private(set) var configuredState = NSControl.StateValue.off
     var isDragSource = false { didSet { needsDisplay = true } }
     var dropBefore: Bool? { didSet { needsDisplay = true } }
 
@@ -208,6 +209,7 @@ final class GLMCardSettingRowView: NSTableCellView {
     func configure(id: GLMPanelCardID, visible: Bool, first: Bool, last: Bool) {
         checkbox.title = id.title
         checkbox.state = visible ? .on : .off
+        configuredState = checkbox.state
         checkbox.setAccessibilityLabel("显示\(id.title)")
         checkbox.identifier = NSUserInterfaceItemIdentifier("CardToggle.\(id.rawValue)")
         upButton.isEnabled = !first
@@ -245,6 +247,7 @@ final class GLMCardSettingsView: NSView, NSTableViewDataSource, NSTableViewDeleg
     }
     private(set) var layout: GLMPanelLayout
     private let defaultLayout: GLMPanelLayout
+    private let flow: Bool
     private let onChange: (GLMPanelLayout) -> Void
     private let onDone: () -> Void
     let table = GLMCardSettingsTableView()
@@ -260,6 +263,7 @@ final class GLMCardSettingsView: NSView, NSTableViewDataSource, NSTableViewDeleg
     init(layout: GLMPanelLayout, design: GLMPanelDesign, onChange: @escaping (GLMPanelLayout) -> Void, onDone: @escaping () -> Void) {
         self.layout = layout
         self.defaultLayout = design.defaultLayout
+        self.flow = design == .flow
         self.onChange = onChange
         self.onDone = onDone
         super.init(frame: .zero)
@@ -360,9 +364,35 @@ final class GLMCardSettingsView: NSView, NSTableViewDataSource, NSTableViewDeleg
         resetButton.title = layoutBeforeReset == nil ? "恢复默认卡片布局" : "撤销恢复"
         resetButton.setAccessibilityLabel(resetButton.title)
         resetButton.isEnabled = layoutBeforeReset != nil || layout != defaultLayout
+        let previous = flow ? rowPositions() : [:]
+        let focused = (window?.firstResponder as? NSButton)?.identifier
         table.reloadData()
         wireKeyLoop()
+        if flow {
+            table.layoutSubtreeIfNeeded()
+            for i in layout.order.indices {
+                guard let row = table.rowView(atRow: i, makeIfNecessary: false),
+                      let cell = table.view(atColumn: 0, row: i, makeIfNecessary: false) as? GLMCardSettingRowView,
+                      let key = cell.checkbox.identifier, let prior = previous[key] else { continue }
+                GLMFlowMotion.offset(row, y: prior.y - row.frame.minY)
+                if prior.state != cell.checkbox.state { GLMFlowMotion.enter(cell.checkbox, x: 3) }
+                if let focused, let button = [cell.checkbox, cell.upButton, cell.downButton].first(where: { $0.identifier == focused }) {
+                    window?.makeFirstResponder(button.isEnabled ? button : cell.checkbox)
+                }
+            }
+        }
         onChange(layout)
+    }
+
+    private func rowPositions() -> [NSUserInterfaceItemIdentifier: (y: CGFloat, state: NSControl.StateValue)] {
+        var positions: [NSUserInterfaceItemIdentifier: (CGFloat, NSControl.StateValue)] = [:]
+        for i in layout.order.indices {
+            guard let row = table.rowView(atRow: i, makeIfNecessary: false),
+                  let cell = table.view(atColumn: 0, row: i, makeIfNecessary: false) as? GLMCardSettingRowView,
+                  let key = cell.checkbox.identifier else { continue }
+            positions[key] = (row.frame.minY, cell.configuredState)
+        }
+        return positions
     }
 
     @objc private func resetLayout() {
@@ -384,6 +414,7 @@ final class GLMCardSettingsView: NSView, NSTableViewDataSource, NSTableViewDeleg
         let id = layout.order[row]
         let view = GLMCardSettingRowView()
         view.configure(id: id, visible: layout.isVisible(id), first: row == 0, last: row == layout.order.count - 1)
+        if flow { view.checkbox.contentTintColor = layout.isVisible(id) ? GLMFlowPalette.ink : .secondaryLabelColor }
         view.onToggle = { [weak self] visible in self?.setVisible(visible, for: id) }
         view.onMove = { [weak self] direction in self?.move(id, direction: direction) }
         view.onDragDown = { [weak self] point in self?.beginDrag(id, at: point) }

@@ -170,6 +170,8 @@ final class UpdateProgressRowView: NSView {
     private let detail = NSTextField(wrappingLabelWithString: "")
     private let bar = NSProgressIndicator()
     private var observer: NSObjectProtocol?
+    private var phase: UpdateProgressController.Phase?
+    private var accessibilityObserver: NSObjectProtocol?
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
@@ -201,6 +203,14 @@ final class UpdateProgressRowView: NSView {
         observer = NotificationCenter.default.addObserver(
             forName: UpdateProgressController.didChangeNotification, object: nil, queue: .main
         ) { [weak self] _ in self?.sync() }
+        accessibilityObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.accessibilityDisplayOptionsDidChangeNotification, object: nil, queue: .main
+        ) { [weak self] _ in self?.sync() }
+        sync()
+    }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
         sync()
     }
 
@@ -208,11 +218,17 @@ final class UpdateProgressRowView: NSView {
 
     deinit {
         if let observer = observer { NotificationCenter.default.removeObserver(observer) }
+        if let accessibilityObserver { NSWorkspace.shared.notificationCenter.removeObserver(accessibilityObserver) }
     }
 
     private func sync() {
         let controller = UpdateProgressController.shared
+        if phase != nil && phase != controller.phase {
+            GLMFlowMotion.enter(status, y: 2)
+        }
+        phase = controller.phase
         status.stringValue = controller.statusLine
+        bar.setAccessibilityLabel(controller.statusLine)
         detail.stringValue = controller.detailLine ?? ""
         detail.isHidden = controller.detailLine == nil
         if controller.phase == .downloading {
@@ -222,7 +238,8 @@ final class UpdateProgressRowView: NSView {
             bar.doubleValue = controller.fraction
         } else {
             if !bar.isIndeterminate { bar.isIndeterminate = true }
-            bar.startAnimation(nil)
+            if window != nil, !GLMFlowMotion.reduced, controller.isActive { bar.startAnimation(nil) }
+            else { bar.stopAnimation(nil) }
         }
     }
 }

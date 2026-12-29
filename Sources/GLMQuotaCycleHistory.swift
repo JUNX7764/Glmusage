@@ -222,6 +222,8 @@ struct GLMQuotaCycleReducer {
 struct GLMQuotaHistoryBrowser: Equatable {
     var loadedLimit = 12
     var selectedCycleID: UUID?
+    // 仅当前流光面板会话使用。选中柱可以移动，固定的比较基准保持不变。
+    var comparisonID: UUID?
     var pageAnchorID: UUID? // nil means follow the latest page
     let pageSize = 6
 

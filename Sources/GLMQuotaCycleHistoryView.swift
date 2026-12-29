@@ -32,6 +32,26 @@ final class GLMQuotaHistoryCanvas: NSView {
     var records: [GLMQuotaCycleRecord] = []
     var selected: UUID?
     var hover: UUID?
+    var flow = false
+    var comparisonID: UUID?
+    var onCancelComparison: (() -> Void)?
+    private let guide = GLMFlowGuide()
+
+    private func moveGuide(animated: Bool) {
+        guard flow else { return }
+        let frames = GLMQuotaHistoryGeometry.columns(width: bounds.width, height: bounds.height, count: records.count)
+        let frame = records.firstIndex { $0.id == (hover ?? selected) }.map { frames[$0].insetBy(dx: 2, dy: 0) }
+        let contrast = NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast
+        guide.move(in: self, to: frame, color: accent.withAlphaComponent(contrast ? 0.20 : 0.10), animated: animated)
+    }
+    override func layout() {
+        super.layout()
+        moveGuide(animated: false)
+    }
+    func updateHighlight() {
+        moveGuide(animated: true)
+        needsDisplay = true
+    }
     var accent = NSColor.systemGreen
     var onHover: ((UUID?) -> Void)?
     var onClick: ((UUID) -> Void)?
@@ -52,27 +72,41 @@ final class GLMQuotaHistoryCanvas: NSView {
         return frames.firstIndex(where: { $0.contains(p) }).map { records[$0].id }
     }
     override func mouseMoved(with event: NSEvent) {
+        let point = convert(event.locationInWindow, from: nil)
+        guard bounds.contains(point), visibleRect.contains(point) else { return }
         let id = record(at: event.locationInWindow)
         guard id != hover else { return }
         hover = id
-        needsDisplay = true
+        updateHighlight()
         onHover?(id)
     }
     override func mouseEntered(with event: NSEvent) { mouseMoved(with: event) }
     override func mouseExited(with event: NSEvent) {
         guard hover != nil else { return }
         hover = nil
-        needsDisplay = true
+        updateHighlight()
         onHover?(nil)
     }
     override func mouseDown(with event: NSEvent) {
         guard let id = record(at: event.locationInWindow) else { return }
-        window?.makeFirstResponder(self); selected = id; needsDisplay = true; onClick?(id)
+        window?.makeFirstResponder(self)
+        selected = id
+        updateHighlight()
+        onClick?(id)
     }
     override func keyDown(with event: NSEvent) {
         if event.keyCode == 123 { onArrow?(-1) }
         else if event.keyCode == 124 { onArrow?(1) }
-        else { super.keyDown(with: event) }
+        else if flow, event.keyCode == 49 || event.keyCode == 36 {
+            if !event.isARepeat { _ = accessibilityPerformPress() }
+        } else if flow, event.keyCode == 53, comparisonID != nil {
+            onCancelComparison?()
+        } else { super.keyDown(with: event) }
+    }
+    override func accessibilityPerformPress() -> Bool {
+        guard flow, let selected else { return false }
+        onClick?(selected)
+        return true
     }
     override func draw(_ dirtyRect: NSRect) {
         let frames = GLMQuotaHistoryGeometry.columns(width: bounds.width, height: bounds.height, count: records.count)
@@ -84,7 +118,13 @@ final class GLMQuotaHistoryCanvas: NSView {
         for (i, rect) in frames.enumerated() {
             let record = records[i], highlighted = (hover ?? selected) == record.id
             let baseline = GLMQuotaHistoryGeometry.plotBaseline
-            if record.end == nil || record.id == selected || highlighted {
+            let pinned = flow && record.id == comparisonID
+            if pinned {
+                NSColor.labelColor.setFill()
+                NSBezierPath(roundedRect: CGRect(x: rect.midX - 8, y: baseline - 3, width: 16, height: 2),
+                             xRadius: 1, yRadius: 1).fill()
+            }
+            if !flow && (record.end == nil || record.id == selected || highlighted) {
                 accent.withAlphaComponent(highlighted ? 0.11 : record.id == selected ? 0.08 : 0.05).setFill()
                 let background = NSRect(x: rect.minX + 1, y: baseline - 2,
                     width: max(0, rect.width - 2), height: max(0, rect.height - baseline + 2))
@@ -100,7 +140,8 @@ final class GLMQuotaHistoryCanvas: NSView {
             if let fill = geometry.fill {
                 NSGraphicsContext.saveGraphicsState()
                 trackPath.addClip()
-                accent.withAlphaComponent(highlighted ? 1 : 0.72).setFill()
+                let tint = pinned ? NSColor.labelColor : accent.withAlphaComponent(highlighted ? 1 : (flow ? 0.48 : 0.72))
+                tint.setFill()
                 // 填充与灰槽完全同位，底部被 trackPath 裁剪为同一轮廓。
                 GLMPanelVisuals.topRoundedPath(in: fill, radius: 2).fill()
                 NSGraphicsContext.restoreGraphicsState()
@@ -120,6 +161,7 @@ final class GLMQuotaHistoryCanvas: NSView {
 final class GLMQuotaHistorySectionView: NSStackView {
     let canvas = GLMQuotaHistoryCanvas()
     private let firstLine = NSTextField(labelWithString: "")
+    private let reading = NSTextField(labelWithString: "")
     private var records: [GLMQuotaCycleRecord]
     private var browser: GLMQuotaHistoryBrowser
     private let changed: (GLMQuotaHistoryBrowser, Bool) -> Void
@@ -129,7 +171,7 @@ final class GLMQuotaHistorySectionView: NSStackView {
         return f
     }()
     init(records: [GLMQuotaCycleRecord], browser: GLMQuotaHistoryBrowser, accent: NSColor,
-         pending: Bool, status: String?, changed: @escaping (GLMQuotaHistoryBrowser, Bool) -> Void) {
+         pending: Bool, status: String?, flow: Bool = false, changed: @escaping (GLMQuotaHistoryBrowser, Bool) -> Void) {
         self.records = records; self.browser = browser; self.changed = changed
         super.init(frame: .zero)
         orientation = .vertical; alignment = .leading; spacing = 3; translatesAutoresizingMaskIntoConstraints = false
@@ -144,13 +186,22 @@ final class GLMQuotaHistorySectionView: NSStackView {
             return
         }
         let range = browser.visibleRange(records)
+        canvas.flow = flow
+        if flow, let id = browser.comparisonID, records[range].contains(where: { $0.id == id }) {
+            canvas.comparisonID = id
+        }
         let controls = NSStackView(); controls.orientation = .horizontal; controls.alignment = .centerY; controls.spacing = 5
         let legend = NSTextField(labelWithString: "已用 / 距上限"); legend.font = .systemFont(ofSize: 10); legend.textColor = .secondaryLabelColor
         controls.addArrangedSubview(legend)
         let spacer = NSView(); spacer.setContentHuggingPriority(.init(1), for: .horizontal); controls.addArrangedSubview(spacer)
         for (title, selector) in [("‹", #selector(older)), ((browser.pageAnchorID == nil ? "最近" : "历史") + "\(range.count)轮", #selector(latest)), ("›", #selector(newer)), ("更早", #selector(earlier))] {
             let b = NSButton(title: title, target: self, action: selector)
-            b.isBordered = false; b.font = .systemFont(ofSize: 11)
+            b.identifier = .init("GLMRole.history." + NSStringFromSelector(selector))
+            b.wantsLayer = true
+            b.layer?.cornerRadius = 5
+            if flow { b.widthAnchor.constraint(greaterThanOrEqualToConstant: 20).isActive = true }
+            b.isBordered = flow; b.font = .systemFont(ofSize: 11)
+            if flow { b.bezelStyle = .inline; b.showsBorderOnlyWhileMouseInside = true }
             switch selector {
             case #selector(older):
                 b.setAccessibilityLabel("更早的周期")
@@ -170,7 +221,18 @@ final class GLMQuotaHistorySectionView: NSStackView {
         addArrangedSubview(controls); controls.widthAnchor.constraint(equalTo: widthAnchor).isActive = true; controls.heightAnchor.constraint(equalToConstant: 22).isActive = true
         canvas.records = Array(records[range]); canvas.selected = records[selected].id; canvas.accent = accent
         canvas.setAccessibilityElement(true); canvas.setAccessibilityRole(.group)
-        canvas.setAccessibilityLabel("额度周期回顾，使用左右方向键选择")
+        canvas.setAccessibilityLabel("额度周期回顾，使用左右方向键选择" + (flow ? "，空格固定或取消基准，Esc 退出比较" : ""))
+        if flow {
+            reading.identifier = .init("GLMRole.history.reading")
+            reading.font = .monospacedDigitSystemFont(ofSize: 11, weight: .medium)
+            reading.textColor = accent
+            reading.maximumNumberOfLines = 1
+            reading.lineBreakMode = .byTruncatingTail
+            reading.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+            addArrangedSubview(reading)
+            reading.widthAnchor.constraint(equalTo: widthAnchor).isActive = true
+            reading.heightAnchor.constraint(equalToConstant: 18).isActive = true
+        }
         canvas.translatesAutoresizingMaskIntoConstraints = false
         addArrangedSubview(canvas); canvas.widthAnchor.constraint(equalTo: widthAnchor).isActive = true; canvas.heightAnchor.constraint(equalToConstant: GLMQuotaHistoryGeometry.canvasHeight).isActive = true
         // Per-cycle percentages live under each date; keep only the period/status footer.
@@ -188,7 +250,27 @@ final class GLMQuotaHistorySectionView: NSStackView {
             guard let self else { return }
             self.show(id ?? self.canvas.selected, pending: pending, status: status)
         }
-        canvas.onClick = { [weak self] id in guard let self else { return }; self.browser.select(id); self.show(id, pending: pending, status: status); self.changed(self.browser, false) }
+        canvas.onClick = { [weak self] id in
+            guard let self else { return }
+            self.browser.select(id)
+            self.canvas.selected = id
+            self.canvas.hover = nil
+            if flow {
+                self.browser.comparisonID = self.canvas.comparisonID == id ? nil : id
+                self.canvas.comparisonID = self.browser.comparisonID
+            }
+            self.canvas.updateHighlight()
+            self.show(id, pending: pending, status: status)
+            self.changed(self.browser, false)
+        }
+        canvas.onCancelComparison = { [weak self] in
+            guard let self else { return }
+            self.browser.comparisonID = nil
+            self.canvas.comparisonID = nil
+            self.canvas.updateHighlight()
+            self.show(self.canvas.hover ?? self.canvas.selected, pending: pending, status: status)
+            self.changed(self.browser, false)
+        }
         canvas.onArrow = { [weak self] direction in
             guard let self else { return }
             let oldRange = self.browser.visibleRange(self.records)
@@ -196,7 +278,8 @@ final class GLMQuotaHistorySectionView: NSStackView {
             let changedPage = oldRange != self.browser.visibleRange(self.records)
             self.canvas.hover = nil
             self.canvas.selected = self.browser.selectedCycleID
-            self.canvas.needsDisplay = true
+            if changedPage { self.browser.comparisonID = nil }
+            self.canvas.updateHighlight()
             self.show(self.browser.selectedCycleID, pending: pending, status: status)
             self.changed(self.browser, changedPage)
         }
@@ -214,12 +297,37 @@ final class GLMQuotaHistorySectionView: NSStackView {
             + " · 历史按套餐连接保存，更换 Key 不自动合并" + (suffix.isEmpty ? "" : " · " + suffix)
         let observationTime = "最后成功观测：" + Self.observationTimeFormatter.string(from: record.lastObservation.observedAt)
         firstLine.toolTip = (firstLine.toolTip ?? "") + " · " + observationTime
+        if canvas.flow {
+            let baseline = canvas.records.first { $0.id == canvas.comparisonID }
+            let text = Self.flowReading(record, baseline: baseline)
+            if text != reading.stringValue { GLMFlowMotion.enter(reading, y: 1, opacity: 0.65, duration: GLMFlowMotion.quick) }
+            reading.stringValue = text
+            reading.toolTip = text
+            firstLine.toolTip = text + " · " + (firstLine.toolTip ?? "")
+        }
         canvas.toolTip = firstLine.toolTip
-        canvas.setAccessibilityValue(lines.0 + "，" + lines.1 + "，" + GLMQuotaCycleDetails.startExplanation(record)
+        canvas.setAccessibilityValue((canvas.flow ? reading.stringValue + "，" : "") + lines.0 + "，" + lines.1 + "，" + GLMQuotaCycleDetails.startExplanation(record)
             + "，" + observationTime + (suffix.isEmpty ? "" : "，" + suffix))
     }
-    @objc private func older() { browser.pageOlder(records); changed(browser, true) }
-    @objc private func newer() { browser.pageNewer(records); changed(browser, true) }
-    @objc private func latest() { browser.pageAnchorID = nil; browser.selectedCycleID = records.last?.id; changed(browser, true) }
-    @objc private func earlier() { browser.loadEarlier(); browser.pageOlder(records); changed(browser, true) }
+    static func flowReading(_ record: GLMQuotaCycleRecord, baseline: GLMQuotaCycleRecord?) -> String {
+        let value = record.lastObservation.usedPercent
+        let day = GLMQuotaCycleDetails.dateLabel(record)
+        let reading = day + " 已用 " + GLMQuotaHistoryGeometry.usedPercentLabel(value)
+        guard let baseline else { return reading + " · 点按固定基准" }
+        if baseline.id == record.id { return reading + " · 已固定，再点取消" }
+        let base = baseline.lastObservation.usedPercent
+        guard (0...100).contains(value), (0...100).contains(base) else { return reading + " · 无法比较" }
+        let diff = value - base
+        let amount = abs(diff) < 0.01 ? "<0.01" : String(format: "%.2f", abs(diff))
+            .replacingOccurrences(of: #"[.]?0+$"#, with: "", options: .regularExpression)
+        let other = GLMQuotaCycleDetails.dateLabel(baseline)
+        if diff == 0 { return day + " 已用与 " + other + " 持平" }
+        let direction = diff > 0 ? " 多 " : " 少 "
+        return day + " 已用比 " + other + direction + amount + " 个百分点"
+    }
+
+    @objc private func older() { browser.comparisonID = nil; browser.pageOlder(records); changed(browser, true) }
+    @objc private func newer() { browser.comparisonID = nil; browser.pageNewer(records); changed(browser, true) }
+    @objc private func latest() { browser.comparisonID = nil; browser.pageAnchorID = nil; browser.selectedCycleID = records.last?.id; changed(browser, true) }
+    @objc private func earlier() { browser.comparisonID = nil; browser.loadEarlier(); browser.pageOlder(records); changed(browser, true) }
 }

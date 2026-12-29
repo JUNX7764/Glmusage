@@ -56,8 +56,9 @@ struct GLMPanelMaterial: Equatable {
 
     /// 玻璃上的正文与辅助文字使用明确的中性对比色；余量绿、警告和错误色保持既有语义。
     func foreground(_ original: NSColor) -> NSColor {
+        if increasedContrast, original == .secondaryLabelColor { return .labelColor }
         guard usesGlass else { return original }
-        if original == .secondaryLabelColor { return increasedContrast ? .labelColor : Self.secondary }
+        if original == .secondaryLabelColor { return Self.secondary }
         if original == .labelColor { return increasedContrast ? .labelColor : Self.primary }
         return original
     }

@@ -116,7 +116,7 @@ extension AppDelegate {
             let ratio = entry.usedRemainingRatio
             guard ratio.isFinite, (0...1).contains(ratio) else { return nil }
             // 与菜单栏、额度卡共用显示精度，不能把仍有余额的 <1% 四舍五入成 0% / 1%。
-            return .init(percentText: Fmt.pct(ratio), resetAt: reset)
+            return .init(percentText: Fmt.pct(ratio), resetAt: reset, limit: entry.limit)
         }
         return .init(connection: planConnectionGeneration,
             fiveHour: window(usage.fiveHour, usage.fiveHourError, usage.fiveHourWarning, fiveHourLastOK, .fiveHour),
@@ -455,10 +455,11 @@ extension AppDelegate {
             let daily = GLMFreshness.apply(fresh: fresh.dailyTokens, failure: fresh.dailyTokensError,
                 old: usage.dailyTokens, oldLastOK: dailyLastOK, oldError: usage.dailyTokensError, now: now)
             if let buckets = fresh.dailyTokens {
+                let visibleDays = panelDesign == .flow ? flowDailyDays : buckets.count
                 dailySelectedIndex = GLMDailyComparisonState.remappedSelection(dailySelectedIndex,
-                    from: usage.dailyTokens, to: buckets)
+                    from: usage.dailyTokens, to: buckets, visibleDays: visibleDays)
                 var comparison = GLMDailyComparisonState(baselineDay: dailyBaselineDay)
-                comparison.validate(buckets: buckets, now: now)
+                comparison.validate(buckets: buckets, now: now, visibleDays: visibleDays)
                 dailyBaselineDay = comparison.baselineDay
             }
             usage.dailyTokens = daily.value; dailyLastOK = daily.lastOK; usage.dailyTokensError = daily.error

@@ -143,6 +143,9 @@ extension AppDelegate {
         if !preview { UserDefaults.standard.set(next.rawValue, forKey: GLMPanelDesign.defaultsKey) }
         flowDetails = false
         flowPeakExpanded = false
+        pinnedFlowReading = nil
+        historyBrowser.comparisonID = nil
+        flowDailyDays = 30
         savedPanelReadingPosition = next == .classic ? classicReadingPosition : nil
         rebuildPanel(force: true)
     }
@@ -150,6 +153,7 @@ extension AppDelegate {
     @objc func toggleFlowDetails() {
         guard lastPanelSnapshot?.offersFlowDetails == true else { return }
         flowDetails.toggle()
+        if !flowDetails { historyBrowser.comparisonID = nil }
         rebuildPanel(force: true)
     }
 

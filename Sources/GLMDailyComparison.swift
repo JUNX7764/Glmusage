@@ -8,9 +8,9 @@ struct GLMDailyComparisonState: Equatable {
 
     /// 未手选时跟随最新一天；滚动窗口换日时，已选日期不能随数组下标漂移。
     static func remappedSelection(_ index: Int?, from previous: [GLMDayBucket]?,
-                                  to next: [GLMDayBucket]) -> Int? {
+                                  to next: [GLMDayBucket], visibleDays: Int = .max) -> Int? {
         guard let index, let previous, previous.indices.contains(index) else { return nil }
-        return next.firstIndex { $0.day == previous[index].day }
+        return next.suffix(visibleDays).firstIndex { $0.day == previous[index].day }
     }
 
     static func comparableAmount(_ bucket: GLMDayBucket, now: Date,
@@ -51,10 +51,10 @@ struct GLMDailyComparisonState: Equatable {
 
     /// 数据刷新后保留同一自然日；基准消失、变成今日或变缺失时立即取消。
     @discardableResult
-    mutating func validate(buckets: [GLMDayBucket], now: Date,
+    mutating func validate(buckets: [GLMDayBucket], now: Date, visibleDays: Int = .max,
                            calendar: Calendar = .autoupdatingCurrent) -> Bool {
         guard let baselineDay else { return false }
-        let valid = buckets.contains {
+        let valid = buckets.suffix(visibleDays).contains {
             $0.day == baselineDay && Self.comparableAmount($0, now: now, calendar: calendar) != nil
         }
         guard !valid else { return false }

@@ -13,11 +13,40 @@ final class GLMFlowMark: NSView {
         power = window.flowPower
         self.highContrast = highContrast
         super.init(frame: .zero)
+        wantsLayer = true
+        alphaValue = level == nil ? 0.44 : 1
         setAccessibilityElement(false)  // 相邻的额度控件已提供精确读数。
     }
 
     required init?(coder: NSCoder) { nil }
     override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+    /// 把短暂的折射光限制在液滴的 alpha 轮廓里。无需逐帧重画距离场或常驻动画。
+    private let beam = CAGradientLayer()
+    var isIlluminated: Bool { beam.animation(forKey: GLMFlowMotion.prefix + "locations") != nil }
+    func illuminate() {
+        guard GLMFlowMotion.allowed(self), !highContrast, let level, level > 0,
+              let parent = layer, let shape = Self.renderer.image(level: level)?
+              .cgImage(forProposedRect: nil, context: nil, hints: nil) else { return }
+        let side = min(bounds.width, bounds.height)
+        guard side > 0 else { return }
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        // 两侧各留半个图标宽度，所有色标始终在 0...1 内，首尾的光束都落在遮罩外。
+        beam.frame = CGRect(x: bounds.midX - side, y: bounds.midY - side / 2, width: 2 * side, height: side)
+        let mask = CALayer()
+        mask.frame = CGRect(x: side / 2, y: 0, width: side, height: side)
+        mask.contents = shape
+        beam.mask = mask
+        beam.startPoint = CGPoint(x: 0, y: 0.36)
+        beam.endPoint = CGPoint(x: 1, y: 0.64)
+        beam.colors = [NSColor.clear.cgColor, NSColor.white.withAlphaComponent(0.54 * power).cgColor, NSColor.clear.cgColor]
+        let end: [NSNumber] = [0.86, 0.93, 1]
+        beam.locations = end
+        if beam.superlayer == nil { parent.addSublayer(beam) }
+        CATransaction.commit()
+        GLMFlowMotion.animate(beam, "locations", from: [0, 0.07, 0.14], to: end, duration: GLMFlowMotion.glint)
+    }
 
     override func draw(_ dirtyRect: NSRect) {
         let side = min(bounds.height, bounds.width)
@@ -39,8 +68,10 @@ final class GLMFlowMark: NSView {
                 NSGraphicsContext.restoreGraphicsState()
             }
             halo(y: box.midY, width: side, height: side, alpha: (0.32 + 0.34 * warmth) * power)
-            halo(y: box.minY + side * 0.028, width: side * 0.72, height: side * 0.09, alpha: 0.66 * power)
-            halo(y: box.minY + side * 0.028, width: side * 0.47, height: 1.7, alpha: 0.95 * power)
+            halo(y: box.minY + side * 0.028, width: side * 0.87, height: side * 0.12, alpha: 0.68 * power)
+            halo(y: box.minY + side * 0.028, width: side * 0.61, height: 2.1, alpha: 0.95 * power)
+            halo(y: box.minY + side * 0.029, width: side * 0.21, height: 1.2, alpha: power)
+            halo(y: box.midY + side * 0.12, width: side * 1.23, height: side * 0.78, alpha: 0.12 * power)
             NSGraphicsContext.saveGraphicsState()
             let t = NSAffineTransform()
             t.translateX(by: box.midX, yBy: box.midY)
@@ -167,7 +198,9 @@ private final class MarkRenderer {
             let edge = gauss(swell - 0.18, 0.13) * Self.clamp(0.62 + 0.69 * y - 0.35 * x)
             let lower = gauss(y - 0.54 - 0.17 * x, 0.18) * gauss(x - 0.22, 0.56)
             let tiny = Self.clamp((18 - r) / 16)
-            let spec = rim + edge * 59 + tiny * 13 + roundness * (light + crescent + lower * 24)
+            // 沿液滴背光侧留出窄暗边，使玻璃边缘与内部的二次反光分开。
+            let depthEdge = gauss(swell - 0.12, 0.042) * Self.clamp(0.6 + 0.34 * x + 0.7 * y)
+            let spec = rim * 1.18 + edge * 71 - depthEdge * 43 + tiny * 13 + roundness * (light + crescent + lower * 31)
             let depth = Self.clamp(sqrt(Self.clamp(1 - closest)) + 0.2 * (1 - roundness))
             let ice = Self.clamp(0.35 - 0.34 * x - 0.45 * y + 0.24 * depth)
             let focus = gauss(y - 0.58 + x * 0.14, 0.23) * gauss(x - 0.12, 0.72)

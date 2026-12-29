@@ -88,6 +88,7 @@ extension AppDelegate {
             }
         }
 
+        verifyFusionInteraction(in: window)
         let summaryOrder: [GLMPanelCardID] = [.quota, .peak, .daily, .resetCards]
         guard lastPanelSnapshot?.displayedCards == summaryOrder, panelCardView(.usage) == nil,
               view("GLMRole.footer.details", as: NSButton.self).title == "查看明细",
@@ -191,6 +192,21 @@ extension AppDelegate {
                 verifyGeometry()
             }
             graph.onClick?(graph.records[3].id)
+            guard graph.comparisonID == graph.records[3].id, window.makeFirstResponder(graph) else {
+                fail("history pin and keyboard focus")
+            }
+            key(124, "\u{F703}")
+            let result: NSTextField = view("GLMRole.history.reading")
+            guard graph.selected == graph.records[4].id, graph.comparisonID == graph.records[3].id,
+                  result.stringValue.contains("已用"),
+                  result.stringValue.contains("个百分点") || result.stringValue.contains("持平") else {
+                fail("history compares observed usage")
+            }
+            key(53, "\u{1b}")
+            guard graph.comparisonID == nil, popover.isShown else { fail("cancel history before popover") }
+            key(123, "\u{F702}")
+            key(49, " ")
+            guard graph.comparisonID == graph.records[3].id else { fail("keyboard history pin") }
             click("GLMRole.footer.details")
             click("GLMRole.footer.details")
             guard abs(window.frame.width - originalWidth) < 1,
@@ -228,7 +244,13 @@ extension AppDelegate {
         guard frame(view("GLMRole.footer.details", as: NSButton.self)) == footer else { fail("fixed footer") }
         showCardSettings()
         settle()
-        guard cardSettingsEditor?.layout == flowLayout, !designMenuItem().isEnabled else { fail("layout editor") }
+        guard let settings = cardSettingsEditor, settings.layout == flowLayout, !designMenuItem().isEnabled else {
+            fail("layout editor")
+        }
+        settings.move(.quota, direction: .down)
+        guard settings.layout.order[1] == .quota, panelLayout == settings.layout else { fail("settings reorder") }
+        settings.move(.quota, direction: .up)
+        guard settings.layout == flowLayout else { fail("settings return") }
         guard handlePanelEscape() else { fail("escape editor") }
         settle()
         guard abs(panelScroll.contentView.bounds.minY - offset) < 1 else { fail("settings lost position") }
@@ -360,7 +382,11 @@ extension AppDelegate {
         click("GLMRole.footer.details")
         usage.accountEmail = "preview@example.com"
         usage.accountEmailIsZCode = true
-        popover.performClose(nil); settle(0.2)
+        guard popover.isShown, !panelPresentedByHover else { fail("manual close setup") }
+        togglePanel(); togglePanel(); settle(0.25)
+        guard popover.isShown else { fail("rapid reopening lost to an old close") }
+        togglePanel(); settle(0.25)
+        guard !popover.isShown, pinnedFlowReading == nil else { fail("explicit close") }
         panelHoverController?.performShow(); settle(0.3)
         let masked: NSTextField = view("GLMRole.header.account")
         guard panelPresentedByHover, masked.stringValue == "当前账号", masked.toolTip == "当前账号",
@@ -371,5 +397,127 @@ extension AppDelegate {
               !flowDetails, dailySelectedIndex == nil, dailyBaselineDay == nil else { fail("pinned account") }
         print("GLM flow test: PASS (key window, Tab, mouse, geometry, chart, incremental and manual refresh, sections, periods, settings, styles, reordered quota, failures, single row, empty, privacy)")
         exit(0)
+    }
+}
+
+extension AppDelegate {
+    /// 使用真实的 AppKit 树验证连续更新、同值短路和连接隔离。所有改动仅作用于内存夹具。
+    private func verifyFusionInteraction(in window: NSWindow) {
+        func fail(_ reason: String) -> Never {
+            fputs("GLM fusion test: FAIL " + reason + "\n", stderr)
+            exit(1)
+        }
+        func bar() -> GLMQuotaBar {
+            guard let result = flowBar(.fiveHour) else { fail("missing quota") }
+            return result
+        }
+        func press(_ code: UInt16, _ text: String) {
+            guard window.isKeyWindow, let event = NSEvent.keyEvent(with: .keyDown, location: .zero,
+                modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
+                context: nil, characters: text, charactersIgnoringModifiers: text, isARepeat: false, keyCode: code)
+            else { fail("key window required") }
+            NSApp.sendEvent(event)
+        }
+        func chart() -> GLMDailyChartCanvas {
+            guard let result = findPanelView(panelRoot, identifier: "GLMRole.daily.canvas") as? GLMDailyChartCanvas else {
+                fail("missing daily plot")
+            }
+            return result
+        }
+        guard preview, historyCoordinator == nil, let five = usage.fiveHour, let week = usage.week,
+              let reset = five.reset else { fail("isolation") }
+        renderBar(force: true)
+        let peak = Peak.evaluate(at: Date())
+        let expected = StackImage.make(
+            line1: .init(badge: peak.emoji ?? "", label: "5H", value: Fmt.pct(five.usedRemainingRatio), remaining: five.usedRemainingRatio),
+            line2: .init(badge: "", label: "7D", value: Fmt.pct(week.usedRemainingRatio), remaining: week.usedRemainingRatio),
+            expiringCard: false)
+        guard let image = statusItem.button?.image?.tiffRepresentation,
+              statusItem.button?.title == "", image == expected.tiffRepresentation else { fail("menu content changed") }
+        let initial = bar()
+        guard window.makeFirstResponder(initial) else { fail("quota focus") }
+        press(49, " ")
+        guard initial.pinned, initial.accessibilityValue() as? String != nil,
+              window.makeFirstResponder(chart()), initial.showsDetail else { fail("keyboard pin") }
+        press(53, "\u{1b}")
+        guard !initial.pinned, popover.isShown else { fail("Esc priority") }
+        let point = initial.convert(NSPoint(x: initial.bounds.midX, y: initial.bounds.midY), to: nil)
+        for type in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
+            guard let event = NSEvent.mouseEvent(with: type, location: point, modifierFlags: [],
+                timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
+                context: nil, eventNumber: 0, clickCount: 1, pressure: 1) else { fail("quota click") }
+            NSApp.sendEvent(event)
+        }
+        guard initial.pinned else { fail("mouse pin") }
+        RunLoop.main.run(until: Date().addingTimeInterval(0.18))
+        if let pace = lastPanelSnapshot?.quota.fiveHour.pacePermille, let level = initial.displayedRemaining {
+            let width = abs(level - Double(pace) / 1_000) * initial.bounds.width
+            guard abs((initial.comparisonGapFrameForTesting?.width ?? 0) - width) < 0.01 else {
+                fail("comparison gap did not reach the actual reading")
+            }
+        }
+        let level = initial.displayedRemaining
+        func change(_ fraction: Double) {
+            usage.fiveHour?.usedRatio = 1 - fraction
+            usage.fiveHour?.remaining = fraction * five.limit
+            usage.fiveHour?.used = (1 - fraction) * five.limit
+            rebuildPanel()
+        }
+        change(0.51)
+        let moving = bar()
+        guard moving.pinned, GLMFlowMotion.reduced || (moving.animatingFill && moving.displayedRemaining == level) else {
+            fail("same-cycle motion and persistent pin")
+        }
+        RunLoop.main.run(until: Date().addingTimeInterval(0.045))
+        let visible = moving.displayedRemaining
+        change(0.73)
+        guard !moving.animatingFill, GLMFlowMotion.reduced || bar().displayedRemaining == visible else {
+            fail("interrupted fill did not resume at presentation")
+        }
+        let same = bar()
+        rebuildPanel()
+        guard bar() === same else { fail("unchanged update") }
+        usage.fiveHour?.reset = reset.addingTimeInterval(1)
+        change(0.36)
+        guard !bar().animatingFill, !bar().pinned, pinnedFlowReading == nil else { fail("cycle isolation") }
+        planConnectionGeneration &+= 1
+        change(0.25)
+        guard !bar().animatingFill else { fail("connection isolation") }
+        GLMFlowMotion.$suppressMotion.withValue(true) { change(0.4) }
+        guard !bar().animatingFill, bar().displayedRemaining == 0.4 else { fail("reduce motion") }
+        usage.fiveHourError = "模拟暂时失败"
+        rebuildPanel()
+        guard !bar().acceptsFirstResponder, !bar().animatingFill, lastPanelSnapshot?.flowRefresh == .failure,
+              lastPanelSnapshot?.quota.fiveHour.muted == true, lastPanelSnapshot?.quota.fiveHour.percentText == "40%",
+              findPanelView(panelFooterSlot, identifier: "GLMRole.footer.retry") != nil else { fail("stale and retry") }
+        usage.fiveHour = five
+        usage.fiveHourError = nil
+        rebuildPanel()
+        guard !bar().animatingFill, lastPanelSnapshot?.flowRefresh == .idle else { fail("recovery") }
+        guard let token = beginManualRefresh() else { fail("manual feedback session") }
+        change(0.59)
+        completeManualChannel(.quota, token: token)
+        completeManualChannel(.slow, token: token)
+        guard let mark = findPanelView(panelRoot, identifier: "GLMRole.flow.mark") as? GLMFlowMark,
+              lastPanelSnapshot?.flowRefresh == .updated, lastPanelSnapshot?.quota.fiveHour.emphasized == true,
+              mark.isIlluminated == (!GLMFlowMotion.reduced && lastPanelSnapshot?.material.increasedContrast == false)
+              else { fail("confirmed change and glint") }
+        GLMFlowMotion.cancel(in: panelRoot)
+        guard !bar().animatingFill, !mark.isIlluminated else { fail("cancel pending motion") }
+        invalidateManualRefreshSession()
+        usage.fiveHour = five
+        rebuildPanel()
+        let range = NSMenuItem()
+        range.tag = 7
+        selectDailyRange(range)
+        guard chart().dayBuckets.count == 7, window.makeFirstResponder(chart()) else { fail("daily range") }
+        press(123, "\u{F702}")
+        press(49, " ")
+        guard dailySelectedIndex == 28, dailyBaselineDay == usage.dailyTokens?[28].day else { fail("range offset") }
+        range.tag = 30
+        selectDailyRange(range)
+        guard chart().dayBuckets.count == 30, dailyBaselineDay == nil else { fail("reset day comparison") }
+        window.makeFirstResponder(nil)
+        print("GLM fusion interactions: PASS (menu image, mouse, Tab, Esc, interruption, window and connection, reduced motion, failure, glint, cancellation, 7/30 days)")
     }
 }
