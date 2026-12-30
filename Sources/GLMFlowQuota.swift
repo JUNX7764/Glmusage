@@ -55,10 +55,12 @@ extension AppDelegate {
             return field
         }
 
-        func track(_ w: GLMPanelSnapshot.QuotaCard.Window, role: String, name: String) -> GLMQuotaBar {
+        func track(_ w: GLMPanelSnapshot.QuotaCard.Window, role: String, name: String,
+                   mark: GLMFlowMark? = nil) -> GLMQuotaBar {
             let bar = GLMQuotaBar(name: name, window: w, style: header ? .flowHeader : .flowBody)
             bar.identifier = .init("GLMRole.quota.\(role)")
             let area = GLMQuotaInteractionStack(progress: bar)
+            if let mark { area.onBarEnter = { [weak mark] in mark?.illuminate() } }
             area.addArrangedSubview(bar)
             bar.widthAnchor.constraint(equalTo: area.widthAnchor).isActive = true
             // 画布向上下各扩展 2pt，等量收回相邻间距，保持轨道和文字的原有位置。
@@ -118,7 +120,7 @@ extension AppDelegate {
                 mark.heightAnchor.constraint(equalToConstant: narrow ? 116 : 140)
             ])
             addCardContent(first, to: card)
-            let bar = track(five, role: "fiveHour", name: "5 小时")
+            let bar = track(five, role: "fiveHour", name: "5 小时", mark: mark)
             if let comparison = five.comparison, five.persistentPaceWarning == nil {
                 let originalTitle = title.stringValue
                 bar.onInteraction = { [weak title, weak credits] inspecting in

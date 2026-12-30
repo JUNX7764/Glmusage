@@ -254,6 +254,41 @@ extension AppDelegate {
             check(!showingCardSettings, "settings exit")
         }
         checkStaticPanel("preview window")
+        guard let area = bar().superview as? GLMQuotaInteractionStack,
+              let week = flowBar(.sevenDay)?.superview as? GLMQuotaInteractionStack,
+              area.trackingAreas.contains(where: { ($0.owner as? NSView) === area }) else { fail("quota tracking area") }
+        let mark: GLMFlowMark = view("GLMRole.flow.mark")
+        func event(_ type: NSEvent.EventType) -> NSEvent {
+            let center = area.convert(CGPoint(x: area.bounds.midX, y: area.bounds.midY), to: nil)
+            return NSEvent.enterExitEvent(with: type, location: center, modifierFlags: [],
+                timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
+                context: nil, eventNumber: 0, trackingNumber: 0, userData: nil)!
+        }
+        let enter = event(.mouseEntered), leave = event(.mouseExited)
+        week.mouseEntered(with: enter)
+        week.mouseExited(with: leave)
+        check(!mark.isIlluminated, "secondary bar lit the mark")
+        area.mouseExited(with: leave)
+        area.mouseEntered(with: enter)
+        let start = mark.reveal.startedAt
+        let shouldLight = moving && !motion.increasedContrast
+        check(bar().showsDetail && (start != nil) == shouldLight, "bar hover")
+        wait(0.10)
+        area.mouseEntered(with: enter)
+        check(mark.reveal.startedAt == start, "duplicate hover restarted the mark")
+        frame("hover")
+        wait(motion.glint)
+        area.mouseEntered(with: enter)
+        check(!mark.isIlluminated && bar().showsDetail, "hold replayed mark")
+        area.mouseExited(with: leave)
+        area.mouseEntered(with: enter)
+        check(mark.isIlluminated == shouldLight, "bar re-entry")
+        area.mouseExited(with: leave)
+        wait(motion.glint + 0.08)
+        GLMFlowMotion.$suppressMotion.withValue(true) { area.mouseEntered(with: enter) }
+        area.mouseExited(with: leave)
+        check(!mark.isIlluminated, "reduced hover")
+        print("GLM bar hover: PASS (enter, hold, re-enter, reduced)")
         check(motion.speed == 0.75, "interaction speed")
         for design in [GLMPanelDesign.flow, .classic] {
             if design != panelDesign {

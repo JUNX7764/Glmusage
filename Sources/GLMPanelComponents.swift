@@ -612,6 +612,8 @@ final class GLMQuotaBar: NSView, GLMFlowMotionStopping {
 final class GLMQuotaInteractionStack: NSStackView {
     private let progress: GLMQuotaBar
     private var tracking: NSTrackingArea?
+    var onBarEnter: (() -> Void)?
+    private var insideBar = false
     init(progress: GLMQuotaBar) {
         self.progress = progress
         super.init(frame: .zero)
@@ -623,15 +625,33 @@ final class GLMQuotaInteractionStack: NSStackView {
     override var isFlipped: Bool { true }
     override func updateTrackingAreas() {
         super.updateTrackingAreas()
-        if let tracking { removeTrackingArea(tracking); self.tracking = nil }
-        guard progress.acceptsFirstResponder else { return }
+        guard tracking == nil, progress.acceptsFirstResponder || onBarEnter != nil,
+              let window, !visibleRect.isEmpty else { return }
+        // 后台刷新可能在指针下重建额度卡，原地停留不算再次移入。
+        insideBar = visibleRect.contains(convert(window.mouseLocationOutsideOfEventStream, from: nil))
         let area = NSTrackingArea(rect: bounds, options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect],
                                   owner: self, userInfo: nil)
         addTrackingArea(area)
         tracking = area
     }
-    override func mouseEntered(with event: NSEvent) { progress.setRowHovered(true) }
-    override func mouseExited(with event: NSEvent) { progress.setRowHovered(false) }
+    override func mouseEntered(with event: NSEvent) {
+        progress.setRowHovered(true)
+        guard !insideBar else { return }
+        insideBar = true
+        onBarEnter?()
+    }
+    override func mouseExited(with event: NSEvent) {
+        insideBar = false
+        progress.setRowHovered(false)
+    }
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        if window == nil, let tracking {
+            removeTrackingArea(tracking)
+            self.tracking = nil
+            insideBar = false
+        }
+    }
 }
 
 // 浅底圆角小底座：头部套餐 badge 与两项比较条共用（跟随明暗外观重画）
