@@ -1035,8 +1035,8 @@ extension AppDelegate {
         let menuItems = makePanelSettingsMenu().items
         let menuTitles = menuItems.map(\.title)
         guard menuTitles == ["外观与布局", "面板样式\t经典", "背景样式\t\(backgroundStyle.title)", "卡片显示与排序…",
-                             "", "通用设置", "悬停自动展开", "悬停时隐藏账号信息", "开机自启", "", "退出 GlmUsage"],
-              menuItems[4].isSeparatorItem, menuItems[9].isSeparatorItem,
+                             "", "通用设置", "悬停自动展开", "悬停时隐藏账号信息", "开机自启", "GitHub 仓库", "", "退出 GlmUsage"],
+              menuItems[4].isSeparatorItem, menuItems.dropLast().last?.isSeparatorItem == true,
               menuItems.allSatisfy({ $0.view == nil && $0.image == nil })
         else { fail("panel menu structure \(menuTitles)") }
         let styleRows = menuItems[1...2].compactMap(\.attributedTitle)
@@ -1060,8 +1060,11 @@ extension AppDelegate {
         guard menuItems[3].isEnabled, menuItems[3].action == #selector(showCardSettings) else { fail("settings entry disabled outside settings") }
         guard !menuItems[0].isEnabled, !menuItems[5].isEnabled else { fail("group headers must be disabled") }
         guard menuItems[8].state == (isLoginItemEnabled() ? .on : .off) else { fail("login item state must reflect plist") }
-        guard menuItems[10].action == #selector(onQuit), menuItems[10].keyEquivalent == "q",
-              menuItems[10].keyEquivalentModifierMask == .command else { fail("menu quit wiring") }
+        guard let repository = menuItems.first(where: { $0.title == "GitHub 仓库" }), repository.isEnabled,
+              repository.target === self, repository.action == #selector(openGitHubRepository),
+              repository.toolTip == "https://github.com/JUNX7764/Glmusage" else { fail("repository menu") }
+        guard let quit = menuItems.last, quit.action == #selector(onQuit), quit.keyEquivalent == "q",
+              quit.keyEquivalentModifierMask == .command else { fail("menu quit wiring") }
         // 底栏单行化：版本胶囊 / 更新时间 / 刷新按钮标识齐备，退出按钮移除（退出仅存 ⚙ 菜单）
         func allFooterButtons() -> [NSButton] { allViews(panelFooterSlot).compactMap { $0 as? NSButton } }
         guard let versionPill = allFooterButtons().first(where: { $0.identifier?.rawValue == "GLMRole.footer.version" }),

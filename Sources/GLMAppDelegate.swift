@@ -1563,11 +1563,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
 
         let login = addAction("开机自启", #selector(onToggleLoginFromMenu(_:)))
         login.state = isLoginItemEnabled() ? .on : .off
+        let repository = addAction("GitHub 仓库", #selector(openGitHubRepository))
+        repository.toolTip = UpdateCheck.repositoryURL.absoluteString
 
         menu.addItem(.separator())
         let quit = addAction("退出 GlmUsage", #selector(onQuit), key: "q")
         quit.keyEquivalentModifierMask = .command
         return menu
+    }
+
+    @objc func openGitHubRepository() {
+        if !NSWorkspace.shared.open(UpdateCheck.repositoryURL) {
+            setUpdateMessage("无法打开 GitHub 仓库", dismissAfter: 3)
+        }
     }
 
     @objc func showPanelSettingsMenu(_ sender: NSButton) {
