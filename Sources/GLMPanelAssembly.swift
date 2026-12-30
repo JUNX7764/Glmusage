@@ -146,12 +146,21 @@ extension AppDelegate {
             // 引发 Popover 重新定位 ±1pt 漂移（面板高度随每日用量增加后更常越过滚动阈值）
             scroll.scrollerStyle = .overlay
             scroll.documentView = root
+            let clip = scroll.contentView
+            // 与文档共用裁剪坐标，随原生弹性回弹。向首卡背后多铺 1pt，覆盖像素取整误差。
+            clip.addSubview(flowPullBackground, positioned: .below, relativeTo: root)
             NSLayoutConstraint.activate([
                 flowHeaderBackdrop.topAnchor.constraint(equalTo: container.topAnchor),
                 flowHeaderBackdrop.leadingAnchor.constraint(equalTo: container.leadingAnchor),
                 flowHeaderBackdrop.trailingAnchor.constraint(equalTo: container.trailingAnchor),
                 flowHeaderBackdrop.bottomAnchor.constraint(equalTo: scroll.topAnchor),
-                root.topAnchor.constraint(equalTo: scroll.contentView.topAnchor), root.leadingAnchor.constraint(equalTo: scroll.contentView.leadingAnchor), root.trailingAnchor.constraint(equalTo: scroll.contentView.trailingAnchor),
+                root.topAnchor.constraint(equalTo: clip.topAnchor),
+                root.leadingAnchor.constraint(equalTo: clip.leadingAnchor),
+                root.trailingAnchor.constraint(equalTo: clip.trailingAnchor),
+                flowPullBackground.leadingAnchor.constraint(equalTo: root.leadingAnchor),
+                flowPullBackground.trailingAnchor.constraint(equalTo: root.trailingAnchor),
+                flowPullBackground.bottomAnchor.constraint(equalTo: root.topAnchor, constant: 1),
+                flowPullBackground.heightAnchor.constraint(equalTo: clip.heightAnchor, constant: 1),
                 panelHeaderSlot.topAnchor.constraint(equalTo: container.topAnchor, constant: 12), panelHeaderSlot.leadingAnchor.constraint(equalTo: container.leadingAnchor, constant: 16), panelHeaderSlot.trailingAnchor.constraint(equalTo: container.trailingAnchor, constant: -16),
                 headerLine.topAnchor.constraint(equalTo: panelHeaderSlot.bottomAnchor, constant: 12), headerLine.leadingAnchor.constraint(equalTo: container.leadingAnchor, constant: 16), headerLine.trailingAnchor.constraint(equalTo: container.trailingAnchor, constant: -16),
                 scroll.topAnchor.constraint(equalTo: headerLine.bottomAnchor), scroll.leadingAnchor.constraint(equalTo: container.leadingAnchor), scroll.trailingAnchor.constraint(equalTo: container.trailingAnchor),
@@ -161,6 +170,7 @@ extension AppDelegate {
             if !preview || previewPopover { popover.contentViewController = panelController }
             panelConfigured = true
         }
+        flowPullBackground.isHidden = (root.arrangedSubviews.first as? GLMPanelCard)?.flow?.kind != .quota
         updateFlowSurface(s)
         panelInstall(header, in: panelHeaderSlot)
         panelInstall(footer, in: panelFooterSlot)

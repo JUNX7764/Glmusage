@@ -95,6 +95,7 @@ extension AppDelegate {
               findPanelView(panelRoot, identifier: "GLMRole.reset.use") == nil,
               !flowHeaderBackdrop.isHidden else { fail("default overview") }
         verifyGeometry()
+        verifyFlowPullBackground(in: window)
         let peakNext: NSTextField = view("GLMRole.peak.next")
         guard peakNext.bounds.width + 1 >= peakNext.attributedStringValue.size().width else {
             fail("peak transition clipped \(peakNext.bounds.width) / \(peakNext.attributedStringValue.size().width)")
@@ -136,6 +137,7 @@ extension AppDelegate {
             fail("detail jump \(dailyFrame) → \(after), anchor \(top) → \(window.frame.maxY)")
         }
         verifyGeometry()
+        verifyFlowPullBackground(in: window)
         key(53, "\u{1b}")
         guard dailyBaselineDay == nil, popover.isShown else { fail("Escape must cancel comparison first") }
         let chart = canvas()
@@ -267,7 +269,8 @@ extension AppDelegate {
         guard frame(view("GLMRole.footer.details", as: NSButton.self)) == footer else { fail("fixed footer") }
         showCardSettings()
         settle()
-        guard let settings = cardSettingsEditor, settings.layout == flowLayout, !designMenuItem().isEnabled else {
+        guard let settings = cardSettingsEditor, settings.layout == flowLayout, !designMenuItem().isEnabled,
+              flowPullBackground.isHidden else {
             fail("layout editor")
         }
         settings.move(.quota, direction: .down)
@@ -283,10 +286,11 @@ extension AppDelegate {
         let flowWidth = window.frame.width
         select(.classic)
         guard abs(window.frame.width - flowWidth) < 1, abs(panelController.view.bounds.width - panelContentWidth) < 1,
-              flowHeaderBackdrop.isHidden, flowBodyGlass == nil, panelLayout == .default,
+              flowHeaderBackdrop.isHidden, flowPullBackground.isHidden, flowBodyGlass == nil, panelLayout == .default,
               panelCardView(.quota)?.flow == nil, panelCardView(.history) != nil else { fail("classic isolation") }
         select(.flow)
-        guard panelLayout == flowLayout, lastPanelSnapshot?.flowSummary == true else { fail("flow layout not restored") }
+        guard panelLayout == flowLayout, lastPanelSnapshot?.flowSummary == true,
+              !flowPullBackground.isHidden else { fail("flow layout not restored") }
         for style in GLMPanelBackgroundStyle.allCases where style != .liquidGlass || Self.supportsLiquidGlass {
             backgroundStyle = style; applyBackgroundStyle(); settle()
             verifyGeometry()
@@ -308,7 +312,7 @@ extension AppDelegate {
         click("GLMRole.footer.details")
         guard panelCardView(.quota)?.flow?.kind == .section, panelCardView(.quota)?.flow?.rule == true,
               panelCardView(.peak)?.flow?.kind == .section, panelCardView(.daily)?.flow?.rule == true,
-              findPanelView(panelRoot, identifier: "GLMRole.flow.mark") == nil else { fail("quota in body") }
+              flowPullBackground.isHidden, findPanelView(panelRoot, identifier: "GLMRole.flow.mark") == nil else { fail("quota in body") }
         verifyGeometry()
         let weekBar: GLMQuotaBar = view("GLMRole.quota.sevenDay")
         let credit: NSTextField = view("GLMRole.quota.sevenDay.balance")
@@ -322,7 +326,7 @@ extension AppDelegate {
         panelLayout.setVisible(false, for: .usage)
         rebuildPanel(); settle()
         guard panelCardView(.quota)?.flow?.kind == .quota, panelCardView(.peak)?.flow?.kind == .attachedPeak,
-              findPanelView(panelRoot, identifier: "GLMRole.flow.mark") != nil else { fail("restored quota header") }
+              !flowPullBackground.isHidden, findPanelView(panelRoot, identifier: "GLMRole.flow.mark") != nil else { fail("restored quota header") }
         panelLayout = flowLayout
         rebuildPanel(); settle()
         click("GLMRole.footer.details")
@@ -331,9 +335,9 @@ extension AppDelegate {
         guard lastPanelSnapshot?.quota.fiveHour.flowPower == 0, lastPanelSnapshot?.quota.fiveHour.muted == true,
               lastPanelSnapshot?.quota.fiveHour.pacePermille == nil else { fail("old reading presented as current") }
         click("GLMRole.footer.failureDetails")
-        guard showingFailureDetails, !designMenuItem().isEnabled else { fail("failure details") }
+        guard showingFailureDetails, flowPullBackground.isHidden, !designMenuItem().isEnabled else { fail("failure details") }
         click("GLMRole.footer.failureDetails")
-        guard !showingFailureDetails, lastPanelSnapshot?.flowSummary == true else { fail("return from failures") }
+        guard !showingFailureDetails, !flowPullBackground.isHidden, lastPanelSnapshot?.flowSummary == true else { fail("return from failures") }
 
         // 自定义排序时，概览与明细里同一行的背景、文字和分隔线要一起切换。
         panelLayout.move(.peak, to: 5)
@@ -387,7 +391,7 @@ extension AppDelegate {
         }
         click("GLMRole.footer.details")
         guard panelCardView(.usage) != nil, panelCardView(.quota) == nil, panelCardView(.daily) == nil,
-              !dailyExpanded else { fail("hidden detail cards restored unexpectedly") }
+              flowPullBackground.isHidden, !dailyExpanded else { fail("hidden detail cards restored unexpectedly") }
         for id in GLMPanelCardID.allCases { panelLayout.setVisible(id == .peak, for: id) }
         rebuildPanel(); settle()
         guard abs(panelScroll.contentView.bounds.height - panelRoot.frame.height) <= 2 else {
@@ -395,10 +399,10 @@ extension AppDelegate {
         }
         panelLayout.setVisible(false, for: .peak)
         rebuildPanel(); settle()
-        guard findPanelView(panelRoot, identifier: "GLMPanelEmptyState") != nil else { fail("all hidden") }
+        guard flowPullBackground.isHidden, findPanelView(panelRoot, identifier: "GLMPanelEmptyState") != nil else { fail("all hidden") }
         click("GLMRole.footer.details")
         guard lastPanelSnapshot?.displayedCards == [.quota, .daily], canvas().bounds.height > 0,
-              lastPanelSnapshot?.offersFlowDetails == false else { fail("all hidden overview") }
+              !flowPullBackground.isHidden, lastPanelSnapshot?.offersFlowDetails == false else { fail("all hidden overview") }
         print("GLM fixed overview: PASS (folded and hidden details, Tab, empty chart, recovery, all hidden)")
         restoreDefaultPanelLayout(); settle()
         guard lastPanelSnapshot?.displayedCards == summaryOrder else { fail("restore default") }
@@ -418,12 +422,75 @@ extension AppDelegate {
         let unmasked: NSTextField = view("GLMRole.header.account")
         guard !panelPresentedByHover, unmasked.stringValue == "ZCode · preview@example.com",
               !flowDetails, dailySelectedIndex == nil, dailyBaselineDay == nil else { fail("pinned account") }
+        // 只切换内存中的展示快照，不启动更新或连接流程。
+        guard let original = lastPanelSnapshot else { fail("missing snapshot") }
+        func verifyBanner(_ name: String, _ change: (inout GLMPanelSnapshot) -> Void) {
+            var snapshot = original
+            change(&snapshot)
+            applyPanelSnapshot(snapshot)
+            guard flowPullBackground.isHidden, panelCardView(.quota)?.flow?.kind == .section else { fail(name) }
+            applyPanelSnapshot(original)
+            guard !flowPullBackground.isHidden else { fail("return from \(name)") }
+        }
+        verifyBanner("available update") { $0.updateAvailable = true }
+        verifyBanner("confirmation") { $0.updateConfirmation = .init(tag: "v99.0.0", notes: "模拟更新") }
+        verifyBanner("progress") { $0.updateProgressActive = true }
+        verifyBanner("repair") { $0.recoveryAction = .settings }
         print("GLM flow test: PASS (key window, Tab, mouse, geometry, chart, incremental and manual refresh, sections, periods, settings, styles, reordered quota, failures, single row, empty, privacy)")
         exit(0)
     }
 }
 
 extension AppDelegate {
+    /// 临时允许裁剪区停在下拉位置，逐行检查固定页眉、留白和额度首行的交界。
+    private func verifyFlowPullBackground(in window: NSWindow) {
+        func fail(_ message: String) -> Never {
+            fputs("GLM flow pull: FAIL \(message)\n", stderr)
+            exit(1)
+        }
+        let root = panelController.view
+        let clip = panelScroll.contentView
+        guard panelScroll.verticalScrollElasticity != .none, panelScroll.documentView === panelRoot,
+              let bar = flowBar(.fiveHour) else { fail("scroll configuration") }
+        let origin = clip.bounds.origin, insets = clip.contentInsets
+        defer {
+            clip.contentInsets = insets
+            clip.scroll(to: origin)
+            panelScroll.reflectScrolledClipView(clip)
+        }
+        let top = panelScroll.convert(panelScroll.bounds, to: root).maxY
+        let pixel = 1 / window.backingScaleFactor
+        for pull in [0, pixel, 12, 7 * pixel, 0] {
+            clip.contentInsets = NSEdgeInsets(top: pull, left: 0, bottom: 0, right: 0)
+            clip.scroll(to: NSPoint(x: 0, y: -pull))
+            panelScroll.reflectScrolledClipView(clip)
+            root.layoutSubtreeIfNeeded()
+            let distance = top - panelRoot.convert(panelRoot.bounds, to: root).maxY
+            let point = bar.convert(NSPoint(x: bar.bounds.midX, y: bar.bounds.midY), to: nil)
+            guard abs(distance - pull) < 0.01, window.contentView?.hitTest(point) === bar else {
+                fail("expected \(pull)pt, got \(distance)pt or missed quota bar")
+            }
+            let gap = root.convert(NSPoint(x: root.bounds.midX, y: top - pull / 2), to: nil)
+            guard window.contentView?.hitTest(gap) !== flowPullBackground else { fail("background intercepted mouse") }
+            let area = NSRect(x: 0, y: top - ceil(pull) - 2, width: root.bounds.width, height: ceil(pull) + 4)
+            guard let image = root.bitmapImageRepForCachingDisplay(in: area) else { fail("bitmap") }
+            root.cacheDisplay(in: area, to: image)
+            // 同一位图内以页眉为参照，避开滚动条并兼容不同屏幕色彩配置。
+            for x in [Int(12 / pixel), image.pixelsWide / 2, image.pixelsWide - Int(18 / pixel)] {
+                guard let color = image.colorAt(x: x, y: 0)?.usingColorSpace(.sRGB),
+                      max(color.redComponent, color.greenComponent, color.blueComponent) < 0.25 else { fail("header") }
+                for y in 0..<image.pixelsHigh {
+                    guard let p = image.colorAt(x: x, y: y)?.usingColorSpace(.sRGB), p.alphaComponent > 0.99,
+                          max(abs(p.redComponent - color.redComponent), abs(p.greenComponent - color.greenComponent),
+                              abs(p.blueComponent - color.blueComponent)) < 0.01 else {
+                        fail("\(pull)pt at (\(x), \(y)): \(String(describing: image.colorAt(x: x, y: y))) vs \(color)")
+                    }
+                }
+            }
+        }
+        print("GLM flow pull: PASS (\(flowDetails ? "details" : "overview"), \(window.backingScaleFactor)x, pixels and bar hit)")
+    }
+
     /// 使用真实的 AppKit 树验证连续更新、同值短路和连接隔离。所有改动仅作用于内存夹具。
     private func verifyFusionInteraction(in window: NSWindow) {
         func fail(_ reason: String) -> Never {

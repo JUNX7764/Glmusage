@@ -32,6 +32,19 @@ final class GLMFlowHeaderBackdrop: NSView {
     override func hitTest(_ point: NSPoint) -> NSView? { nil }
 }
 
+/// 只补齐下拉时露出的页眉底色，不占文档高度，也不参与鼠标和辅助功能命中。
+final class GLMFlowPullBackground: NSView {
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        translatesAutoresizingMaskIntoConstraints = false
+        wantsLayer = true
+        layer?.backgroundColor = GLMFlowPalette.header.cgColor
+        setAccessibilityElement(false)
+    }
+    required init?(coder: NSCoder) { nil }
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+}
+
 struct GLMFlowSurface {
     enum Kind { case quota, attachedPeak, section }
     let kind: Kind

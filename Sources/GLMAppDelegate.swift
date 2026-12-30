@@ -205,6 +205,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     var panelResets: [GLMQuotaWindowKind: GLMPanelResetBoundary] = [:]
     var classicReadingPosition: GLMPanelReadingPosition?
     let flowHeaderBackdrop = GLMFlowHeaderBackdrop()
+    let flowPullBackground = GLMFlowPullBackground()
     weak var headerRule: NSBox?
     var flowBodyGlass: GLMPanelMaterialFace?
     var showingCardSettings = false
