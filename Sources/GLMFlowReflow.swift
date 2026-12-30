@@ -46,6 +46,12 @@ struct GLMFlowReflow {
             for kind in [GLMQuotaWindowKind.fiveHour, .sevenDay] {
                 levels[kind] = app.flowBar(kind)?.displayedRemaining
             }
+            // 悬停期间同一轮额度更新会重建整张卡。沿用起点，避免截断或从头聚合。
+            if !rearranging, sameScene, previous.hasFlowQuotaHeader, next.hasFlowQuotaHeader,
+               let id = previous.quota.fiveHour.flowID, next.quota.fiveHour.flowID == id {
+                let mark = app.findPanelView(app.panelRoot, identifier: "GLMRole.flow.mark") as? GLMFlowMark
+                markStart = mark?.reveal.startedAt
+            }
         }
         guard rearranging, !previous.isSecondaryPage else { return }
         // 快速进入明细时，不能让正在长出的同一张图突然跳到满高。只交接起始时刻。
@@ -133,6 +139,10 @@ struct GLMFlowReflow {
         if old.quota != next.quota {
             animateQuota(app, next: next)
         }
+        if let markStart, let mark = app.findPanelView(app.panelRoot, identifier: "GLMRole.flow.mark") as? GLMFlowMark,
+           !mark.isIlluminated {
+            mark.illuminate(continuing: markStart)
+        }
         if old.peak.isPeak != next.peak.isPeak {
             motion.enter(app.findPanelView(app.panelRoot, identifier: "GLMRole.peak.next"), y: 2)
         }
@@ -150,9 +160,6 @@ struct GLMFlowReflow {
         if old.flowSummary != next.flowSummary, let details = footer("details") {
             if let chartStart, let chart = app.findPanelView(app.panelRoot, identifier: "GLMRole.daily.canvas") as? GLMDailyChartCanvas {
                 chart.reveal.start(in: chart, continuing: chartStart)
-            }
-            if let markStart, let mark = app.findPanelView(app.panelRoot, identifier: "GLMRole.flow.mark") as? GLMFlowMark {
-                mark.illuminate(continuing: markStart)
             }
             for (kind, start) in barStarts { app.flowBar(kind)?.illuminate(continuing: start) }
             motion.pulse(details, color: GLMFlowPalette.accent)

@@ -271,7 +271,8 @@ extension AppDelegate {
         area.mouseExited(with: leave)
         area.mouseEntered(with: enter)
         let start = mark.reveal.startedAt
-        let shouldLight = moving && !motion.increasedContrast
+        let five = lastPanelSnapshot?.quota.fiveHour
+        let shouldLight = moving && !motion.increasedContrast && (five?.flowPower ?? 0) > 0 && (five?.barFill ?? 0) > 0
         check(bar().showsDetail && (start != nil) == shouldLight, "bar hover")
         wait(0.10)
         area.mouseEntered(with: enter)
@@ -284,10 +285,20 @@ extension AppDelegate {
         area.mouseEntered(with: enter)
         check(mark.isIlluminated == shouldLight, "bar re-entry")
         area.mouseExited(with: leave)
+        if let start = mark.reveal.startedAt, let before = lastPanelSnapshot, five?.flowID != nil {
+            var updated = before
+            updated.quota.fiveHour.remainingLine = "更新后余额"
+            applyPanelSnapshot(updated)
+            let next: GLMFlowMark = view("GLMRole.flow.mark")
+            check(next !== mark && next.reveal.startedAt == start, "quota refresh interrupted hover")
+            applyPanelSnapshot(before)
+        }
         wait(motion.glint + 0.08)
-        GLMFlowMotion.$suppressMotion.withValue(true) { area.mouseEntered(with: enter) }
-        area.mouseExited(with: leave)
-        check(!mark.isIlluminated, "reduced hover")
+        guard let activeArea = bar().superview as? GLMQuotaInteractionStack else { fail("rebuilt bar") }
+        let activeMark: GLMFlowMark = view("GLMRole.flow.mark")
+        GLMFlowMotion.$suppressMotion.withValue(true) { activeArea.mouseEntered(with: enter) }
+        activeArea.mouseExited(with: leave)
+        check(!activeMark.isIlluminated, "reduced hover")
         print("GLM bar hover: PASS (enter, hold, re-enter, reduced)")
         check(motion.speed == 0.75, "interaction speed")
         for design in [GLMPanelDesign.flow, .classic] {

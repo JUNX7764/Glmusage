@@ -612,7 +612,9 @@ final class GLMQuotaBar: NSView, GLMFlowMotionStopping {
 final class GLMQuotaInteractionStack: NSStackView {
     private let progress: GLMQuotaBar
     private var tracking: NSTrackingArea?
-    var onBarEnter: (() -> Void)?
+    var onBarEnter: (() -> Void)? {
+        didSet { clipsToBounds = onBarEnter != nil }
+    }
     private var insideBar = false
     init(progress: GLMQuotaBar) {
         self.progress = progress
@@ -623,16 +625,19 @@ final class GLMQuotaInteractionStack: NSStackView {
     }
     required init?(coder: NSCoder) { fatalError() }
     override var isFlipped: Bool { true }
-    override func updateTrackingAreas() {
-        super.updateTrackingAreas()
+    private func installBarTracking() {
         guard tracking == nil, progress.acceptsFirstResponder || onBarEnter != nil,
-              let window, !visibleRect.isEmpty else { return }
+              let window, !bounds.isEmpty else { return }
         // 后台刷新可能在指针下重建额度卡，原地停留不算再次移入。
-        insideBar = visibleRect.contains(convert(window.mouseLocationOutsideOfEventStream, from: nil))
+        insideBar = bounds.intersection(visibleRect).contains(convert(window.mouseLocationOutsideOfEventStream, from: nil))
         let area = NSTrackingArea(rect: bounds, options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect],
                                   owner: self, userInfo: nil)
         addTrackingArea(area)
         tracking = area
+    }
+    override func layout() {
+        super.layout()
+        installBarTracking()
     }
     override func mouseEntered(with event: NSEvent) {
         progress.setRowHovered(true)
@@ -646,7 +651,8 @@ final class GLMQuotaInteractionStack: NSStackView {
     }
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
-        if window == nil, let tracking {
+        if window != nil { installBarTracking() }
+        else if let tracking {
             removeTrackingArea(tracking)
             self.tracking = nil
             insideBar = false
