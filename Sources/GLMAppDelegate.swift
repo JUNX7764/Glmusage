@@ -701,6 +701,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         renderBar()
     }
 
+    /// 菜单栏两行的速度档位：与 renderBar 共用 muted 与剩余比例判定，供渲染与预览期望断言复用同一来源。
+    func menuBarPaceTiers(now: Date) -> (line1: MenuBarPaceTier?, line2: MenuBarPaceTier?) {
+        func liveRemaining(_ entry: LimitEntry?) -> Double? {
+            if let reset = entry?.reset, reset <= now { return nil }
+            return entry?.usedRemainingRatio
+        }
+        let mutedFive = fiveHourStale || usage.fiveHourError != nil || usage.fiveHourWarning != nil
+        let mutedWeek = weekStale || usage.weekError != nil || usage.weekWarning != nil
+        return (
+            MenuBarPaceTier.make(remainingRatio: liveRemaining(usage.fiveHour), entry: usage.fiveHour,
+                                 kind: .fiveHour, lastOK: fiveHourLastOK, now: now, muted: mutedFive),
+            MenuBarPaceTier.make(remainingRatio: liveRemaining(usage.week), entry: usage.week,
+                                 kind: .sevenDay, lastOK: weekLastOK, now: now, muted: mutedWeek)
+        )
+    }
+
     func renderBar(force: Bool = false) {
         guard !showcase else { return }
         let now = Date()
@@ -719,10 +735,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         let marks2: [String] = weekStale ? ["⚠️"] : []
         let mutedFive = fiveHourStale || usage.fiveHourError != nil || usage.fiveHourWarning != nil
         let mutedWeek = weekStale || usage.weekError != nil || usage.weekWarning != nil
+        let pace = menuBarPaceTiers(now: now)
         let line1 = StackImage.Line(badge: marks1.joined(), label: "5H",
-                                    value: Fmt.pct(fiveRemaining), remaining: fiveRemaining, muted: mutedFive)
+                                    value: Fmt.pct(fiveRemaining), remaining: fiveRemaining, muted: mutedFive,
+                                    paceTier: pace.line1)
         let line2 = StackImage.Line(badge: marks2.joined(), label: "7D",
-                                    value: Fmt.pct(weekRemaining), remaining: weekRemaining, muted: mutedWeek)
+                                    value: Fmt.pct(weekRemaining), remaining: weekRemaining, muted: mutedWeek,
+                                    paceTier: pace.line2)
         let appearance = statusItem.button?.effectiveAppearance ?? NSApp.effectiveAppearance
         let dark = isDark(appearance)
         barThemeDark = dark

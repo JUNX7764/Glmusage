@@ -522,9 +522,12 @@ extension AppDelegate {
               let reset = five.reset else { fail("isolation") }
         renderBar(force: true)
         let peak = Peak.evaluate(at: Date())
+        let pace = menuBarPaceTiers(now: Date())
         let expected = StackImage.make(
-            line1: .init(badge: peak.emoji ?? "", label: "5H", value: Fmt.pct(five.usedRemainingRatio), remaining: five.usedRemainingRatio),
-            line2: .init(badge: "", label: "7D", value: Fmt.pct(week.usedRemainingRatio), remaining: week.usedRemainingRatio),
+            line1: .init(badge: peak.emoji ?? "", label: "5H", value: Fmt.pct(five.usedRemainingRatio), remaining: five.usedRemainingRatio,
+                         paceTier: pace.line1),
+            line2: .init(badge: "", label: "7D", value: Fmt.pct(week.usedRemainingRatio), remaining: week.usedRemainingRatio,
+                         paceTier: pace.line2),
             expiringCard: false)
         guard let image = statusItem.button?.image?.tiffRepresentation,
               statusItem.button?.title == "", image == expected.tiffRepresentation else { fail("menu content changed") }

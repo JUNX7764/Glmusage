@@ -1,6 +1,61 @@
 import Cocoa
 
-// MARK: - 菜单栏堆叠两行文字渲染
+// MARK: - 菜单栏堆叠两行文字渲染与匀速进度差配色
+
+/// 菜单栏百分比数值的六档配色：按「剩余比例 − 匀速参考」的百分点差分档。
+/// 只在正常态生效；数据过期/失败/异常（Line.muted）仍是灰字，算不出参考时返回 nil 回退 GLMRemainingColor。
+enum MenuBarPaceTier: Equatable {
+    case cyan, green, normal, yellow, orange, red
+
+    /// difference 为空视为正常档；exhausted（本轮额度已用完）无论差值都强制红。
+    static func tier(difference: Int?, exhausted: Bool) -> MenuBarPaceTier {
+        if exhausted { return .red }
+        guard let difference else { return .normal }
+        if difference > 15 { return .cyan }
+        if difference > 5 { return .green }
+        if difference >= 0 { return .normal }
+        if difference >= -5 { return .yellow }
+        if difference >= -15 { return .orange }
+        return .red
+    }
+
+    /// 与 GLMRemainingColor.dynamic 同款：不钉死外观，由每条菜单栏各自解析动态色。
+    func color() -> NSColor {
+        NSColor(name: nil) { appearance in self.color(for: appearance) }
+    }
+
+    func color(for appearance: NSAppearance) -> NSColor {
+        let dark = appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+        switch self {
+        case .cyan: return Self.rgb(dark ? 0x4FD2E8 : 0x0F7D95)
+        case .green: return Self.rgb(dark ? 0x96CDA7 : 0x3E8660)
+        case .normal: return .labelColor
+        case .yellow: return Self.rgb(dark ? 0xF5D833 : 0x7D6C00)
+        case .orange: return Self.rgb(dark ? 0xF59B45 : 0xB85A14)
+        case .red: return Self.rgb(dark ? 0xFF6B6B : 0xBC1E2D)
+        }
+    }
+
+    private static func rgb(_ hex: UInt32) -> NSColor {
+        NSColor(srgbRed: CGFloat((hex >> 16) & 0xff) / 255,
+                green: CGFloat((hex >> 8) & 0xff) / 255,
+                blue: CGFloat(hex & 0xff) / 255,
+                alpha: 1)
+    }
+
+    /// 菜单栏档位工厂。剩余比例是该窗口上次成功时刻的读数，匀速参考也对齐 lastOK（缺省 now），
+    /// 等待下一次刷新期间不随时间前移。muted、无读数、无窗口或 pace 算不出参考时返回 nil。
+    static func make(remainingRatio: Double?, entry: LimitEntry?, kind: GLMQuotaWindowKind,
+                     lastOK: Date?, now: Date, muted: Bool) -> MenuBarPaceTier? {
+        guard !muted, let remainingRatio, let entry else { return nil }
+        let observedNow = lastOK ?? now
+        guard let pacePermille = GLMPanelSnapshot.QuotaCard.Window.pace(
+            for: entry, now: observedNow, fresh: true, kind: kind) else { return nil }
+        let referenceInt = (pacePermille + 5) / 10
+        let remainingInt = Int((remainingRatio * 100).rounded())
+        return tier(difference: remainingInt - referenceInt, exhausted: remainingRatio <= 0)
+    }
+}
 
 enum StackImage {
     struct Line: Equatable {
@@ -9,6 +64,7 @@ enum StackImage {
         let value: String
         let remaining: Double?
         var muted = false
+        var paceTier: MenuBarPaceTier? = nil
     }
 
     // 纯几何：badge（峰谷/过期 emoji）挂在文本列左侧向左突出，两行正文从同一 x 起左对齐（5H/7D 对齐）
@@ -32,7 +88,8 @@ enum StackImage {
         ])
         result.append(NSAttributedString(string: line.value, attributes: [
             .font: font,
-            .foregroundColor: line.muted ? NSColor.secondaryLabelColor : GLMRemainingColor.color(line.remaining)
+            .foregroundColor: line.muted ? NSColor.secondaryLabelColor
+                : (line.paceTier?.color() ?? GLMRemainingColor.color(line.remaining))
         ]))
         return result
     }

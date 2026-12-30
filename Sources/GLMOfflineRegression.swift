@@ -1090,6 +1090,220 @@ enum GLMOfflineRegression {
             try expect(neutralInkCount(darkImage, white: true) > 0,
                        "dark appearance override did not draw light menu bar text")
 
+            // 菜单栏匀速进度差六档：边界值（11 个差值点）、exhausted 优先红、nil 回退
+            try expect(MenuBarPaceTier.tier(difference: 16, exhausted: false) == .cyan
+                       && MenuBarPaceTier.tier(difference: 15, exhausted: false) == .green
+                       && MenuBarPaceTier.tier(difference: 6, exhausted: false) == .green
+                       && MenuBarPaceTier.tier(difference: 5, exhausted: false) == .normal
+                       && MenuBarPaceTier.tier(difference: 0, exhausted: false) == .normal
+                       && MenuBarPaceTier.tier(difference: -1, exhausted: false) == .yellow
+                       && MenuBarPaceTier.tier(difference: -5, exhausted: false) == .yellow
+                       && MenuBarPaceTier.tier(difference: -6, exhausted: false) == .orange
+                       && MenuBarPaceTier.tier(difference: -15, exhausted: false) == .orange
+                       && MenuBarPaceTier.tier(difference: -16, exhausted: false) == .red
+                       && MenuBarPaceTier.tier(difference: nil, exhausted: false) == .normal,
+                       "pace tier boundaries drifted from the six-tier rule")
+            try expect(MenuBarPaceTier.tier(difference: 40, exhausted: true) == .red
+                       && MenuBarPaceTier.tier(difference: nil, exhausted: true) == .red,
+                       "exhausted quota must force red regardless of the pace difference")
+
+            // 色值：浅/深外观各自解析为规格 sRGB（容差 0.01）；normal 即对应外观的 labelColor
+            func srgbInk(_ color: NSColor, _ appearance: NSAppearance) -> (Double, Double, Double)? {
+                var result: (Double, Double, Double)?
+                appearance.performAsCurrentDrawingAppearance {
+                    guard let c = color.usingColorSpace(.sRGB) else { return }
+                    result = (c.redComponent, c.greenComponent, c.blueComponent)
+                }
+                return result
+            }
+            func nearInk(_ a: (Double, Double, Double)?, _ b: (Double, Double, Double)?,
+                         _ tolerance: Double = 0.05) -> Bool {
+                guard let a, let b else { return false }
+                return abs(a.0 - b.0) <= tolerance && abs(a.1 - b.1) <= tolerance && abs(a.2 - b.2) <= tolerance
+            }
+            func hexInk(_ hex: UInt32) -> (Double, Double, Double) {
+                (Double((hex >> 16) & 0xff) / 255, Double((hex >> 8) & 0xff) / 255, Double(hex & 0xff) / 255)
+            }
+            let tierSpec: [(tier: MenuBarPaceTier, light: UInt32, dark: UInt32)] = [
+                (.cyan, 0x0F7D95, 0x4FD2E8), (.green, 0x3E8660, 0x96CDA7), (.yellow, 0x7D6C00, 0xF5D833),
+                (.orange, 0xB85A14, 0xF59B45), (.red, 0xBC1E2D, 0xFF6B6B),
+            ]
+            for (name, dark) in [(NSAppearance.Name.aqua, false), (.darkAqua, true)] {
+                let appearance = NSAppearance(named: name)!
+                for (tier, lightHex, darkHex) in tierSpec {
+                    let expected = hexInk(dark ? darkHex : lightHex)
+                    try expect(nearInk(srgbInk(tier.color(for: appearance), appearance), expected, 0.01)
+                               && nearInk(srgbInk(tier.color(), appearance), expected, 0.01),
+                               "pace tier \(tier) color drifted from the sRGB spec for \(name.rawValue)")
+                }
+                try expect(nearInk(srgbInk(MenuBarPaceTier.normal.color(for: appearance), appearance),
+                                   srgbInk(.labelColor, appearance), 0.01),
+                           "normal pace tier must resolve to labelColor for \(name.rawValue)")
+            }
+
+            // 工厂：muted 一律 nil（含耗尽）；参考线对齐 lastOK，等待刷新期间不漂档；referenceInt = (permille + 5) / 10
+            func paceEntry(_ kind: GLMQuotaWindowKind, remaining: Double, reset: Date?) -> LimitEntry {
+                LimitEntry(label: kind == .fiveHour ? "5 小时窗口" : "7 天额度", isFiveHour: kind == .fiveHour,
+                           limit: 1_000, used: 1_000 * (1 - remaining), remaining: 1_000 * remaining,
+                           usedRatio: 1 - remaining, reset: reset)
+            }
+            let paceNow = Date(timeIntervalSince1970: 1_800_000_000)
+            let halfFive = paceEntry(.fiveHour, remaining: 0.55, reset: paceNow.addingTimeInterval(9_000))
+            func fiveTier(_ lastOK: Date?, _ now: Date, muted: Bool = false) -> MenuBarPaceTier? {
+                MenuBarPaceTier.make(remainingRatio: 0.55, entry: halfFive, kind: .fiveHour,
+                                     lastOK: lastOK, now: now, muted: muted)
+            }
+            try expect(fiveTier(paceNow, paceNow) == .normal,
+                       "5H: 55% remaining against a 50% reference (difference 5) must stay normal")
+            try expect(fiveTier(paceNow, paceNow.addingTimeInterval(60)) == .normal
+                       && fiveTier(paceNow, paceNow.addingTimeInterval(240)) == .normal,
+                       "pace tier must be anchored to lastOK, not to the render clock")
+            try expect(fiveTier(nil, paceNow.addingTimeInterval(240)) == .green,
+                       "without lastOK the aging reference must drift into the next tier (control group)")
+            try expect(fiveTier(nil, paceNow, muted: true) == nil,
+                       "muted windows must never resolve a pace tier")
+            let thirdFive = paceEntry(.fiveHour, remaining: 0.40, reset: paceNow.addingTimeInterval(5_994))
+            try expect(GLMPanelSnapshot.QuotaCard.Window.pace(for: thirdFive, now: paceNow, fresh: true, kind: .fiveHour) == 333
+                       && MenuBarPaceTier.make(remainingRatio: 0.40, entry: thirdFive, kind: .fiveHour,
+                                               lastOK: nil, now: paceNow, muted: false) == .green,
+                       "5H reference must round (permille + 5) / 10: 333 permille -> 33%, 40 - 33 = 7 -> green")
+            let quarterWeek = paceEntry(.sevenDay, remaining: 0.10, reset: paceNow.addingTimeInterval(151_200))
+            try expect(GLMPanelSnapshot.QuotaCard.Window.pace(for: quarterWeek, now: paceNow, fresh: true, kind: .sevenDay) == 250
+                       && MenuBarPaceTier.make(remainingRatio: 0.10, entry: quarterWeek, kind: .sevenDay,
+                                               lastOK: nil, now: paceNow, muted: false) == .orange,
+                       "7D reference must round (permille + 5) / 10: 250 permille -> 25%, 10 - 25 = -15 -> orange")
+            let fullWeek = paceEntry(.sevenDay, remaining: 1, reset: paceNow.addingTimeInterval(604_800))
+            let overWeek = paceEntry(.sevenDay, remaining: 1, reset: paceNow.addingTimeInterval(604_801))
+            try expect(MenuBarPaceTier.make(remainingRatio: 1, entry: fullWeek, kind: .sevenDay,
+                                            lastOK: nil, now: paceNow, muted: false) == .normal
+                       && MenuBarPaceTier.make(remainingRatio: 1, entry: overWeek, kind: .sevenDay,
+                                               lastOK: nil, now: paceNow, muted: false) == nil,
+                       "seconds == duration must reference 100%; a reset beyond the window has no reference")
+            let justReset = paceEntry(.fiveHour, remaining: 0, reset: paceNow.addingTimeInterval(9))
+            try expect(MenuBarPaceTier.make(remainingRatio: 0, entry: justReset, kind: .fiveHour,
+                                            lastOK: nil, now: paceNow, muted: false) == .red,
+                       "remainingRatio == 0 must force red even when the reference rounds to 0%")
+            try expect(MenuBarPaceTier.make(remainingRatio: 0.004, entry: justReset, kind: .fiveHour,
+                                            lastOK: nil, now: paceNow, muted: false) == .normal,
+                       "a sub-0.5% remainder is not exhausted: exhausted follows remainingRatio <= 0, not the rounded display")
+            try expect(MenuBarPaceTier.make(remainingRatio: 0, entry: justReset, kind: .fiveHour,
+                                            lastOK: nil, now: paceNow, muted: true) == nil
+                       && MenuBarPaceTier.make(remainingRatio: nil, entry: halfFive, kind: .fiveHour,
+                                               lastOK: nil, now: paceNow, muted: false) == nil
+                       && MenuBarPaceTier.make(remainingRatio: 0.55, entry: nil, kind: .fiveHour,
+                                               lastOK: nil, now: paceNow, muted: false) == nil
+                       && MenuBarPaceTier.make(remainingRatio: 0.55, entry: paceEntry(.fiveHour, remaining: 0.55, reset: nil),
+                                               kind: .fiveHour, lastOK: nil, now: paceNow, muted: false) == nil,
+                       "muted, missing ratio, missing entry and missing reset must all fall back to nil")
+
+            // 像素级（浅/深外观，显式 NSBitmapImageRep 读像素）：数值实心像素色 = paceTier.color(for:)，
+            // 速度档覆盖旧余量档；muted 即使带 paceTier 也只画 secondaryLabelColor 灰字；paceTier 为 nil 时沿用 GLMRemainingColor
+            struct Ink: Equatable { var r: Double; var g: Double; var b: Double; var a: Double }
+            func inkGrid(_ image: NSImage, appearance: NSAppearance) -> [[Ink]]? {
+                let width = Int(image.size.width), height = Int(image.size.height)
+                // 不经 tiffRepresentation：直接画进显式位图，避免按显示器描述文件二次匹配造成色值漂移
+                guard let rep = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: width, pixelsHigh: height,
+                                                 bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
+                                                 colorSpaceName: .calibratedRGB, bytesPerRow: 0, bitsPerPixel: 0) else { return nil }
+                rep.size = image.size
+                NSGraphicsContext.saveGraphicsState()
+                NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: rep)
+                appearance.performAsCurrentDrawingAppearance {
+                    image.draw(in: NSRect(x: 0, y: 0, width: image.size.width, height: image.size.height),
+                               from: .zero, operation: .sourceOver, fraction: 1)
+                }
+                NSGraphicsContext.restoreGraphicsState()
+                var rows: [[Ink]] = []
+                for y in 0..<height {
+                    var row: [Ink] = []
+                    for x in 0..<width {
+                        guard let c = rep.colorAt(x: x, y: y)?.usingColorSpace(.sRGB) else { return nil }
+                        row.append(Ink(r: c.redComponent, g: c.greenComponent, b: c.blueComponent, a: c.alphaComponent))
+                    }
+                    rows.append(row)
+                }
+                return rows
+            }
+            func isChroma(_ ink: Ink) -> Bool {
+                let brightness = (ink.r + ink.g + ink.b) / 3
+                return abs(ink.r - brightness) >= 0.02 || abs(ink.g - brightness) >= 0.02 || abs(ink.b - brightness) >= 0.02
+            }
+            func dominantSolidChroma(_ grid: [[Ink]]) -> (Double, Double, Double)? {
+                var buckets: [String: ((Double, Double, Double), Int)] = [:]
+                for ink in grid.joined() where ink.a >= 0.99 && isChroma(ink) {
+                    let key = "\(Int((ink.r * 50).rounded()))/\(Int((ink.g * 50).rounded()))/\(Int((ink.b * 50).rounded()))"
+                    if let old = buckets[key] { buckets[key] = (old.0, old.1 + 1) } else { buckets[key] = ((ink.r, ink.g, ink.b), 1) }
+                }
+                return buckets.values.max { $0.1 < $1.1 }?.0
+            }
+            func digitsLine(remaining: Double?, tier: MenuBarPaceTier?, muted: Bool = false) -> StackImage.Line {
+                StackImage.Line(badge: "", label: "", value: "99%", remaining: remaining, muted: muted, paceTier: tier)
+            }
+            func digitsGrid(_ line: StackImage.Line, appearance: NSAppearance) -> [[Ink]]? {
+                inkGrid(StackImage.make(line1: line, line2: line, appearance: appearance), appearance: appearance)
+            }
+            try expect(digitsLine(remaining: 0.5, tier: .green) != digitsLine(remaining: 0.5, tier: .red),
+                       "StackImage.Line equality must include paceTier so BarRenderKey redraws on tier changes")
+            for name in [NSAppearance.Name.aqua, .darkAqua] {
+                let appearance = NSAppearance(named: name)!
+                for tier in [MenuBarPaceTier.cyan, .green, .yellow, .orange, .red] {
+                    guard let grid = digitsGrid(digitsLine(remaining: nil, tier: tier), appearance: appearance) else {
+                        try expect(false, "pace tier digits could not be rasterized for \(name.rawValue)")
+                        continue
+                    }
+                    try expect(nearInk(dominantSolidChroma(grid), srgbInk(tier.color(for: appearance), appearance)),
+                               "\(tier) digit ink did not match its color for \(name.rawValue)")
+                }
+                // 旧档与速度档不同：15% 旧红 → 速度青；85% 旧绿 → 速度红
+                let oldRedNewCyan = digitsGrid(digitsLine(remaining: 0.15, tier: .cyan), appearance: appearance)
+                let oldGreenNewRed = digitsGrid(digitsLine(remaining: 0.85, tier: .red), appearance: appearance)
+                try expect(nearInk(dominantSolidChroma(oldRedNewCyan ?? []), srgbInk(MenuBarPaceTier.cyan.color(for: appearance), appearance))
+                           && nearInk(dominantSolidChroma(oldGreenNewRed ?? []), srgbInk(MenuBarPaceTier.red.color(for: appearance), appearance)),
+                           "pace tier must override the remaining-ratio color for \(name.rawValue)")
+                // paceTier 为 nil：与 GLMRemainingColor 原色一致
+                let legacy = digitsGrid(digitsLine(remaining: 0.99, tier: nil), appearance: appearance)
+                try expect(nearInk(dominantSolidChroma(legacy ?? []), srgbInk(GLMRemainingColor.color(0.99, appearance: appearance), appearance)),
+                           "nil pace tier must keep the GLMRemainingColor digit ink for \(name.rawValue)")
+                // muted 最高优先：带红档也只画半透明灰字，且与 paceTier 为 nil 的 muted 渲染逐像素一致
+                guard let mutedRed = digitsGrid(digitsLine(remaining: 0.15, tier: .red, muted: true), appearance: appearance),
+                      let mutedNone = digitsGrid(digitsLine(remaining: 0.15, tier: nil, muted: true), appearance: appearance) else {
+                    try expect(false, "muted digits could not be rasterized for \(name.rawValue)")
+                    continue
+                }
+                var secondaryAlpha = 0.0
+                appearance.performAsCurrentDrawingAppearance {
+                    secondaryAlpha = Double(NSColor.secondaryLabelColor.usingColorSpace(.sRGB)?.alphaComponent ?? 0)
+                }
+                let mutedInks = mutedRed.joined()
+                let maxAlpha = mutedInks.map { $0.a }.max() ?? 0
+                try expect(!mutedInks.contains { $0.a > 0.05 && isChroma($0) }
+                           && maxAlpha > 0.2 && maxAlpha <= secondaryAlpha + 0.02 && maxAlpha >= secondaryAlpha - 0.1
+                           && mutedRed == mutedNone,
+                           "muted digits must ignore paceTier and stay secondaryLabelColor gray for \(name.rawValue)")
+            }
+
+            // 几何：paceTier 不改变尺寸/模板/缓存；expiringCard 票券列仍为 16pt，文字列整体右移 16pt（像素一致）
+            let geometryAppearance = NSAppearance(named: .aqua)!
+            let pacedLine = StackImage.Line(badge: "", label: "5H", value: "99%", remaining: 0.55, paceTier: .green)
+            let plainLine = StackImage.Line(badge: "", label: "5H", value: "99%", remaining: 0.55)
+            let pacedImage = StackImage.make(line1: pacedLine, line2: pacedLine, appearance: geometryAppearance)
+            let plainImage = StackImage.make(line1: plainLine, line2: plainLine, appearance: geometryAppearance)
+            let ticketImage = StackImage.make(line1: plainLine, line2: plainLine, appearance: geometryAppearance, expiringCard: true)
+            try expect(pacedImage.size == plainImage.size && !pacedImage.isTemplate && pacedImage.cacheMode == .never,
+                       "pace tier must not change menubar geometry, template flag or cache mode")
+            try expect(ticketImage.size.width == plainImage.size.width + 16 && ticketImage.size.height == plainImage.size.height,
+                       "expiring ticket column must stay 16pt wide")
+            if let plainGrid = inkGrid(plainImage, appearance: geometryAppearance),
+               let ticketGrid = inkGrid(ticketImage, appearance: geometryAppearance) {
+                let offset = ticketGrid[0].count - plainGrid[0].count
+                let shifted = ticketGrid.enumerated().allSatisfy { y, row in
+                    row.enumerated().allSatisfy { x, ink in x < offset || ink == plainGrid[y][x - offset] }
+                }
+                try expect(offset == 16 && shifted, "ticket column must shift the text block by exactly 16pt without changing it")
+            } else {
+                try expect(false, "ticket column geometry could not be rasterized")
+            }
+
             // 更新检查：Release 版本号比较（v 前缀与 describe/dirty 尾巴剥离、逐段数值、短侧补 0、无法解析不提示）
             try expect(!UpdateCheck.isOutdated(local: "v1.0.1", remote: "v1.0.1"), "same release flagged outdated")
             try expect(UpdateCheck.isOutdated(local: "v1.0.0-1-g95952a1", remote: "v1.0.1"), "newer release not detected")

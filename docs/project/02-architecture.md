@@ -26,6 +26,7 @@ GlmUsage 是 macOS 13+、Apple Silicon 的原生 AppKit 菜单栏应用，无 Sw
 | `UpdateProgressController` | 后台更新、进度恢复和错误展示 |
 | `GLMPanelDesign`、`GLMFlow*` | 默认流光样式、经典切换、概览和明细投影、原生绘制与交互验证 |
 | `GLMPanelLayout` | 面板内容卡片的显隐与顺序模型，负责旧配置迁移、编码和本机持久化 |
+| `StackImage`、`MenuBarPaceTier` | 菜单栏两行读数的几何、六档匀速进度差配色与通用格式化 |
 | `GLMCardSettingsView` | 「⚙ → 卡片显示与排序…」设置视图：显隐开关、上下移动与拖放排序、恢复默认 |
 | `AppDelegate` | 原生 Popover、刷新调度、重置卡操作、自启和状态聚合 |
 | `GLMQuotaCycleHistory / Context / Store / Coordinator / View` | 周额度观测、连接隔离、私有保存、串行协调和原生展示，见 `17-quota-cycle-history.md` |
@@ -52,6 +53,10 @@ GlmUsage 是 macOS 13+、Apple Silicon 的原生 AppKit 菜单栏应用，无 Sw
 带本地证书的构建内置应用级 XPC 服务 `GlmUsageKeychain.xpc`。双方在连接激活前设置对端签名要求，限定标识和叶证书，服务端同时检查用户 ID。主程序先做无凭据握手，协议不兼容或对端校验失败时停止。服务仅允许读写 GlmUsage 自己的套餐条目和读取固定的 ZCode 系统密钥，不接受任意服务名、账号或路径。后台读取仍由 LAContext 和进程级交互开关双重禁止弹窗。明确点击后才能发出交互操作，等待系统弹窗的工作放在后台。断线或超时不重放写操作，状态不明时丢弃旧缓存、静默核对。无签名证书的本地开发构建不开放 XPC，保留进程内实现，不能作为发布包。
 
 凭据文件保持只读。认证信息会发送给对应智谱／ZCode 服务，不发送到开发者自有服务器，也不得写入仓库、日志或状态文件。
+
+### 菜单栏读数
+
+`AppDelegate.renderBar` 与面板共用同一份 `usage`，两行数值取 `usedRemainingRatio`，重置时间已过的窗口显示「--」。数值颜色由 `MenuBarPaceTier.make`（`Sources/GLMDisplayFormatting.swift`）决定：以「剩余比例取整百分比 − 匀速参考」的差值分六档，`>15` 青、`>5` 绿、`0…5` 默认文字色、`-5…-1` 黄、`-15…-6` 橙、其余或剩余比例为 0 时红。匀速参考复用 `GLMPanelSnapshot.QuotaCard.Window.pace`（参考百分比 `(pacePermille + 5) / 10`），观察时刻对齐该窗口 `lastOK`，等待下一次刷新期间不漂移。数据过期、刷新失败或带 warning 时数值为 `secondaryLabelColor` 灰字，badge（峰谷、⚠️）与票券列不变；`pace` 算不出时回退 `GLMRemainingColor`。`StackImage.Line.paceTier` 参与 `BarRenderKey` 比较，档位变化即重绘；面板继续只用 `GLMRemainingColor`。
 
 ### 重置卡
 
