@@ -475,11 +475,15 @@ extension AppDelegate {
             let area = NSRect(x: 0, y: top - ceil(pull) - 2, width: root.bounds.width, height: ceil(pull) + 4)
             guard let image = root.bitmapImageRepForCachingDisplay(in: area) else { fail("bitmap") }
             root.cacheDisplay(in: area, to: image)
-            // 同一位图内以页眉为参照，避开滚动条并兼容不同屏幕色彩配置。
+            // 比对页眉末行、全部下拉区域和额度卡首行。再往下是额度卡自身的渐变。
+            let headerEnd = Int(((area.maxY - top) / pixel).rounded())
+            let cardStart = headerEnd + Int((distance / pixel).rounded())
+            guard headerEnd > 0, cardStart >= headerEnd, cardStart < image.pixelsHigh else { fail("sample bounds") }
             for x in [Int(12 / pixel), image.pixelsWide / 2, image.pixelsWide - Int(18 / pixel)] {
-                guard let color = image.colorAt(x: x, y: 0)?.usingColorSpace(.sRGB),
+                guard let color = image.colorAt(x: x, y: headerEnd - 1)?.usingColorSpace(.sRGB),
+                      color.alphaComponent > 0.99,
                       max(color.redComponent, color.greenComponent, color.blueComponent) < 0.25 else { fail("header") }
-                for y in 0..<image.pixelsHigh {
+                for y in headerEnd...cardStart {
                     guard let p = image.colorAt(x: x, y: y)?.usingColorSpace(.sRGB), p.alphaComponent > 0.99,
                           max(abs(p.redComponent - color.redComponent), abs(p.greenComponent - color.greenComponent),
                               abs(p.blueComponent - color.blueComponent)) < 0.01 else {
