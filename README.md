@@ -19,8 +19,17 @@
 复制下面整段，直接发给你的 Agent（Claude Code / Codex / Kimi Code 等）即可自动安装：
 
 ```text
-请帮我在本机 Mac 安装 GlmUsage 最新正式版（只装官方 Release，不要从源码编译）：用 curl 从 https://github.com/JUNX7764/Glmusage/releases/latest/download/GlmUsage.dmg 下载到临时目录并挂载 DMG，把 GlmUsage.app 连同内置的 GlmUsageKeychain.xpc 一起完整拷入「应用程序」（若本机已装在 ~/Applications/GlmUsage.app 则原位替换已有副本，保持原名 GlmUsage.app 不改名，确保同一位置只有一份；移动整个 .app，不要拆出内部组件）。拷入前如有旧版在跑，只结束该 App 对应路径的进程；完成后卸载 DMG，用 codesign --verify --deep --strict 校验签名并核对 Bundle ID 为 com.local.glm-usage，再用 open 启动。
-此安装包为本机稳定自签（local-codesign）身份、非 Developer ID 公证，钥匙串读取通过内置 XPC 完成：不要执行关闭 SIP 或全局关闭 Gatekeeper 的命令，也不要改钥匙串 ACL。若出现 macOS 安全提示、连接授权或钥匙串授权弹窗，请停下交给我本人核对条目后点击确认（可选「始终允许」让同一组件后续免重复询问），不要替我输密码。启动后确认它是菜单栏常驻工具（Dock 无图标）、进程在运行、菜单栏图标已出现，并告诉我如何连接套餐或填写 API Key、在哪里检查更新。全程不要打印或上传任何 API Key、token 或密钥内容。
+请帮我在本机 Mac 安装 GlmUsage 最新正式版（只装官方 Release，不要从源码编译）。
+安装包页面：https://github.com/JUNX7764/Glmusage/releases/latest
+用 curl 下载其中的 GlmUsage.dmg 到临时目录并挂载，把 GlmUsage.app 拷入「应用程序」。
+必须移动整个 .app（含内置 XPC，不要拆出组件）；若已装在 ~/Applications 则原位替换。
+保持原名 GlmUsage.app 不改名，同一位置只留一份；旧版在跑则只结束该路径进程。
+完成后卸载 DMG，用 codesign --verify --deep --strict 校验签名，再用 open 启动。
+核对 Bundle ID 为 com.local.glm-usage；本包为 local-codesign 自签、非公证。
+不要关闭 SIP、Gatekeeper 或改钥匙串 ACL；安全提示交给我本人去「隐私与安全性」处理。
+若出现钥匙串或连接授权弹窗，交给我本人核对后点击（可选「始终允许」），不要替我输密码。
+启动后确认它是菜单栏常驻工具（Dock 无图标）、进程与菜单栏图标正常。
+然后告诉我如何连接套餐或填 Key、在哪里检查更新；不要打印任何 API Key。
 ```
 
 > 安装包说明：默认开启匿名装机统计（不含账号与用量），关闭方法见文末「[隐私与统计](#隐私与统计)」。
@@ -46,7 +55,7 @@
 正常读数的百分比按「比匀速参考慢还是快」分六档变色（`d = 实际剩余% − 匀速应有剩余%`，整数百分点）：
 
 <p align="center">
-  <img src="docs/images/menubar-color-scale.png" width="980" alt="菜单栏六档速度配色">
+  <img src="docs/images/menubar-color-scale.png" width="100%" alt="菜单栏六档速度配色">
 </p>
 
 | 菜单栏元素 | 代表什么 |
