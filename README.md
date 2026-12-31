@@ -56,7 +56,7 @@
 正常读数的百分比按「比匀速参考慢还是快」分六档变色（`d = 实际剩余% − 匀速应有剩余%`，整数百分点）：
 
 <p align="center">
-  <img src="docs/images/menubar-color-scale.png?v=2" width="100%" alt="菜单栏六档速度配色">
+  <img src="docs/images/menubar-colors.png" width="100%" alt="菜单栏六档速度配色">
 </p>
 
 | 菜单栏元素 | 代表什么 |
