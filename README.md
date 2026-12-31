@@ -21,15 +21,16 @@
 ```text
 请帮我在本机 Mac 安装 GlmUsage 最新正式版（只装官方 Release，不要从源码编译）。
 安装包页面：https://github.com/JUNX7764/Glmusage/releases/latest
-用 curl 下载其中的 GlmUsage.dmg 到临时目录并挂载，把 GlmUsage.app 拷入「应用程序」。
-必须移动整个 .app（含内置 XPC，不要拆出组件）；若已装在 ~/Applications 则原位替换。
-保持原名 GlmUsage.app 不改名，同一位置只留一份；旧版在跑则只结束该路径进程。
-完成后卸载 DMG，用 codesign --verify --deep --strict 校验签名，再用 open 启动。
-核对 Bundle ID 为 com.local.glm-usage；本包为 local-codesign 自签、非公证。
-不要关闭 SIP、Gatekeeper 或改钥匙串 ACL；安全提示交给我本人去「隐私与安全性」处理。
-若出现钥匙串或连接授权弹窗，交给我本人核对后点击（可选「始终允许」），不要替我输密码。
-启动后确认它是菜单栏常驻工具（Dock 无图标）、进程与菜单栏图标正常。
-然后告诉我如何连接套餐或填 Key、在哪里检查更新；不要打印任何 API Key。
+用 curl 下载 GlmUsage.dmg 并挂载，把 GlmUsage.app 拷入「应用程序」。
+必须移动整个 .app（含内置 XPC，不要拆组件）；保持原名不改名。
+若已装在 ~/Applications 则原位替换，确保同一位置只留一份。
+若有旧版在跑，只结束该路径进程；完成后卸载 DMG。
+运行 codesign --verify --deep --strict 校验签名。
+核对 Bundle ID 为 com.local.glm-usage 后，用 open 启动。
+本包为 local-codesign 自签、非公证：不要关闭 SIP 或改钥匙串 ACL。
+安全提示交给我本人处理；钥匙串弹窗交给我本人点（可选「始终允许」）。
+不要替我输密码；用 open 启动后确认菜单栏图标已出现且进程在跑。
+告诉我如何连接套餐或填 Key、在哪里检查更新；不要打印任何 API Key。
 ```
 
 > 安装包说明：默认开启匿名装机统计（不含账号与用量），关闭方法见文末「[隐私与统计](#隐私与统计)」。
@@ -55,7 +56,7 @@
 正常读数的百分比按「比匀速参考慢还是快」分六档变色（`d = 实际剩余% − 匀速应有剩余%`，整数百分点）：
 
 <p align="center">
-  <img src="docs/images/menubar-color-scale.png" width="100%" alt="菜单栏六档速度配色">
+  <img src="docs/images/menubar-color-scale.png?v=2" width="100%" alt="菜单栏六档速度配色">
 </p>
 
 | 菜单栏元素 | 代表什么 |
